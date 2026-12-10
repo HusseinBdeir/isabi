@@ -498,6 +498,8 @@ RELEASE_GATES = [
     ("isabi", "build/verify_gate_manifest.py", "python"),      # Gate manifest schema, fail-closed footprint matching & strict RELEASE_GATES coverage
     ("isabi-app", "build/verify_gate_scope.mjs", "node"),       # Shared industry/view gate filter parser & scope helper unit checks
     ("isabi", "build/verify_post_sweep_safety.py", "python"),   # Phase 4 post-sweep safety net: debt cap, pinned SHA resume, culprit search, freeze & revert
+    ("isabi-app", "build/verify_hsp_inv_guard_srv.py", "python"),  # server.py Hospitality stock count gate (POS Phase 5), mirrors verify_kiosk_cloud.mjs
+    ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"),  # Phase 5 Hospitality inventory: 3-level recipe depletion, WAC, blind counts (count point, Post Variance / Dismiss), R3, GL legs & Collect Folio
 ]
 
 

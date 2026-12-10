@@ -41,6 +41,10 @@ class Stmt {
     if (this.db.beforeKvInsert && /INSERT OR IGNORE INTO edge_kv_store/.test(this.sql)) {
       const hook = this.db.beforeKvInsert; this.db.beforeKvInsert = null; await hook();
     }
+    // Phase 5: another till's batch lands at the moment a depletion row is about to be written.
+    if (this.db.beforeDeplWrite && /INSERT OR REPLACE INTO industry_custom_rows/.test(this.sql) && this.params[0] === 'hsp_inv_depletion') {
+      const hook = this.db.beforeDeplWrite; this.db.beforeDeplWrite = null; await hook();
+    }
     const r = this.db.prepare(this.sql).run(...this.args()); return { success: true, meta: { changes: r.changes } };
   }
 }
@@ -1836,6 +1840,279 @@ console.log('Phase 4: split-check partial close, multi-rail mirror, non-PII foli
     && afterVoidVatRow && Number(afterVoidVatRow.voided) === 1 && afterVoidVat && afterVoidVat.voided === true
     && afterVoidPos && afterVoidPos.bills_count === 0 && afterVoidPos.folio_usd === 0 && afterVoidPos.tips_usd === 0 && afterVoidPos.comp_usd === 0,
     { voidRes: voidRes.json, afterVoidFolio, afterVoidVatRow, afterVoidPos });
+}
+
+console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind till counts, folio settlements & server-owned guards');
+{
+  const nowP5 = new Date().toISOString();
+  const p5Day = DAY;
+  const p5Tag = DAY_TAG;
+  const putRow = (bucket, id, obj) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run(bucket, id, obj.company || 'La Una', nowP5, JSON.stringify(Object.assign({ id }, obj)));
+  // Stock items (names, units, cost and par: the till must only ever see the names and units).
+  putRow('hsp_inv_items', 'INV-LAU-GIN-700', { company: 'La Una', sku: 'GIN-700', name: 'London Dry Gin 70cl', kind: 'raw', category: 'Spirits', stock_uom: 'Bottle', recipe_uom: 'ml', recipe_per_stock: 700, partial_count: true, par_level: 6, last_cost_usd: 21.5 });
+  putRow('hsp_inv_items', 'INV-LAU-LIME', { company: 'La Una', sku: 'LIME', name: 'Fresh Lime', kind: 'raw', category: 'Produce', stock_uom: 'Kg', recipe_uom: 'g', recipe_per_stock: 1000, partial_count: false, last_cost_usd: 3.2 });
+  putRow('hsp_inv_items', 'INV-BLA-RUM-700', { company: 'Blanca', sku: 'RUM-700', name: 'White Rum 70cl', kind: 'raw', category: 'Spirits', stock_uom: 'Bottle', recipe_uom: 'ml', recipe_per_stock: 700, partial_count: true, last_cost_usd: 18 });
+  putRow('hsp_modifiers', 'MOD-LAU-SHOT', { company: 'La Una', name: 'Extra Shot', options: [{ name: 'Double Gin', price_usd: 4, stock_sku: 'GIN-700', stock_qty: 30 }, { name: 'Lime Wedge', price_usd: 0, stock_sku: 'LIME', stock_qty: 15 }] });
+  // A sale on the member folio, then a Collect Folio settlement keyed in the Command Center.
+  const folioSale = Object.assign(sale('sale-p5-folio-1'), {
+    outlet: 'Sunset Deck', day: p5Day, userId: 'u-cash-p5', userName: 'Rana P5', totalUSD: 30, totalLBP: 2700000, netUSD: 0, netLBP: 0, rev: 1,
+    lines: [{ sku: 'LAU-NEGRONI', name: 'Negroni', category: 'Cocktails', qty: 2, price: 15, cur: 'USD', mods: [{ name: 'Double Gin', price: 0, stockSku: 'GIN-700', stockQty: 30 }, { name: 'Lime Wedge', price: 0, stockSku: 'LIME', stockQty: 15 }] }],
+    tender: { usd: 0, lbp: 0, changeUSD: 0, changeLBP: 0, folioUSD: 30, folioId: 'MEM-LAU-P4-01', folioUnit: 'Royal Cabana #C-99' }
+  });
+  const s5 = await call({ op: 'pos_sales', site: 'LAUNA', sales: [folioSale] }, { key: KEY_TILL_ONLY });
+  putRow('hsp_folio_settlements', 'FSET-LAU-P5-01', { company: 'La Una', membership_id: 'MEM-LAU-P4-01', amount_usd: 12, method: 'Card', date: p5Day });
+  const cat5 = await call({ op: 'pos_catalog_sync', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const mem5 = (cat5.json?.memberships || []).find(m => m.id === 'MEM-LAU-P4-01');
+  const gin5 = (cat5.json?.stockItems || []).find(x => x.sku === 'GIN-700');
+  const shotGrp = (cat5.json?.modifiers || []).find(g => g.id === 'MOD-LAU-SHOT');
+  const leaksCost = JSON.stringify(cat5.json?.stockItems || []).match(/last_cost|cost|par_level|21\.5/i);
+  ok('Phase 5 pos_catalog_sync sends stock items blind (names + units only), modifier stockQty, stores and the folio open balance',
+    s5.status === 200 && cat5.status === 200
+    && gin5 && gin5.partial === true && gin5.stockUom === 'Bottle' && !leaksCost
+    && !(cat5.json?.stockItems || []).some(x => x.sku === 'RUM-700')
+    && shotGrp && shotGrp.options.find(o => o.name === 'Double Gin')?.stockQty === 30
+    && Array.isArray(cat5.json?.stores) && cat5.json.stores[0] === 'Main Store' && cat5.json.stores.includes('Pool Bar')
+    && mem5 && mem5.folioChargedUsd === 30 && mem5.folioSettledUsd === 12 && mem5.folioOpenUsd === 18,
+    { gin5, shotGrp, stores: cat5.json?.stores, mem5, leaksCost });
+
+  const deplRows = () => d1.rows("SELECT row_id, voided, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_depletion' AND row_id LIKE ?", `HSP-DEPL-POS-LAUNA-${p5Tag}-%`)
+    .map(r => Object.assign({ rowVoided: r.voided }, JSON.parse(r.payload_json)));
+  const poolRow = () => deplRows().find(o => o.outlet === 'Sunset Deck');
+  const dinRow = () => deplRows().find(o => o.outlet === 'Main Dining');
+  const pool1 = poolRow();
+  ok('Phase 5 a till sale re-totals one server-owned depletion row per resort, day and outlet with modifier stock lines',
+    pool1 && /^HSP-DEPL-POS-LAUNA-\d{8}-[0-9A-F]{6}$/.test(pool1.id) && pool1.source === 'pos_till'
+    && pool1.lines.some(l => l.kind === 'sale' && l.sku === 'LAU-NEGRONI' && l.qty === 2)
+    && pool1.mod_lines.some(m => m.kind === 'sale' && m.stock_sku === 'GIN-700' && m.qty === 60)
+    && pool1.mod_lines.some(m => m.kind === 'sale' && m.stock_sku === 'LIME' && m.qty === 30)
+    && s5.json?.depletionRows >= 1,
+    { pool1, s5: s5.json });
+
+  // 2-tap waste, staff meal and a wasted void, plus bad events refused one by one.
+  const ev = (id, over) => Object.assign({ id, day: p5Day, resort: 'LAUNA', outlet: 'Sunset Deck', kind: 'waste', sku: 'LAU-NEGRONI', name: 'Negroni', qty: 1, userId: 'u-cash-p5', userName: 'Rana P5', rev: 1 }, over);
+  const e5 = await call({ op: 'pos_stock_events', site: 'LAUNA', events: [
+    ev('evt-p5-waste-1', { reason: 'Dropped glass', mods: [{ stockSku: 'GIN-700', stockQty: 30 }] }),
+    ev('evt-p5-meal-1', { kind: 'staff_meal', outlet: 'Main Dining', sku: 'LAU-BURGER', name: 'Staff Burger', qty: 2 }),
+    ev('evt-p5-void-1', { kind: 'void_wasted', outlet: 'Main Dining', sku: 'LAU-SEABASS', name: 'Sea Bass', qty: 1, approvedBy: 'Supervisor' }),
+    ev('evt-p5-bad-kind', { kind: 'theft' }),
+    ev('evt-p5-bad-qty', { qty: 0 }),
+    ev('evt-p5-bad-site', { resort: 'BLANCA' })
+  ] }, { key: KEY_TILL_ONLY });
+  const pool2 = poolRow();
+  const din2 = dinRow();
+  ok('Phase 5 pos_stock_events stores waste, staff meals and wasted voids per outlet and refuses bad events one by one',
+    e5.status === 200 && (e5.json?.events || []).length === 3
+    && (e5.json?.rejected || []).map(r => r.reason).sort().join(',') === 'bad-kind,bad-qty,other-site'
+    && pool2 && pool2.lines.some(l => l.kind === 'waste' && l.sku === 'LAU-NEGRONI' && l.qty === 1)
+    && pool2.mod_lines.some(m => m.kind === 'waste' && m.stock_sku === 'GIN-700' && m.qty === 30)
+    && pool2.events_count === 1 && pool2.sales_count === 1
+    && din2 && din2.lines.some(l => l.kind === 'staff_meal' && l.sku === 'LAU-BURGER' && l.qty === 2)
+    && din2.lines.some(l => l.kind === 'void_wasted' && l.sku === 'LAU-SEABASS' && l.qty === 1),
+    { e5: e5.json, pool2, din2 });
+
+  // Replay is a no-op; a till void of the waste entry takes it back out; an older replay cannot undo the void.
+  const before = JSON.stringify(poolRow().lines);
+  const e5r = await call({ op: 'pos_stock_events', site: 'LAUNA', events: [ev('evt-p5-waste-1', { reason: 'Dropped glass', mods: [{ stockSku: 'GIN-700', stockQty: 30 }] })] }, { key: KEY_TILL_ONLY });
+  const sameAfterReplay = JSON.stringify(poolRow().lines) === before;
+  await call({ op: 'pos_stock_events', site: 'LAUNA', events: [ev('evt-p5-waste-1', { voided: true, rev: 2, mods: [{ stockSku: 'GIN-700', stockQty: 30 }] })] }, { key: KEY_TILL_ONLY });
+  await call({ op: 'pos_stock_events', site: 'LAUNA', events: [ev('evt-p5-waste-1', { voided: false, rev: 2 })] }, { key: KEY_TILL_ONLY });
+  const pool3 = poolRow();
+  ok('Phase 5 a replayed stock event changes nothing, a voided one leaves the depletion row and a replay cannot revive it',
+    e5r.status === 200 && sameAfterReplay
+    && pool3 && !pool3.lines.some(l => l.kind === 'waste') && !pool3.mod_lines.some(m => m.kind === 'waste') && pool3.events_count === 0,
+    { pool3 });
+
+  // Blind count from a till: whole units plus partial bottles in tenths; stored once; nothing expected comes back.
+  const cnt = {
+    id: 'cnt-p5-pool-bar-0001', day: p5Day, resort: 'LAUNA', store: 'Pool Bar', countedBy: 'Rana P5', ts: nowP5,
+    lines: [{ sku: 'GIN-700', name: 'London Dry Gin 70cl', full: 2, partials: [0.3, 0.7] }, { sku: 'LIME', full: 1.5, partials: [] }]
+  };
+  const c5 = await call({ op: 'pos_stock_count', site: 'LAUNA', counts: [cnt, Object.assign({}, cnt, { id: 'cnt-p5-bad-partial', lines: [{ sku: 'GIN-700', full: 1, partials: [1.2] }] })] }, { key: KEY_TILL_ONLY });
+  const cntRow = d1.rows("SELECT row_id, company, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_counts' AND row_id LIKE 'HSP-CNT-POS-LAUNA-%'")
+    .map(r => Object.assign({ rowCompany: r.company }, JSON.parse(r.payload_json)))[0];
+  const ginLine = cntRow && cntRow.lines.find(l => l.sku === 'GIN-700');
+  const c5again = await call({ op: 'pos_stock_count', site: 'LAUNA', counts: [Object.assign({}, cnt, { lines: [{ sku: 'GIN-700', full: 99 }] })] }, { key: KEY_TILL_ONLY });
+  const cntAfter = JSON.parse(d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_counts' AND row_id = ?", cntRow ? cntRow.id : '')[0]?.payload_json || '{}');
+  ok('Phase 5 pos_stock_count stores a blind till count once (2 + 0.3 + 0.7 = 3.0 bottles), refuses a 1.2 partial, and answers nothing expected',
+    c5.status === 200 && (c5.json?.counts || []).includes('cnt-p5-pool-bar-0001')
+    && (c5.json?.rejected || []).some(r => r.id === 'cnt-p5-bad-partial' && r.reason === 'bad-partials')
+    && !/theoretical|expected|on_hand|onHand|variance/i.test(JSON.stringify(c5.json))
+    && cntRow && /^HSP-CNT-POS-LAUNA-[A-Z0-9]{6,40}$/.test(cntRow.id) && cntRow.rowCompany === 'La Una' && cntRow.blind === true && cntRow.store === 'Pool Bar'
+    && ginLine && ginLine.qty === 3 && ginLine.full === 2 && ginLine.partials.join(',') === '0.3,0.7'
+    && c5again.status === 200 && cntAfter.lines.find(l => l.sku === 'GIN-700').qty === 3,
+    { c5: c5.json, cntRow, c5again: c5again.json });
+
+  // Keys and seats: an attendance key and a non-owner seat cannot post till stock.
+  const attStock = await call({ op: 'pos_stock_events', site: 'LAUNA', events: [ev('evt-p5-att-1', {})] }, { key: KEY_ATT_ONLY });
+  const supStock = await call({ op: 'pos_stock_count', site: 'LAUNA', counts: [cnt] }, { session: { role: 'Supervisor', email: 'sup@example.test', companies: 'La Una' } });
+  ok('NEGATIVE: attendance key and a supervisor seat cannot post till stock events or counts',
+    attStock.status === 403 && supStock.status === 403, { attStock, supStock });
+
+  // Owner domain store can neither overwrite nor purge the server-owned depletion and count rows.
+  const OWNER_P5 = { id: 'u1', email: 'owner@example.test', full_name: 'Group Owner', role: 'Owner', companies: 'ALL' };
+  const poolId = poolRow().id;
+  const spoof5 = new Request('https://example.test/app/api/industry_domain_store', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER },
+    body: JSON.stringify({
+      industryCustomRows: {
+        hsp_inv_depletion: [{ id: poolId, company: 'La Una', outlet: 'Sunset Deck', lines: [], rev: 99 }],
+        hsp_inv_counts: [{ id: cntRow.id, company: 'La Una', store: 'Pool Bar', lines: [{ sku: 'GIN-700', qty: 50 }], rev: 99 }]
+      },
+      purgedRows: [{ bucket: 'hsp_inv_depletion', id: poolId }, { bucket: 'hsp_inv_counts', id: cntRow.id }]
+    })
+  });
+  await handleIndustryDomainStore(spoof5, env, OWNER_P5, await spoof5.clone().json());
+  const poolAfterSpoof = poolRow();
+  const cntAfterSpoof = JSON.parse(d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_counts' AND row_id = ?", cntRow.id)[0]?.payload_json || '{}');
+  ok('NEGATIVE: Owner domain store cannot overwrite or purge server-owned HSP-DEPL-POS-* or HSP-CNT-POS-* rows',
+    poolAfterSpoof && poolAfterSpoof.lines.some(l => l.kind === 'sale' && l.qty === 2) && cntAfterSpoof.lines && cntAfterSpoof.lines.find(l => l.sku === 'GIN-700').qty === 3,
+    { poolAfterSpoof, cntAfterSpoof });
+
+  // A till void of the sale zeroes the outlet row (kept, never a tombstone) and the folio charge.
+  await call({ op: 'pos_sales', site: 'LAUNA', sales: [Object.assign({}, folioSale, { voided: true, rev: 2 })] }, { key: KEY_TILL_ONLY });
+  const poolVoided = poolRow();
+  const cat5b = await call({ op: 'pos_catalog_sync', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const mem5b = (cat5b.json?.memberships || []).find(m => m.id === 'MEM-LAU-P4-01');
+  ok('Phase 5 voiding the sale empties the outlet depletion row without a tombstone; the open folio stops at zero and the $12 shows as the member credit',
+    poolVoided && Number(poolVoided.rowVoided) === 0 && poolVoided.lines.length === 0 && poolVoided.mod_lines.length === 0 && poolVoided.sales_count === 0
+    && mem5b && mem5b.folioChargedUsd === 0 && mem5b.folioSettledUsd === 12 && mem5b.folioOpenUsd === 0 && mem5b.folioCreditUsd === 12,
+    { poolVoided, mem5b });
+
+  // Two tills re-total the same day at once: till B's sale lands while till A writes its (older) depletion row.
+  const raceSale = (id, userId) => Object.assign(sale(id), {
+    outlet: 'Race Deck', day: p5Day, userId, userName: userId, totalUSD: 15, totalLBP: 1350000, netUSD: 15, netLBP: 0, rev: 1,
+    lines: [{ sku: 'LAU-NEGRONI', name: 'Negroni', category: 'Cocktails', qty: 1, price: 15, cur: 'USD' }],
+    tender: { usd: 15, lbp: 0, changeUSD: 0, changeLBP: 0 }
+  });
+  d1.db.beforeDeplWrite = async () => { await call({ op: 'pos_sales', site: 'LAUNA', sales: [raceSale('sale-p5-race-b', 'u-race-b')] }, { key: KEY_TILL_ONLY }); };
+  const raceA = await call({ op: 'pos_sales', site: 'LAUNA', sales: [raceSale('sale-p5-race-a', 'u-race-a')] }, { key: KEY_TILL_ONLY });
+  d1.db.beforeDeplWrite = null;
+  const raceRow = deplRows().find(o => o.outlet === 'Race Deck');
+  ok('Phase 5 two tills re-totalling the same day settle on both sales (no stale overwrite of the depletion row)',
+    raceA.status === 200 && raceRow && raceRow.sales_count === 2 && raceRow.lines.some(l => l.kind === 'sale' && l.sku === 'LAU-NEGRONI' && l.qty === 2),
+    { raceA: raceA.json, raceRow });
+
+  // Count point: a count taken before service is stored as such; a missing whole-units field reads as 0.
+  const c5open = await call({ op: 'pos_stock_count', site: 'LAUNA', counts: [{ id: 'cnt-p5-open-0001', day: p5Day, resort: 'LAUNA', store: 'Main Store', point: 'open', lines: [{ sku: 'LIME', full: null, partials: [] }, { sku: 'GIN-700', full: 4 }] }] }, { key: KEY_TILL_ONLY });
+  const openRow = d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_counts' AND row_id LIKE 'HSP-CNT-POS-LAUNA-CNTP5OPEN%'").map(r => JSON.parse(r.payload_json))[0];
+  ok('Phase 5 a till count keeps its point (before service / after close) and treats a missing whole-units value as 0',
+    c5open.status === 200 && openRow && openRow.count_point === 'open' && openRow.lines.find(l => l.sku === 'LIME')?.qty === 0 && openRow.lines.find(l => l.sku === 'GIN-700')?.qty === 4,
+    { c5open: c5open.json, openRow });
+
+  // Only an Owner or Supervisor closes a blind count or sets opening stock (server gate, not just the button).
+  const invStore = async (session, rows, purged) => {
+    const body = { industryCustomRows: { hsp_inv_moves: rows }, industryRowEdits: {}, purgedRows: purged || [] };
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, session, body);
+    return { status: res.status, json: await res.json() };
+  };
+  const ENTRY_P5 = { id: 'u-entry', role: 'Entry', email: 'entry@example.test', full_name: 'Entry Seat', companies: 'La Una' };
+  const SUP_P5 = { id: 'u-sup', role: 'Supervisor + Entry', email: 'sup@example.test', full_name: 'Supervisor Seat', companies: 'La Una' };
+  const CUSTOM_P5 = { id: 'u-cust', role: 'Custom', email: 'cust@example.test', full_name: 'Custom Seat', companies: 'La Una' };
+  const adj = { id: 'MOV-LAU-ADJ-P5GATE01', company: 'La Una', date: p5Day, kind: 'count_adjust', count_id: cntRow.id, to_store: 'Pool Bar', lines: [{ sku: 'GIN-700', qty: -1 }], rev: 1 };
+  const moveRow = id => d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND row_id = ?", id).map(r => JSON.parse(r.payload_json))[0];
+  const g1 = await invStore(ENTRY_P5, [adj]);
+  const g2 = await invStore(ENTRY_P5, [{ id: 'MOV-LAU-OPEN-P5GATE01', company: 'La Una', date: p5Day, kind: 'opening', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 99 }], rev: 1 }]);
+  ok('NEGATIVE: an Entry seat cannot post a count variance or set opening stock through the domain store',
+    g1.status === 403 && g2.status === 403 && !moveRow(adj.id) && !moveRow('MOV-LAU-OPEN-P5GATE01'), { g1, g2 });
+  const g3 = await invStore(SUP_P5, [adj]);
+  const g4 = await invStore(ENTRY_P5, [{ id: 'MOV-LAU-GRN-P5GATE01', company: 'La Una', date: p5Day, kind: 'grn', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 6, cost: 20 }], rev: 1 }]);
+  ok('a Supervisor posts the count variance and an Entry seat still records a receipt (control)',
+    g3.status === 200 && moveRow(adj.id)?.kind === 'count_adjust' && g4.status === 200 && moveRow('MOV-LAU-GRN-P5GATE01')?.kind === 'grn', { g3, g4 });
+  const g5 = await invStore(CUSTOM_P5, [Object.assign({}, adj, { kind: 'grn', lines: [{ sku: 'GIN-700', qty: 40, cost: 1 }], rev: 2 })]);
+  const g6 = await invStore(CUSTOM_P5, [], [{ bucket: 'hsp_inv_moves', id: adj.id }]);
+  ok('NEGATIVE: a Custom seat with modify and void rights cannot rewrite or purge a posted count variance',
+    g5.status === 403 && g6.status === 403 && moveRow(adj.id)?.kind === 'count_adjust' && moveRow(adj.id)?.lines[0].qty === -1, { g5, g6 });
+
+  // The same gate holds for row edits: a workflow patch or a void keyed on the adjustment, and any change
+  // to the count it closed, are refused; an ordinary receipt can still be voided (control).
+  const invEdit = async (session, edits, extra) => {
+    const body = Object.assign({ industryCustomRows: {}, industryRowEdits: edits }, extra || {});
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, session, body);
+    return { status: res.status, json: await res.json() };
+  };
+  const editRow = ek => d1.rows('SELECT payload_json FROM industry_row_edits WHERE edit_key = ?', ek)[0] || null;
+  const e1 = await invEdit(CUSTOM_P5, { [`WF::hsp_inv_moves::${adj.id}`]: { company: 'La Una', voided: true, rev: 1 } });
+  const e2 = await invEdit(CUSTOM_P5, { [`Hospitality & Resorts::Stock Movements::${adj.id}`]: { company: 'La Una', primaryId: adj.id, voided: true, void_snapshot: { domainTblKey: 'hsp_inv_moves' }, rev: 1 } });
+  const e3 = await invEdit(CUSTOM_P5, { 'WF::hsp_inv_moves::MOV-LAU-GRN-P5GATE01': { company: 'La Una', voided: true, rev: 1 } });
+  ok('NEGATIVE: a Custom seat cannot void a posted count variance through a row edit (workflow key or void key); voiding a receipt still works (control)',
+    e1.status === 403 && e2.status === 403 && !editRow(`WF::hsp_inv_moves::${adj.id}`) && !editRow(`Hospitality & Resorts::Stock Movements::${adj.id}`)
+    && e3.status === 200 && Boolean(editRow('WF::hsp_inv_moves::MOV-LAU-GRN-P5GATE01')), { e1, e2, e3 });
+  // The count the adjustment closed: a client count row closed by its adjustment cannot be changed by a Custom seat.
+  const cntClient = { id: 'CNT-LAU-P5GATE01', company: 'La Una', date: p5Day, store: 'Pool Bar', count_point: 'close', lines: [{ sku: 'GIN-700', full: 2, partials: [] }], rev: 1 };
+  const adj2 = { id: 'MOV-LAU-ADJ-P5GATE02', company: 'La Una', date: p5Day, kind: 'count_adjust', count_id: cntClient.id, to_store: 'Pool Bar', lines: [{ sku: 'GIN-700', qty: -0.5 }], rev: 1 };
+  const cntStore = async (session, rows) => {
+    const body = { industryCustomRows: { hsp_inv_counts: rows }, industryRowEdits: {} };
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, session, body);
+    return { status: res.status, json: await res.json() };
+  };
+  const c1 = await cntStore(CUSTOM_P5, [cntClient]);
+  const c2 = await invStore(SUP_P5, [adj2]);
+  const c3 = await cntStore(CUSTOM_P5, [Object.assign({}, cntClient, { count_point: 'open', lines: [{ sku: 'GIN-700', full: 9, partials: [] }], rev: 2 })]);
+  const c4 = await invEdit(CUSTOM_P5, { [`WF::hsp_inv_counts::${cntClient.id}`]: { company: 'La Una', voided: true, rev: 1 } });
+  const cntRowNow = d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_counts' AND row_id = ?", cntClient.id).map(r => JSON.parse(r.payload_json))[0];
+  ok('NEGATIVE: once a count is posted, a Custom seat cannot change its lines or count point, or void it',
+    c1.status === 200 && c2.status === 200 && c3.status === 403 && c4.status === 403 && cntRowNow && cntRowNow.count_point === 'close' && cntRowNow.lines[0].full === 2,
+    { c1, c2, c3, c4, cntRowNow });
+
+  // Case and primaryId do not get around the gate (the Command Center upper-cases ids and reads primaryId),
+  // a void cannot be planted on the next adjustment ref, and till rows stay out of reach in any case.
+  const lowAdj = adj.id.toLowerCase();
+  const k1 = await invEdit(CUSTOM_P5, { [`WF::hsp_inv_moves::${lowAdj}`]: { company: 'La Una', voided: true, rev: 1 } });
+  const k2 = await invEdit(CUSTOM_P5, { 'wf::hsp_inv_moves::MOV-LAU-GRN-P5GATE01': { company: 'La Una', primaryId: adj.id, voided_at: '2026-12-09T10:00:00Z', rev: 2 } });
+  const k3 = await invEdit(CUSTOM_P5, { [`WF::hsp_inv_counts::${cntClient.id.toLowerCase()}`]: { company: 'La Una', voided: true, rev: 1 } });
+  const k4 = await invEdit(ENTRY_P5, { 'WF::hsp_inv_moves::MOV-LAU-ADJ-20261209-0A1B2C3D': { company: 'La Una', voided_at: '2026-12-09T10:00:00Z', rev: 1 } });
+  const k5 = await invStore(CUSTOM_P5, [{ id: 'MOV-LAU-ADJ-20261209-0A1B2C3D', company: 'La Una', date: p5Day, kind: 'grn', to_store: 'Main Store', voided: true, lines: [{ sku: 'GIN-700', qty: 1, cost: 1 }], rev: 1 }]);
+  const k6 = await invStore(CUSTOM_P5, [{ id: lowAdj, company: 'La Una', date: p5Day, kind: 'grn', to_store: 'Main Store', voided: true, lines: [{ sku: 'GIN-700', qty: 1, cost: 1 }], rev: 1 }]);
+  const editKeysNow = d1.rows('SELECT edit_key FROM industry_row_edits').map(x => x.edit_key);
+  ok('NEGATIVE: a lowercase key, a primaryId, a planted void on the next adjustment ref, or a lowercase twin row cannot hide a posted adjustment or a closed count',
+    [k1, k2, k3, k4, k5, k6].every(x => x.status === 403)
+    && !editKeysNow.some(k => /hsp_inv_(moves|counts)::(mov-lau-adj|cnt-lau-p5gate01|MOV-LAU-ADJ-20261209-0A1B2C3D)/i.test(k) || k === 'wf::hsp_inv_moves::MOV-LAU-GRN-P5GATE01')
+    && d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND (row_id = ? OR row_id = 'MOV-LAU-ADJ-20261209-0A1B2C3D')", lowAdj)[0].n === 0,
+    { k1, k2, k3, k4, k5, k6, editKeysNow });
+  // One edit can reach both buckets (the key's and the snapshot's): every id is checked against both.
+  const x1 = await invEdit(CUSTOM_P5, { 'WF::hsp_inv_counts::JUNK': { company: 'La Una', voided: true, primaryId: adj.id, void_snapshot: { domainTblKey: 'hsp_inv_moves' }, rev: 1 } });
+  const x2 = await invEdit(CUSTOM_P5, { [`Hospitality & Resorts::hsp_inv_counts::${cntClient.id}`]: { company: 'La Una', voided: true, void_snapshot: { domainTblKey: 'hsp_inv_moves' }, rev: 1 } });
+  const x3 = await invEdit(CUSTOM_P5, { 'WF::hsp_inv_moves::JUNK': { company: 'La Una', voided: true, primaryId: cntClient.id, void_snapshot: { domainTblKey: 'hsp_inv_counts' }, rev: 1 } });
+  const x4 = await invEdit(CUSTOM_P5, { 'WF::hsp_inv_moves::JUNK2': { company: 'La Una', voided: true, primaryId: [adj.id], rev: 1 } });
+  ok('NEGATIVE: an edit naming one bucket in its key and the other in its snapshot, or a non-text primaryId, cannot void a posted adjustment or a closed count',
+    [x1, x2, x3].every(x => x.status === 403) && (x4.status === 403 || x4.json.ignoredServerOwned === 1) && !editRow('WF::hsp_inv_counts::JUNK') && !editRow(`Hospitality & Resorts::hsp_inv_counts::${cntClient.id}`) && !editRow('WF::hsp_inv_moves::JUNK') && !editRow('WF::hsp_inv_moves::JUNK2'),
+    { x1, x2, x3, x4 });
+  // A lowercase twin of a till row (a custom row, not an edit) is ignored as server-owned too.
+  const twinStore = async (session, bucket, rows) => {
+    const body = { industryCustomRows: { [bucket]: rows }, industryRowEdits: {} };
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, session, body);
+    return { status: res.status, json: await res.json() };
+  };
+  const twinId = 'hsp-depl-pos-launa-20261209-abcdef';
+  const t1 = await twinStore(CUSTOM_P5, 'hsp_inv_depletion', [{ id: twinId, company: 'La Una', voided: true, void_reason: 'x', updated_at: '9999-12-31T00:00:00Z', rev: 1 }]);
+  const t2 = await twinStore(CUSTOM_P5, 'hsp_pos', [{ id: ['POS-LAUNA-20261209-ABCDEF'], company: 'La Una', voided: true, rev: 1 }]);
+  const t3 = await twinStore(CUSTOM_P5, 'hsp_pos', [{ id: '', code: ['POS-LAUNA-20261209-ABCDEF'], company: 'La Una', voided: true, rev: 1 }]);
+  ok('NEGATIVE: a lowercase voided twin of a till depletion row (or a list id naming a till row) is ignored as server-owned and never stored',
+    t1.json.ignoredServerOwned === 1 && t2.json.ignoredServerOwned === 1 && t3.json.ignoredServerOwned === 1 && d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE UPPER(row_id) = ?", twinId.toUpperCase())[0].n === 0
+    && isServerOwnedCustomRow('hsp_pos', 'pos-launa-20261209-abcdef') && isServerOwnedCustomRow('hsp_inv_counts', 'hsp-cnt-pos-launa-cntp5open0001'), { t1, t2, t3 });
+  // The stock engine reads ids from `id` only: a resave with an empty or zero id (ref in code) is refused.
+  const adjStored = moveRow(adj.id);
+  const r1 = await invStore(ENTRY_P5, [Object.assign({}, adjStored, { id: '', code: adj.id, rev: Number(adjStored.rev || 1) + 1 })]);
+  const r2 = await invStore(ENTRY_P5, [Object.assign({}, adjStored, { id: 0, code: adj.id, rev: Number(adjStored.rev || 1) + 1 })]);
+  const r3 = await invStore(ENTRY_P5, [moveRow(adj.id)]);
+  ok('an Entry seat unchanged resend of the posted adjustment it holds still saves (control)', r3.status === 200 && moveRow(adj.id)?.kind === 'count_adjust', r3);
+  ok('NEGATIVE: an Entry seat cannot resave a posted adjustment with an empty or zero id (the ref only in code)',
+    r1.status === 403 && r2.status === 403 && moveRow(adj.id)?.id === adj.id, { r1, r2, stored: moveRow(adj.id) });
+  const tillLow = 'WF::hsp_inv_depletion::hsp-depl-pos-launa-20261201-abcdef';
+  const k7 = await invEdit(ENTRY_P5, {
+    [tillLow]: { company: 'La Una', voided_at: '2026-12-09T10:00:00Z', rev: 1 },
+    'Hospitality & Resorts::Outlet Depletion::anything': { company: 'La Una', primaryId: 'HSP-DEPL-POS-LAUNA-20261201-ABCDEF', voided: true, void_snapshot: { domainTblKey: 'hsp_inv_depletion' }, rev: 1 }
+  });
+  ok('NEGATIVE: a lowercase till key or a primaryId naming a till row is ignored as server-owned, not stored',
+    k7.status === 200 && k7.json.ignoredServerOwned === 2 && !editRow(tillLow) && !editRow('Hospitality & Resorts::Outlet Depletion::anything')
+    && isServerOwnedRowEditKey(tillLow) && isServerOwnedRowEditKey('x::y::z', { primaryId: 'hsp-cnt-pos-launa-cntp5open0001' }), k7);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
