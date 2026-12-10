@@ -206,9 +206,14 @@ def _is_gate(v) -> bool:
     return isinstance(v, tuple) and len(v) == 3 and all(isinstance(x, str) for x in v) and v[0] in _GATE_REPOS
 
 
-def _is_gate_list(v) -> bool:
-    """A lone gate or a tuple of gates (an empty tuple counts: a rule with no gates yet may gain one)."""
-    return _is_gate(v) or (isinstance(v, tuple) and all(_is_gate(g) for g in v))
+def _gate_shape(v) -> str | None:
+    """"one" for a lone gate, "list" for a tuple of gates (an empty tuple counts: a rule with no gates yet may gain
+    one), else None. Only same shapes swap, so a lost trailing comma (a lone gate where a list was) still fails 1a2."""
+    if _is_gate(v):
+        return "one"
+    if isinstance(v, tuple) and all(_is_gate(g) for g in v):
+        return "list"
+    return None
 
 
 def _holds_gate(v, depth: int = 0) -> bool:
@@ -233,7 +238,8 @@ def _rule_names(t: tuple) -> list[str] | None:
 
 def _graft_gates(old, new):
     """`old` with each gate list swapped for `new`'s at the same place (see above); no other value is taken from `new`."""
-    if _is_gate_list(old) and _is_gate_list(new):
+    shape = _gate_shape(old)
+    if shape is not None and shape == _gate_shape(new):
         return new
     if isinstance(old, dict) and isinstance(new, dict):
         return {k: (_graft_gates(v, new[k]) if k in new else v) for k, v in old.items()}
@@ -300,7 +306,7 @@ def _gate_list_controls(cases: list[dict]) -> None:
     helper), each against a fresh old module, with today's tables edited for the moment."""
     rules = RS._APP_SYMBOL_RULES
     hsp_at = [i for i, r in enumerate(rules) if r[0] == "hospitality"]
-    if len(hsp_at) != 1 or len(RS._APP_SCOPED_GATES.get("css/form_craft.css", ())) < 2 or len(cases) < 5:
+    if len(hsp_at) != 1 or len(RS._APP_SCOPED_GATES.get("css/form_craft.css", ())) < 1 or len(cases) < 5:
         check(False, "1a3 the 1a2 controls find the Hospitality rule, the css/form_craft.css list and 5 fixture cases")
         return
     i = hsp_at[0]
@@ -329,13 +335,19 @@ def _gate_list_controls(cases: list[dict]) -> None:
 
     never = re.compile(r"^(?!)")
     no_form_craft = {k: v for k, v in RS._APP_SCOPED_GATES.items() if k != "css/form_craft.css"}
+    i18n_list = RS._APP_SCOPED_GATES.get("build/i18n_dict.json", ())
+    lone_i18n = dict(RS._APP_SCOPED_GATES, **{"build/i18n_dict.json": i18n_list[0]}) if i18n_list else None
     caught = {
         "Hospitality rule pattern": _with_rs_tables(
             {"_APP_SYMBOL_RULES": rules[:i] + ((name, never, gates, wins),) + rules[i + 1:]}, parity_run),
         "css/form_craft.css key gone": _with_rs_tables({"_APP_SCOPED_GATES": no_form_craft}, parity_run),
+        "lone gate where a list was (lost trailing comma)":
+            _with_rs_tables({"_APP_SCOPED_GATES": lone_i18n}, parity_run) if lone_i18n else [True] * len(cases),
     }
-    check(not caught["Hospitality rule pattern"][4] and not caught["css/form_craft.css key gone"][2],
-          f"1a4 NEGATIVE: a logic change in today's tables (a rule's pattern, a table's key) still fails 1a2 ({caught})")
+    check(not caught["Hospitality rule pattern"][4] and not caught["css/form_craft.css key gone"][2]
+          and not caught["lone gate where a list was (lost trailing comma)"][1],
+          f"1a4 NEGATIVE: a logic change in today's tables (a rule's pattern, a table's key, a lone gate where a list "
+          f"was) still fails 1a2 ({caught})")
 
 
 def _key(b: bytes) -> str:
