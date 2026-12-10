@@ -485,7 +485,8 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"), # Phase 2 Hospitality Floor, Beach & Cabana Studio, qr_token Phase 6 hook & pos_floor_sync / pos_catalog_sync parity
     ("isabi-app", "build/verify_hsp_pos_phase3.mjs", "node"), # Phase 3 Hospitality menu KDS course, SLA & trilingual fields; edge / server.py parity
     ("isabi-app", "build/verify_hsp_pos_phase4.mjs", "node"), # Phase 4 Hospitality split check, multi-rail tender, member folios & 0% VAT tips
-    ("isabi-app", "build/verify_hub_badge_fields.mjs", "node"),  # hub badges read counts their compute returns (static audit) and show on rail + hub tabs, seat lenses, EN/AR/FR
+    ("isabi-app", "build/verify_hub_badge_reads.mjs", "node"),  # no browser: every hub badge reads a count its compute function returns (static audit, every ticket runs it)
+    ("isabi-app", "build/verify_hub_badge_fields.mjs", "node"),  # hub badge pills on rail + hub tabs equal the compute counts, seat lenses, EN/AR/FR
     ("isabi-app", "build/verify_server_json_constants.py", "python"),  # server.py reads NaN / Infinity in a request body as bad JSON, like the edge's JSON.parse
     ("isabi", "build/verify_release_fast_track.py", "python"), # Deterministic diff-scoped fast-track classifier, sync_app subsetting, pass-cache isolation & post-sweep
     ("isabi", "build/verify_gate_clock.py", "python"),         # a gate's limit is its own time: its queue for the browser slot does not count (_gate_clock.py)

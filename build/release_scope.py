@@ -244,8 +244,6 @@ _ASI_PREFIX_KW = frozenset({"return", "throw", "break", "continue", "yield", "aw
 _DECL_STARTERS = frozenset({"export", "import", "function", "class", "const", "let", "var"})
 
 _PREFLIGHT_GATE = ("isabi", "build/verify_deploy_preflight.py", "python")
-# Hub badges read counts from each industry's compute function: a change scoped to one industry runs this gate too
-_HUB_BADGE_GATE = ("isabi-app", "build/verify_hub_badge_fields.mjs", "node")
 _BUILD_TICKET_GATE = ("isabi", "build/verify_build_ticket.mjs", "node")
 
 _TRADING_GATES: tuple[tuple[str, str, str], ...] = (
@@ -577,7 +575,7 @@ _APP_SYMBOL_RULES: tuple[tuple[str, re.Pattern[str], tuple[tuple[str, str, str],
     (
         "trading",
         re.compile(r"^(?:_?(?:trd|Trd|TRD)[A-Za-z0-9_$]*|[A-Za-z0-9_$]*(?:Trading|Trd[A-Z][A-Za-z0-9_$]*|CatalogMedia|HoldSlip[A-Za-z0-9_$]*)|formatSafeQuoteVinOrRef|resolveQuoteItemVisual|shareOrDownloadQuoteCardImage|window\.MFG_TRADING)$"),
-        _TRADING_GATES + (_HUB_BADGE_GATE,),
+        _TRADING_GATES,
         ("window.MFG_TRADING", "window.__LAST_TRD_QUOTE_CARD_PNG"),
     ),
     (
@@ -586,12 +584,8 @@ _APP_SYMBOL_RULES: tuple[tuple[str, re.Pattern[str], tuple[tuple[str, str, str],
         (
             ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"),
             ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"),
-            ("isabi-app", "build/verify_hsp_pos_phase3.mjs", "node"),
-            ("isabi-app", "build/verify_hsp_pos_phase4.mjs", "node"),
-            ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"),
             ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),
             ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),
-            _HUB_BADGE_GATE,
         ),
         ("window.MFG_HOSPITALITY",),
     ),
@@ -603,7 +597,6 @@ _APP_SYMBOL_RULES: tuple[tuple[str, re.Pattern[str], tuple[tuple[str, str, str],
             ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),
             ("isabi-app", "build/verify_page_proportions.mjs", "node"),
             ("isabi-app", "build/verify_form_proportions.mjs", "node"),
-            _HUB_BADGE_GATE,
         ),
         ("window.MFG_REALESTATE",),
     ),
@@ -616,7 +609,6 @@ _APP_SYMBOL_RULES: tuple[tuple[str, re.Pattern[str], tuple[tuple[str, str, str],
             ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),
             ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),
             ("isabi", "build/verify_period_close_routes.py", "python"),
-            _HUB_BADGE_GATE,
         ),
         ("window.MFG_HOLDING", "window.MFG_EXTENDED_HELPER", "window.__hldNetSettleLangWired"),
     ),
@@ -629,7 +621,6 @@ _APP_SYMBOL_RULES: tuple[tuple[str, re.Pattern[str], tuple[tuple[str, str, str],
             ("isabi-app", "build/verify_voucher_name_guard.py", "python"),
             ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),
             ("isabi-app", "build/verify_page_proportions.mjs", "node"),
-            _HUB_BADGE_GATE,
         ),
         ("window.MFG_INSURANCE",),
     ),

@@ -1193,6 +1193,13 @@
       "costSecs": 60,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_hub_badge_reads.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_hub_badge_fields.mjs": {
       "covers": "all",
       "views": "all",
