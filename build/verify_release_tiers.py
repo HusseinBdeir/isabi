@@ -1158,15 +1158,23 @@ def main() -> int:
     # only when that read worked and the room holds every row of this PC.
     print("4d. one fleet-wide count through the release room")
 
-    class FakeRoom:
-        """The room's /release/tiers as release.js keeps it: seq order, a known id kept as first written, pages."""
+    room_now = TSR._parse_iso_ms("2026-12-11T12:00:00Z")
 
-        def __init__(self) -> None:
+    class FakeRoom:
+        """The room's /release/tiers as release.js keeps it: seq order, a known or withdrawn id kept as first written,
+        pages, each PC's last word (report), tombstones (withdraw), one room id, the room's clock."""
+
+        def __init__(self, room_id: str = "room-1", base: str = "https://room.test/release") -> None:
             self.rows: list[dict] = []
             self.next_seq = 1
             self.page = TSR.RT.FLEET_PAGE_ROWS
-            self.fail_pull = self.fail_add = False
+            self.fail_pull = self.fail_add = self.fail_report = False
             self.calls: list[tuple[str, int]] = []
+            self.pcs: dict[str, dict] = {}
+            self.room_id, self.base_url, self.now_ms = room_id, base, room_now
+
+        def base(self) -> str:
+            return self.base_url
 
         def pull(self, after: int, limit: int = 500) -> dict:
             self.calls.append(("pull", after))
@@ -1174,22 +1182,43 @@ def main() -> int:
                 raise RuntimeError("room down")
             newer = [r for r in self.rows if r["seq"] > after]
             page = newer[: min(limit, self.page)]
-            return {"ok": True, "rows": [{"seq": r["seq"], "id": r["id"], "pc": r["pc"], "row": r["row"]} for r in page],
+            return {"ok": True, "roomId": self.room_id,
+                    "rows": [{"seq": r["seq"], "id": r["id"], "pc": r["pc"], "row": r["row"]} for r in page],
                     "lastSeq": page[-1]["seq"] if page else after, "more": len(newer) > len(page),
-                    "rev": str(self.rows[-1]["seq"] if self.rows else 0)}
+                    "rev": str(max((r["seq"] for r in self.rows), default=0)), "pcs": list(self.pcs.values()),
+                    "serverTime": self.now_ms}
+
+        def _insert(self, rid: str, pc: str, row: dict) -> None:
+            self.rows.append({"seq": self.next_seq, "id": rid, "pc": pc, "row": json.loads(json.dumps(row))})
+            self.next_seq += 1
 
         def add(self, rows: list[dict]) -> dict:
             self.calls.append(("add", len(rows)))
             if self.fail_add:
                 raise RuntimeError("room refused")
             assert len(rows) <= TSR.RT.FLEET_ADD_MAX_ROWS
+            assert all(len(json.dumps(r).encode("utf-8")) <= 4096 for r in rows), "a row past the room's 4 KB"
             known = {r["id"] for r in self.rows}
             for r in rows:
-                if r["id"] not in known:
+                if r["id"] not in known and "x-" + r["id"][2:] not in known:
                     known.add(r["id"])
-                    self.rows.append({"seq": self.next_seq, "id": r["id"], "pc": r["pc"], "row": json.loads(json.dumps(r))})
-                    self.next_seq += 1
+                    self._insert(r["id"], r["pc"], r)
             return {"ok": True}
+
+        def report(self, pc: str, unsent: int, newest: str) -> dict:
+            self.calls.append(("report", unsent))
+            if self.fail_report:
+                raise RuntimeError("report refused")
+            self.pcs[pc] = {"pc": pc, "unsent": unsent, "newest": newest, "reportedAt": self.now_ms}
+            return {"ok": True}
+
+        def withdraw(self, row_id: str, by: str, why: str = "") -> dict:
+            tomb = "x-" + row_id[2:]
+            if any(r["id"] == tomb for r in self.rows):
+                return {"ok": True, "withdrawn": False, "already": True}
+            self._insert(tomb, by, {"id": tomb, "pc": by, "withdraws": row_id, "why": why})
+            self.rows = [r for r in self.rows if r["id"] != row_id]
+            return {"ok": True, "withdrawn": True}
 
     fl_dir = Path(_TMP_CACHE) / "fleet"
     fl_dir.mkdir(parents=True, exist_ok=True)
@@ -1250,7 +1279,7 @@ def main() -> int:
         check(adds_after == adds_before and f_a3["evidenceBatches"] == 16 and f_a3["totalRows"] == f_a2["totalRows"],
               "4d.3 a row the room already holds is never sent again, and is counted once though both the log and the room hold it")
         lk60 = [b for b in TSR._lead_batches(sorted(
-            ({**r["row"], "pc": r["pc"]} for r in room.rows), key=lambda r: (str(r.get("at") or ""), str(r.get("pc") or ""), int(r.get("n") or 0))))
+            ({**r["row"], "pc": r["pc"]} for r in room.rows), key=lambda r: (str(r.get("pc") or ""), int(r.get("n") or 0))))
             if b.get("lockId") == "lk60"]
         check(len(lk60) == 1 and not lk60[0].get("failedGate") and f_b1["evidenceBatches"] == 16,
               "4d.4 on another PC, two rows of one lock logged in the same second keep their order (line number): the run "
@@ -1268,8 +1297,10 @@ def main() -> int:
         c_a4 = f_a4["tiers"]["cosmetic"]
         check(c_a4["misses"] == 1 and c_a4["ownMisses"] == 0 and not c_a4["ready"] and f_a4["switchSetting"] == ""
               and f_a4["missCount"] == 1 and f_a4["ownMissCount"] == 0
-              and f_a4["misses"] == [{"at": "2026-12-11T05:00:00Z", "version": "19.6.700", "releaseTier": "cosmetic",
-                                      "tierMissGate": "isabi-app/build/verify_table_craft.mjs", "pc": "PcB", "own": False}]
+              and [{k: v for k, v in m.items() if k != "id"} for m in f_a4["misses"]]
+              == [{"at": "2026-12-11T05:00:00Z", "version": "19.6.700", "releaseTier": "cosmetic",
+                   "tierMissGate": "isabi-app/build/verify_table_craft.mjs", "pc": "PcB", "own": False}]
+              and TSR.RT.FLEET_ROW_ID_RE.match(f_a4["misses"][0]["id"]) and f"[{f_a4['misses'][0]['id']}]" in t_a4
               and f_b2["tiers"]["cosmetic"]["ownMisses"] == 1 and f_b2["misses"][0]["own"] is True
               and "MISS 2026-12-11T05:00:00Z v19.6.700 (Cosmetic) on PcB" in t_a4,
               "4d.5 a miss a preflight logged on another PC holds the tier back on this PC's report too, named with its PC "
@@ -1282,6 +1313,7 @@ def main() -> int:
         for i in range(15):
             room_c.add([TSR.RT.fleet_row(_frow(90 + i, "shared", f"2026-12-11T00:{10 + i}:00Z"), pc="PcD", n=i,
                                          line=json.dumps(_frow(90 + i, "shared", f"2026-12-11T00:{10 + i}:00Z")))])
+        room_c.report("PcD", 0, room_c.rows[-1]["id"])
         f_c1 = rep_on(log_c, cache_c, "PcC", room_c)
         room_c.fail_pull = True
         f_c2 = rep_on(log_c, cache_c, "PcC", room_c)
@@ -1305,7 +1337,7 @@ def main() -> int:
               "4d.7 a row of this PC the room did not take keeps the count unchecked until a later run sends it")
 
         # The room was cleared (its newest seq went back): everything is read again and this PC's rows sent again.
-        room_c.rows = []
+        room_c.rows, room_c.pcs = [], {}
         f_c5 = rep_on(log_c, cache_c, "PcC", room_c)
         check(f_c5["fleet"]["checked"] and len(room_c.rows) == 11 and f_c5["evidenceBatches"] == 11
               and [d["pc"] for d in f_c5["fleet"]["pcs"]] == ["PcC"],
@@ -1316,10 +1348,97 @@ def main() -> int:
         room_p.page = 3
         for r in room.rows:
             room_p.add([r["row"]])
+        room_p.pcs = dict(room.pcs)
         f_p = rep_on(log_b, fl_dir / "p-cache.json", "PcB", room_p)
         check(f_p["fleet"]["checked"] and f_p["evidenceBatches"] == f_a4["evidenceBatches"]
               and sum(1 for c in room_p.calls if c[0] == "pull") >= len(room.rows) // 3,
               "4d.9 the room is read page by page to its end")
+
+        # Red-team 2026-12-11 (round 1, Medium): "checked" also needs every other PC's word that the room holds all of
+        # its rows, said within a day; a PC silent 14 days counts as retired (named, not waited for).
+        b_said = dict(room.pcs["PcB"])
+        room.pcs["PcB"] = {**b_said, "reportedAt": room_now - 25 * 3600 * 1000}
+        f_stale = rep_on(log_a, cache_a, "PcA")
+        room.pcs["PcB"] = {**b_said, "unsent": 2}
+        f_unsent = rep_on(log_a, cache_a, "PcA")
+        room.pcs["PcB"] = {**b_said, "newest": "t-" + "f" * 32}
+        f_behind = rep_on(log_a, cache_a, "PcA")
+        room.pcs["PcB"] = {**b_said, "reportedAt": room_now - 15 * 24 * 3600 * 1000}
+        f_retired = rep_on(log_a, cache_a, "PcA")
+        del room.pcs["PcB"]
+        f_silent = rep_on(log_a, cache_a, "PcA")
+        room.pcs["PcB"] = b_said
+        f_back = rep_on(log_a, cache_a, "PcA")
+        check(not f_stale["fleet"]["checked"] and "PcB last said it sent its rows 25 h ago" in f_stale["fleet"]["error"]
+              and not f_unsent["fleet"]["checked"] and "PcB has 2 rows not in the release room yet" in f_unsent["fleet"]["error"]
+              and not f_behind["fleet"]["checked"] and "PcB's newest row is not in the release room" in f_behind["fleet"]["error"]
+              and f_retired["fleet"]["checked"] and "PcB silent 14 days: counted as retired" in TSR.format_report(f_retired)
+              and not f_silent["fleet"]["checked"] and "PcB has rows here but never said it sent them all" in f_silent["fleet"]["error"]
+              and f_back["fleet"]["checked"] and room.pcs["PcA"]["unsent"] == 0,
+              "4d.13 another PC's word: silent a day, rows unsent, newest row missing, or never said: unchecked; silent 14 "
+              "days: retired; this PC says its own word on every run")
+
+        # Red-team round 1 (Medium): a cached copy is only trusted for the room it was read from.
+        room2 = FakeRoom(room_id="room-2")   # same address, made again: A's rows are re-sent
+        f_r2 = rep_on(log_a, cache_a, "PcA", room2)
+        room3 = FakeRoom(room_id="room-3", base="https://other.test/release")   # another address
+        f_r3 = rep_on(log_a, cache_a, "PcA", room3)
+        check(f_r2["fleet"]["checked"] and len(room2.rows) == len(rows_a) - 1 and f_r2["evidenceBatches"] == 15
+              and f_r3["fleet"]["checked"] and len(room3.rows) == len(rows_a) - 1 and f_r3["fleet"]["roomId"] == "room-3",
+              f"4d.14 a room made again, or another room's address, is read from its start and this PC's rows sent to it "
+              f"({len(room2.rows)}, {len(room3.rows)})")
+
+        # Red-team round 1 (Medium): a false miss is withdrawn on the owner's word, on every PC, its own log's copy too.
+        miss_id = f_a4["misses"][0]["id"]
+        ok_w, msg_w = TSR.withdraw_row(miss_id, "a flaky gate outside the tier", room=room, by="PcA")
+        f_a5 = rep_on(log_a, cache_a, "PcA")
+        f_b3 = rep_on(log_b, cache_b, "PcB")
+        adds_b = [c for c in room.calls if c[0] == "add"]
+        ok_w2, msg_w2 = TSR.withdraw_row(miss_id, "again", room=room)
+        bad_w = TSR.withdraw_row("pf-b", "x", room=room)
+        check(ok_w and "withdrawn" in msg_w and f_a5["missCount"] == 0 and f_a5["tiers"]["cosmetic"]["ready"]
+              and f_a5["switchSetting"] == "cosmetic" and f_b3["missCount"] == 0 and f_b3["tiers"]["cosmetic"]["ownMisses"] == 0
+              and f_b3["fleet"]["checked"] and not any(r["id"] == miss_id for r in room.rows)
+              and ok_w2 and "already" in msg_w2 and bad_w[0] is False,
+              "4d.15 a withdrawn row counts on no PC (the PC that logged it neither counts nor sends it again)")
+
+        # Red-team round 1 (Medium): the live log offers the switch only from a count every PC is in.
+        live_ready = fl_dir / "live-ready.jsonl"
+        _write_log(live_ready, rows_a + [_frow(70, "cosmetic", "2026-12-11T04:00:00Z")])
+        saved_default0 = TSR.RT.DEFAULT_SHADOW_LOG
+        try:
+            TSR.RT.DEFAULT_SHADOW_LOG = live_ready
+            f_lv_local = TSR.summarize_shadow_log(live_ready, drill_receipt=drill_ok_p, fleet=False, pc="PcA")
+            os.environ[TSR.RT.FLEET_ENV] = "off"
+            f_lv_off = TSR.summarize_shadow_log(live_ready, drill_receipt=drill_ok_p, pc="PcA")
+            os.environ.pop(TSR.RT.FLEET_ENV, None)
+            f_lv_git = TSR.summarize_shadow_log(live_ready, drill_receipt=drill_ok_p, pc="PcA",
+                                                fleet_cache=fl_dir / "lv-cache.json")   # git backend: no room
+        finally:
+            TSR.RT.DEFAULT_SHADOW_LOG = saved_default0
+        check(all(f["tiers"]["cosmetic"]["ready"] and f["switchSetting"] == "" and f["switchWaitsForFleet"]
+                  for f in (f_lv_local, f_lv_off, f_lv_git))
+              and "no tier is offered from one PC's count of the live log" in TSR.format_report(f_lv_off)
+              and not f_lv_git["fleet"]["checked"],
+              "4d.16 on the live log, --local, ISABI_TIER_FLEET=off and no room each count one PC: no tier is offered")
+
+        # Red-team round 1 (Low): a malformed row from the room never stops a report; a row stays under 4 KB whatever
+        # its script; CI never reads the room.
+        room_m = FakeRoom()
+        room_m._insert("t-" + "a" * 32, "PcZ", {"id": "t-" + "a" * 32, "pc": "PcZ", "n": "x", "at": "2026-12-11T01:00:00Z",
+                                               "source": "lead", "lockId": "lk-z", "releaseScope": "full", "releaseTier": "shared"})
+        room_m.report("PcZ", 0, "t-" + "a" * 32)
+        f_m = rep_on(log_b, fl_dir / "m-cache.json", "PcB", room_m)
+        wide = TSR.RT.fleet_row({"source": "lead", "holder": "م" * 500, "failedGate": "\U0001F600" * 300, "lockSecs": float("nan")},
+                                pc="PcA", n=3, line="x")
+        os.environ["GITHUB_ACTIONS"] = "true"
+        ci_room = TSR.RT.FleetRoom.available()
+        os.environ.pop("GITHUB_ACTIONS", None)
+        check(f_m["fleet"]["checked"] and f_m["distinctBatches"] >= 2
+              and len(json.dumps(wide).encode("utf-8")) < 4096 and len(wide["holder"].encode("utf-8")) <= 200
+              and "lockSecs" not in wide and ci_room is False,
+              "4d.17 a room row with a bad line number is read, not a crash; a row's text is capped in bytes; CI never "
+              "reads the room")
 
         # This PC's live log only: a test's log beside its batch log is counted alone; ISABI_TIER_FLEET=off as well.
         f_off_local = TSR.summarize_shadow_log(log_a, drill_receipt=drill_ok_p, pc="PcA")

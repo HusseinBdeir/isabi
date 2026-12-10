@@ -594,10 +594,12 @@ FLEET_ROW_KEYS: tuple[str, ...] = (
     "timedOut", "tierMiss", "tierMissGate", "tierNarrowed", "lockSecs",
 )
 FLEET_ROW_ID_RE = re.compile(r"^t-[0-9a-f]{32}$")
+FLEET_TOMB_ID_RE = re.compile(r"^x-[0-9a-f]{32}$")   # the room's tombstone of a withdrawn row (POST /release/tiers/withdraw)
 FLEET_PC_RE = re.compile(r"^[A-Za-z0-9._ -]{1,64}$")
 FLEET_MIRROR_TIMEOUT_S = 5
 FLEET_ADD_MAX_ROWS = 50      # the room takes at most this many rows per call
 FLEET_PAGE_ROWS = 500        # and gives back at most this many per read
+FLEET_FIELD_MAX_BYTES = 200  # per text field: a row stays well under the room's 4 KB, whatever its script
 
 
 def fleet_off(env: dict | None = None) -> bool:
@@ -634,13 +636,15 @@ def fleet_wanted(row: dict) -> bool:
 def fleet_row(row: dict, *, pc: str, n: int, line: str) -> dict:
     """The room's copy of one logged row: the fields the report reads, the PC that logged it and its line number there
     (`n`, which orders two rows of one second)."""
-    out: dict[str, Any] = {"id": fleet_row_id(line), "pc": pc, "n": int(n)}
+    out: dict[str, Any] = {"id": fleet_row_id(line), "pc": pc, "n": max(0, int(n))}
     for k in FLEET_ROW_KEYS:
         if k not in row:
             continue
         v = row[k]
         if isinstance(v, str):
-            v = v[:300]
+            v = v.encode("utf-8")[:FLEET_FIELD_MAX_BYTES].decode("utf-8", errors="ignore")
+        elif isinstance(v, float) and v != v:   # NaN is no JSON the room reads
+            continue
         elif not isinstance(v, (bool, int, float)) and v is not None:
             continue
         out[k] = v
@@ -655,12 +659,23 @@ class FleetRoom:
 
     @staticmethod
     def available() -> bool:
-        """False on a checkout whose release backend is git (a local remote: tests and old setups)."""
+        """False on a checkout whose release backend is git (a local remote: tests and old setups), and in CI (its
+        offline checks run the report, and touch nothing live)."""
+        if any(str(os.environ.get(k) or "").strip().lower() in ("1", "true", "yes") for k in ("GITHUB_ACTIONS", "CI")):
+            return False
         import release_lock as RL   # not at the top: release_batch and sync_app import this module
         try:
             return RL._release_backend(RL.ISABI_ROOT) == "cloudflare"
         except Exception:   # noqa: BLE001 - no backend, no room
             return False
+
+    def base(self) -> str:
+        """The room's address (a cached copy of another room's rows is never trusted for this one)."""
+        import release_lock as RL
+        try:
+            return RL._cf_config()[0]
+        except Exception:   # noqa: BLE001
+            return ""
 
     def pull(self, after: int, limit: int = FLEET_PAGE_ROWS) -> dict:
         import release_lock as RL
@@ -669,6 +684,14 @@ class FleetRoom:
     def add(self, rows: list[dict]) -> dict:
         import release_lock as RL
         return RL._cf_request("POST", "/tiers/add", {"rows": rows}, timeout=self.timeout)
+
+    def report(self, pc: str, unsent: int, newest: str) -> dict:
+        import release_lock as RL
+        return RL._cf_request("POST", "/tiers/report", {"pc": pc, "unsent": int(unsent), "newest": newest}, timeout=self.timeout)
+
+    def withdraw(self, row_id: str, by: str, why: str = "") -> dict:
+        import release_lock as RL
+        return RL._cf_request("POST", "/tiers/withdraw", {"id": row_id, "by": by, "why": why[:200]}, timeout=self.timeout)
 
 
 def mirror_shadow_row(row: dict, line: str, log_path: str | pathlib.Path, *, room: Any = None) -> bool:
