@@ -1207,6 +1207,13 @@
       "costSecs": 30,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_sidebar_subtab_opt.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 90,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_server_json_constants.py": {
       "covers": "all",
       "views": "all",
