@@ -1363,8 +1363,16 @@ def main() -> int:
         f_unsent = rep_on(log_a, cache_a, "PcA")
         room.pcs["PcB"] = {**b_said, "newest": "t-" + "f" * 32}
         f_behind = rep_on(log_a, cache_a, "PcA")
+        # B's rows end 2026-12-11T05:00Z; a word from 03:00Z is older than them (by more than the hour of drift allowed).
+        room.pcs["PcB"] = {**b_said, "reportedAt": TSR._parse_iso_ms("2026-12-11T03:00:00Z")}
+        f_newer = rep_on(log_a, cache_a, "PcA")
         room.pcs["PcB"] = {**b_said, "reportedAt": room_now - 15 * 24 * 3600 * 1000}
+        f_word_old = rep_on(log_a, cache_a, "PcA")   # word 15 days old, rows from today: still adding rows, not retired
+        room.pcs["PcB"] = b_said
+        room.now_ms = room_now + 15 * 24 * 3600 * 1000   # 15 days on: B's word and B's rows both 15 days old
         f_retired = rep_on(log_a, cache_a, "PcA")
+        room.now_ms = room_now
+        room.pcs["PcA"]["reportedAt"] = room_now
         del room.pcs["PcB"]
         f_silent = rep_on(log_a, cache_a, "PcA")
         room.pcs["PcB"] = b_said
@@ -1372,11 +1380,14 @@ def main() -> int:
         check(not f_stale["fleet"]["checked"] and "PcB last said it sent its rows 25 h ago" in f_stale["fleet"]["error"]
               and not f_unsent["fleet"]["checked"] and "PcB has 2 rows not in the release room yet" in f_unsent["fleet"]["error"]
               and not f_behind["fleet"]["checked"] and "PcB's newest row is not in the release room" in f_behind["fleet"]["error"]
+              and not f_newer["fleet"]["checked"] and "PcB has rows newer than its last word" in f_newer["fleet"]["error"]
+              and not f_word_old["fleet"]["checked"] and "PcB last said it sent its rows 360 h ago" in f_word_old["fleet"]["error"]
               and f_retired["fleet"]["checked"] and "PcB silent 14 days: counted as retired" in TSR.format_report(f_retired)
               and not f_silent["fleet"]["checked"] and "PcB has rows here but never said it sent them all" in f_silent["fleet"]["error"]
               and f_back["fleet"]["checked"] and room.pcs["PcA"]["unsent"] == 0,
-              "4d.13 another PC's word: silent a day, rows unsent, newest row missing, or never said: unchecked; silent 14 "
-              "days: retired; this PC says its own word on every run")
+              "4d.13 another PC's word: silent a day, rows unsent, newest row missing, rows newer than its word, or never "
+              "said: unchecked; retired only when its word and its rows are both 14 days old; this PC says its own word on "
+              f"every run ({f_word_old['fleet']['error'][:80]})")
 
         # Red-team round 1 (Medium): a cached copy is only trusted for the room it was read from.
         room2 = FakeRoom(room_id="room-2")   # same address, made again: A's rows are re-sent
@@ -1396,11 +1407,16 @@ def main() -> int:
         adds_b = [c for c in room.calls if c[0] == "add"]
         ok_w2, msg_w2 = TSR.withdraw_row(miss_id, "again", room=room)
         bad_w = TSR.withdraw_row("pf-b", "x", room=room)
+        t_a5 = TSR.format_report(f_a5)
         check(ok_w and "withdrawn" in msg_w and f_a5["missCount"] == 0 and f_a5["tiers"]["cosmetic"]["ready"]
               and f_a5["switchSetting"] == "cosmetic" and f_b3["missCount"] == 0 and f_b3["tiers"]["cosmetic"]["ownMisses"] == 0
               and f_b3["fleet"]["checked"] and not any(r["id"] == miss_id for r in room.rows)
+              and f_a5["fleet"]["withdrawnCount"] == 1 and f_a5["fleet"]["withdrawn"][0]["id"] == miss_id
+              and f_a5["fleet"]["withdrawn"][0]["by"] == "PcA" and f_b3["fleet"]["withdrawnCount"] == 1
+              and "Withdrawn on the owner's word: 1 row not counted on any PC" in t_a5 and "a flaky gate outside the tier" in t_a5
               and ok_w2 and "already" in msg_w2 and bad_w[0] is False,
-              "4d.15 a withdrawn row counts on no PC (the PC that logged it neither counts nor sends it again)")
+              "4d.15 a withdrawn row counts on no PC (the PC that logged it neither counts nor sends it again), and every "
+              "report names it with who withdrew it and why")
 
         # Red-team round 1 (Medium): the live log offers the switch only from a count every PC is in.
         live_ready = fl_dir / "live-ready.jsonl"
@@ -1431,9 +1447,15 @@ def main() -> int:
         f_m = rep_on(log_b, fl_dir / "m-cache.json", "PcB", room_m)
         wide = TSR.RT.fleet_row({"source": "lead", "holder": "م" * 500, "failedGate": "\U0001F600" * 300, "lockSecs": float("nan")},
                                 pc="PcA", n=3, line="x")
+        gha_saved = os.environ.get("GITHUB_ACTIONS")
         os.environ["GITHUB_ACTIONS"] = "true"
-        ci_room = TSR.RT.FleetRoom.available()
-        os.environ.pop("GITHUB_ACTIONS", None)
+        try:
+            ci_room = TSR.RT.FleetRoom.available()
+        finally:
+            if gha_saved is None:
+                os.environ.pop("GITHUB_ACTIONS", None)
+            else:
+                os.environ["GITHUB_ACTIONS"] = gha_saved
         check(f_m["fleet"]["checked"] and f_m["distinctBatches"] >= 2
               and len(json.dumps(wide).encode("utf-8")) < 4096 and len(wide["holder"].encode("utf-8")) <= 200
               and "lockSecs" not in wide and ci_room is False,

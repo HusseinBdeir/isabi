@@ -135,10 +135,12 @@ class FleetCache:
     """Every PC's rows as last read from one release room: the room's id and address, the read cursor, the rows held,
     and the ids withdrawn there (their tombstones)."""
 
-    def __init__(self, room_id: str = "", base: str = "", last_seq: int = 0, rows: dict | None = None, withdrawn: set | None = None):
+    def __init__(self, room_id: str = "", base: str = "", last_seq: int = 0, rows: dict | None = None,
+                 withdrawn: set | None = None, tombs: dict | None = None):
         self.room_id, self.base, self.last_seq = room_id, base, last_seq
         self.rows: dict[str, dict] = rows or {}
         self.withdrawn: set[str] = withdrawn or set()
+        self.tombs: dict[str, dict] = tombs or {}   # withdrawn id -> {by, why, at}: shown in every report
 
     def reset(self, room_id: str = "", base: str = "") -> None:
         self.__init__(room_id, base)
@@ -156,8 +158,10 @@ def _read_fleet_cache(path: pathlib.Path) -> FleetCache:
         if isinstance(r, dict) and RT.FLEET_ROW_ID_RE.match(str(r.get("id") or "")) and RT.FLEET_PC_RE.match(str(r.get("pc") or "")):
             rows[r["id"]] = r
     withdrawn = {str(w) for w in (doc.get("withdrawn") or []) if RT.FLEET_ROW_ID_RE.match(str(w))}
+    tombs = {k: v for k, v in (doc.get("tombs") or {}).items() if k in withdrawn and isinstance(v, dict)} if isinstance(doc.get("tombs"), dict) else {}
     last = max(0, _as_int(doc.get("lastSeq")))
-    return FleetCache(str(doc.get("roomId") or ""), str(doc.get("base") or ""), last if (rows or withdrawn) else 0, rows, withdrawn)
+    return FleetCache(str(doc.get("roomId") or ""), str(doc.get("base") or ""), last if (rows or withdrawn) else 0, rows,
+                      withdrawn, tombs)
 
 
 def _write_fleet_cache(path: pathlib.Path, c: FleetCache) -> None:
@@ -166,7 +170,7 @@ def _write_fleet_cache(path: pathlib.Path, c: FleetCache) -> None:
         fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"v": 2, "roomId": c.room_id, "base": c.base, "lastSeq": int(c.last_seq), "rows": list(c.rows.values()),
-                       "withdrawn": sorted(c.withdrawn)}, fh, ensure_ascii=False)
+                       "withdrawn": sorted(c.withdrawn), "tombs": c.tombs}, fh, ensure_ascii=False)
         os.replace(tmp, path)
     except OSError:
         pass
@@ -221,6 +225,8 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
                 if RT.FLEET_TOMB_ID_RE.match(rid_r) and RT.FLEET_ROW_ID_RE.match(str(row.get("withdraws") or "")):
                     c.withdrawn.add(row["withdraws"])
                     c.rows.pop(row["withdraws"], None)
+                    c.tombs[row["withdraws"]] = {"by": str(row.get("pc") or rpc)[:64], "why": str(row.get("why") or "")[:200],
+                                                 "at": str(row.get("at") or "")[:32]}
                 elif RT.FLEET_ROW_ID_RE.match(rid_r) and RT.FLEET_PC_RE.match(rpc) and rid_r not in c.withdrawn:
                     c.rows[rid_r] = {**row, "id": rid_r, "pc": rpc}
             nxt = _as_int(res.get("lastSeq"), -1)
@@ -259,13 +265,30 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
         except Exception as exc:   # noqa: BLE001 - the other PCs see this PC's older word (stale after a day)
             problems.append(f"this PC's word did not reach the release room ({_short(exc)})")
         now_ms = server_ms or int(time.time() * 1000)
+        # Each other PC's newest row here (its own clock): a PC still adding rows is never retired, and one whose rows
+        # are newer than its last word (by more than an hour of clock drift) has not said they are all here.
+        newest_at: dict[str, str] = {}
+        for r in c.rows.values():
+            rp = str(r.get("pc") or "")
+            if rp != pc:
+                newest_at[rp] = max(newest_at.get(rp, ""), str(r.get("at") or ""))
         said = {}
         for p in pcs_said:
             ppc = str(p.get("pc") or "")
             if not RT.FLEET_PC_RE.match(ppc) or ppc == pc:
                 continue
-            age = max(0, now_ms - _as_int(p.get("reportedAt"))) / 1000
-            state = "retired" if age > FLEET_PC_RETIRED_S else "stale" if age > FLEET_PC_STALE_S else "ok"
+            said_ms = _as_int(p.get("reportedAt"))
+            age = max(0, now_ms - said_ms) / 1000
+            row_ms = _parse_iso_ms(newest_at.get(ppc, ""))
+            rows_age = max(0, now_ms - row_ms) / 1000 if row_ms else None
+            if age > FLEET_PC_RETIRED_S and (rows_age is None or rows_age > FLEET_PC_RETIRED_S):
+                state = "retired"
+            elif age > FLEET_PC_STALE_S:
+                state = "stale"
+            elif row_ms and row_ms > said_ms + 3600 * 1000:
+                state = "newer"
+            else:
+                state = "ok"
             newest = str(p.get("newest") or "")
             if state == "ok" and _as_int(p.get("unsent")) > 0:
                 state = "unsent"
@@ -275,18 +298,15 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
             info["reports"].append({"pc": ppc, "state": state, "hoursAgo": round(age / 3600, 1), "unsent": _as_int(p.get("unsent"))})
             if state == "stale":
                 problems.append(f"{ppc} last said it sent its rows {age / 3600:.0f} h ago")
+            elif state == "newer":
+                problems.append(f"{ppc} has rows newer than its last word that its rows are all here")
             elif state == "unsent":
                 problems.append(f"{ppc} has {_as_int(p.get('unsent'))} rows not in the release room yet")
             elif state == "behind":
                 problems.append(f"{ppc}'s newest row is not in the release room")
         # A PC whose rows are here but which never said a word (it has no THEO service running the report): its rows may
         # not all be here. One whose newest row is 14 days old counts as retired.
-        newest_at: dict[str, str] = {}
-        for r in c.rows.values():
-            rp = str(r.get("pc") or "")
-            if rp != pc and rp not in said:
-                newest_at[rp] = max(newest_at.get(rp, ""), str(r.get("at") or ""))
-        for rp, at in sorted(newest_at.items()):
+        for rp, at in sorted((k, v) for k, v in newest_at.items() if k not in said):
             at_ms = _parse_iso_ms(at)
             if at_ms and now_ms - at_ms > FLEET_PC_RETIRED_S * 1000:
                 info["reports"].append({"pc": rp, "state": "retired", "hoursAgo": round((now_ms - at_ms) / 3_600_000, 1), "unsent": 0})
@@ -299,6 +319,9 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
     info["checked"] = not problems
     info["error"] = "; ".join(problems)[:400]
     info["roomId"] = c.room_id
+    # Rows withdrawn on the owner's word are named in every report (and the push), never hidden.
+    info["withdrawnCount"] = len(c.withdrawn)
+    info["withdrawn"] = sorted(({"id": k, **v} for k, v in c.tombs.items()), key=lambda w: str(w.get("at") or ""), reverse=True)[:10]
     _write_fleet_cache(cache_path, c)
     return list(c.rows.values()), set(c.withdrawn), info
 
@@ -351,6 +374,9 @@ def summarize_shadow_log(
             cached = _read_fleet_cache(fleet_cache_path(fleet_cache))
             by_id.update(cached.rows)
             withdrawn = cached.withdrawn
+            fleet_info["withdrawnCount"] = len(withdrawn)
+            fleet_info["withdrawn"] = sorted(({"id": k, **v} for k, v in cached.tombs.items()),
+                                             key=lambda w: str(w.get("at") or ""), reverse=True)[:10]
         else:
             fleet_rows, withdrawn, got = sync_fleet(local, room=room, pc=me, cache_path=fleet_cache_path(fleet_cache))
             fleet_info.update(got)
@@ -492,6 +518,12 @@ def format_report(rep: dict) -> str:
                      "it is (run this report again).")
     else:
         lines.append("  No tier is ready to switch on yet.")
+    fw = rep.get("fleet") or {}
+    if fw.get("withdrawnCount"):
+        n_w = int(fw["withdrawnCount"])
+        last = (fw.get("withdrawn") or [{}])[0]
+        lines.append(f"  Withdrawn on the owner's word: {n_w} row{'s' if n_w != 1 else ''} not counted on any PC"
+                     + (f" (newest {last.get('at')} by {last.get('by')}: {last.get('why') or 'no reason given'})" if last.get("id") else ""))
     many_pcs = len((rep.get("fleet") or {}).get("pcs") or []) > 1
     for m in rep["misses"]:
         on_pc = f" on {m.get('pc')}" if many_pcs and m.get("pc") else ""
