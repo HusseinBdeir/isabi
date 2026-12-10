@@ -2191,7 +2191,9 @@ console.log('Phase 5 idea #1: a till depletion row keeps the recipe each item ha
   putRowF('hsp_inv_items', 'INV-LAU-DUP-A', { company: 'La Una', sku: 'DUP', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1 });
   putRowF('hsp_inv_items', 'INV-LAU-DUP-B', { company: 'La Una', sku: 'DUP', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 12 });
   putRowF('hsp_menu', 'MNU-LAU-FRZDUP', { company: 'La Una', sku: 'LAU-FRZ-DUP', category: 'Bar', stock_mode: 'direct_sku', stock_sku: 'DUP' });
-  const oddSkus = ['LAU-FRZ-HUGE', 'LAU-FRZ-TINY', 'LAU-FRZ-NAN', 'LAU-FRZ-SODA', 'LAU-FRZ-CIT', 'LAU-FRZ-OLDS', 'LAU-FRZ-SCHED', 'LAU-FRZ-TWIN', 'LAU-FRZ-DUP'];
+  putRowF('hsp_inv_items', 'INV-LAU-LOWCO', { company: 'la una', sku: 'LOWCO', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1 });
+  putRowF('hsp_menu', 'MNU-LAU-FRZLOWCO', { company: 'La Una', sku: 'LAU-FRZ-LOWCO', category: 'Bar', stock_mode: 'direct_sku', stock_sku: 'LOWCO' });
+  const oddSkus = ['LAU-FRZ-HUGE', 'LAU-FRZ-TINY', 'LAU-FRZ-NAN', 'LAU-FRZ-SODA', 'LAU-FRZ-CIT', 'LAU-FRZ-OLDS', 'LAU-FRZ-SCHED', 'LAU-FRZ-TWIN', 'LAU-FRZ-DUP', 'LAU-FRZ-LOWCO'];
   const fOdd = await call({ op: 'pos_sales', site: 'LAUNA', sales: [frzSale('sale-frz-odd-1', DAY, 'Guard Deck', oddSkus.map(sku => ({ sku, qty: 1, price: 5 })).concat([{ sku: 'LAU-FRZ-BEER', qty: 1, price: 5 }]))] }, { key: KEY_TILL_ONLY });
   const rOdd = frzRow(DAY, 'Guard Deck');
   const oddFrozen = oddSkus.filter(sku => unitsOf(rOdd, 'recipe_units', sku) !== undefined);

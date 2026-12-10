@@ -2159,7 +2159,8 @@ async function loadPosRecipeSources(db, company) {
       if (typeof ev.primaryId === 'string' && ev.primaryId.trim()) unsafe[b].add(ev.primaryId.trim().toUpperCase());
     }
   }
-  const coOf = v => String(v === null || v === undefined ? '' : v).trim().toLowerCase();
+  // The Command Center keys menu and stock items by the company name exactly (trimmed).
+  const coOf = v => String(v === null || v === undefined ? '' : v).trim();
   const menuBySku = new Map();
   const menuById = new Map();
   const items = new Map();
