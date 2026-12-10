@@ -2163,6 +2163,43 @@ console.log('Phase 5 idea #1: a till depletion row keeps the recipe each item ha
     { f1: f1.json, recipe_units: r1 && r1.recipe_units, mod_units: r1 && r1.mod_units });
   ok('idea #1: an item whose stock item is missing is not frozen (it keeps reading today\'s setup)',
     r1 && unitsOf(r1, 'recipe_units', 'LAU-FRZ-MYST') === undefined && r1.lines.some(l => l.sku === 'LAU-FRZ-MYST'), r1 && r1.recipe_units);
+  const ginEntry = ((r1 && r1.recipe_units) || []).find(e => e[0] === 'LAU-FRZ-GT');
+  ok('idea #1: each frozen entry carries the time it was frozen', Boolean(ginEntry && typeof ginEntry[2] === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(ginEntry[2])), ginEntry);
+
+  // Rows the Command Center reads differently from how they are stored are never frozen from: an out-of-range
+  // figure, a void flag, a row edit (WF:: patch or void edit), a voided twin in another case, two rows on one SKU.
+  putRowF('hsp_menu', 'MNU-LAU-FRZHUGE', { company: 'La Una', sku: 'LAU-FRZ-HUGE', category: 'Cocktails', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'GIN-700', qty: '1e400', uom: 'ml' }] });
+  putRowF('hsp_inv_items', 'INV-LAU-TINY', { company: 'La Una', sku: 'TINY', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1e-300 });
+  putRowF('hsp_menu', 'MNU-LAU-FRZTINY', { company: 'La Una', sku: 'LAU-FRZ-TINY', category: 'Cocktails', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'TINY', qty: 30, uom: 'Each' }] });
+  putRowF('hsp_inv_items', 'INV-LAU-NANBATCH', { company: 'La Una', sku: 'NANBATCH', kind: 'batch', stock_uom: 'L', recipe_uom: 'ml', recipe_per_stock: 1000, batch_yield: '1e400', batch_lines: [{ sku: 'LIME', qty: '1e400' }] });
+  putRowF('hsp_menu', 'MNU-LAU-FRZNAN', { company: 'La Una', sku: 'LAU-FRZ-NAN', category: 'Cocktails', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'NANBATCH', qty: 10, uom: 'ml' }] });
+  putRowF('hsp_inv_items', 'INV-LAU-SODA-330', { company: 'La Una', sku: 'SODA-330', kind: 'raw', stock_uom: 'Can', recipe_uom: 'Can', recipe_per_stock: 1 });
+  d1.db.prepare("INSERT OR REPLACE INTO industry_row_edits (edit_key, rev, voided, updated_at, payload_json) VALUES (?, 1, 0, ?, ?)")
+    .run('WF::hsp_inv_items::INV-LAU-SODA-330', nowF, JSON.stringify({ company: 'La Una', recipe_per_stock: 6 }));
+  putRowF('hsp_menu', 'MNU-LAU-FRZSODA', { company: 'La Una', sku: 'LAU-FRZ-SODA', category: 'Soft Drinks', stock_mode: 'direct_sku', stock_sku: 'SODA-330' });
+  putRowF('hsp_inv_items', 'INV-LAU-CITRUS', { company: 'La Una', sku: 'CITRUS', kind: 'raw', stock_uom: 'Kg', recipe_uom: 'g', recipe_per_stock: 1000 });
+  d1.db.prepare("INSERT OR REPLACE INTO industry_row_edits (edit_key, rev, voided, updated_at, payload_json) VALUES (?, 1, 0, ?, ?)")
+    .run('Hospitality & Resorts::Stock Items::JUNK', nowF, JSON.stringify({ company: 'La Una', voided: true, primaryId: 'inv-lau-citrus', void_snapshot: { domainTblKey: 'hsp_inv_items' } }));
+  putRowF('hsp_menu', 'MNU-LAU-FRZCIT', { company: 'La Una', sku: 'LAU-FRZ-CIT', category: 'Bar', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'CITRUS', qty: 10, uom: 'g' }] });
+  putRowF('hsp_inv_items', 'INV-LAU-OLDSYRUP', { company: 'La Una', sku: 'OLDSYRUP', kind: 'raw', stock_uom: 'L', recipe_uom: 'ml', recipe_per_stock: 1000, voided_at: nowF });
+  putRowF('hsp_menu', 'MNU-LAU-FRZOLDS', { company: 'La Una', sku: 'LAU-FRZ-OLDS', category: 'Soft Drinks', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'OLDSYRUP', qty: 20, uom: 'ml' }] });
+  putRowF('hsp_menu', 'MNU-LAU-FRZSCHED', { company: 'La Una', sku: 'LAU-FRZ-SCHED', category: 'Beer', stock_mode: 'direct_sku', stock_sku: 'BEER-330', _scheduleVoided: true });
+  putRowF('hsp_inv_items', 'INV-LAU-TWIN', { company: 'La Una', sku: 'TWIN', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1 });
+  d1.db.prepare("INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES ('hsp_inv_items', 'inv-lau-twin', 'La Una', 1, 1, ?, ?)")
+    .run(nowF, JSON.stringify({ id: 'inv-lau-twin', company: 'La Una', sku: 'TWIN', voided: true }));
+  putRowF('hsp_menu', 'MNU-LAU-FRZTWIN', { company: 'La Una', sku: 'LAU-FRZ-TWIN', category: 'Bar', stock_mode: 'direct_sku', stock_sku: 'TWIN' });
+  putRowF('hsp_inv_items', 'INV-LAU-DUP-A', { company: 'La Una', sku: 'DUP', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1 });
+  putRowF('hsp_inv_items', 'INV-LAU-DUP-B', { company: 'La Una', sku: 'DUP', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 12 });
+  putRowF('hsp_menu', 'MNU-LAU-FRZDUP', { company: 'La Una', sku: 'LAU-FRZ-DUP', category: 'Bar', stock_mode: 'direct_sku', stock_sku: 'DUP' });
+  const oddSkus = ['LAU-FRZ-HUGE', 'LAU-FRZ-TINY', 'LAU-FRZ-NAN', 'LAU-FRZ-SODA', 'LAU-FRZ-CIT', 'LAU-FRZ-OLDS', 'LAU-FRZ-SCHED', 'LAU-FRZ-TWIN', 'LAU-FRZ-DUP'];
+  const fOdd = await call({ op: 'pos_sales', site: 'LAUNA', sales: [frzSale('sale-frz-odd-1', DAY, 'Guard Deck', oddSkus.map(sku => ({ sku, qty: 1, price: 5 })).concat([{ sku: 'LAU-FRZ-BEER', qty: 1, price: 5 }]))] }, { key: KEY_TILL_ONLY });
+  const rOdd = frzRow(DAY, 'Guard Deck');
+  const oddFrozen = oddSkus.filter(sku => unitsOf(rOdd, 'recipe_units', sku) !== undefined);
+  ok('idea #1: an out-of-range figure, a void flag, a row edit, a voided twin or two rows on one SKU leave that item unfrozen; the sale still saves and the rest freezes',
+    fOdd.status === 200 && rOdd && rOdd.lines.length === oddSkus.length + 1 && oddFrozen.length === 0
+    && sameParts(unitsOf(rOdd, 'recipe_units', 'LAU-FRZ-BEER'), [['BEER-330', 1]])
+    && !JSON.stringify(rOdd.recipe_units).includes('null'),
+    { status: fOdd.status, oddFrozen, recipe_units: rOdd && rOdd.recipe_units });
 
   // The recipe changes (60 ml gin) and the missing stock item is created; another sale of the same day follows.
   putRowF('hsp_menu', 'MNU-LAU-FRZGT', gtMenu(60));
@@ -2245,8 +2282,16 @@ console.log('Phase 5 idea #2: a plain Supervisor posts or dismisses a count wait
     'opening stock': { id: 'MOV-LAU-OPEN-SUP1', company: 'La Una', date: DAY, kind: 'opening', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 50, unit_cost_usd: 20 }], rev: 1 },
     'a goods received note': { id: 'MOV-LAU-GRN-SUP1', company: 'La Una', date: DAY, kind: 'grn', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 5, unit_cost_usd: 20 }], rev: 1 }
   };
+  bad['a schedule-voided row'] = adj({ _scheduleVoided: true });
   const badRes = {};
   for (const [label, row] of Object.entries(bad)) badRes[label] = { status: (await store(PSUP, [row])).status, stored: Boolean(mv(row.id)) };
+  // The bucket named in another case or with spaces: the row would be stored where nothing reads it.
+  for (const bk of ['HSP_INV_MOVES', ' hsp_inv_moves']) {
+    const body = { industryCustomRows: { [bk]: [adj()] }, industryRowEdits: {} };
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, PSUP, body);
+    badRes[`bucket "${bk}"`] = { status: res.status, stored: d1.rows('SELECT COUNT(*) n FROM industry_custom_rows WHERE row_id = ?', adj().id)[0].n > 0 };
+  }
   ok('NEGATIVE: a plain Supervisor cannot create a stock movement unless it is exactly the Post Variance / Dismiss row of a live count waiting to post',
     Object.values(badRes).every(x => x.status === 403 && !x.stored), badRes);
 

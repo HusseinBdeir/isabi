@@ -2083,12 +2083,13 @@ function hspInvSkuKeyEdge(v) {
   return String(v === null || v === undefined ? '' : v).trim().toUpperCase().replace(/\s+/g, '-').slice(0, 40);
 }
 async function isHspInvCountCloseCreateEdge(bucket, row, look, closedThisRequest) {
-  if (String(bucket || '').trim().toLowerCase() !== 'hsp_inv_moves' || !look) return false;
+  // The bucket exactly as the stock engine and countClosed read it (rows are stored under the name as sent).
+  if (bucket !== 'hsp_inv_moves' || !look) return false;
   if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
   const m = typeof row.id === 'string' ? HSP_INV_CLOSE_NEW_REF_RE_EDGE.exec(row.id) : null;
   if (!m) return false;
   if (!((m[1] === 'ADJ' && row.kind === 'count_adjust') || (m[1] === 'DIS' && row.kind === 'count_dismiss'))) return false;
-  if (row.voided || row.voided_at || row.voidedAt || row._deleted) return false;
+  if (row.voided || row.voided_at || row.voidedAt || row._scheduleVoided || row._deleted) return false;
   const countId = row.count_id;
   if (typeof countId !== 'string' || !countId || countId.trim() !== countId) return false;
   const ct = await look.count(countId);

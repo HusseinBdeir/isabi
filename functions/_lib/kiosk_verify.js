@@ -2108,38 +2108,102 @@ function posNormMenuStock(raw) {
   return { mode, stockSku: String(raw.stock_sku || '').trim(), bom };
 }
 
-// The menu items and stock items of one resort, keyed the way the Command Center looks them up.
+// A stored row the Command Center reads as voided (voided, voided_at or _scheduleVoided set).
+function posRowVoidedFlag(obj) {
+  return !obj || typeof obj !== 'object' || Array.isArray(obj) || Boolean(obj.voided || obj.voided_at || obj._scheduleVoided);
+}
+
+// The menu items and stock items of one resort, keyed the way the Command Center looks them up. Only rows the
+// Command Center reads exactly as stored are used: a row is left out (so whatever depends on it is not frozen
+// and keeps the Command Center's own reading) when it, or a twin under the same id in another case, is voided by
+// any flag, when a row edit (a WF:: patch or a void edit) names it, or when another row claims the same SKU.
 async function loadPosRecipeSources(db, company) {
   if (!company) return null;
   let res;
+  let edits;
   try {
     res = await db.prepare(
-      `SELECT bucket, row_id, payload_json FROM industry_custom_rows
-       WHERE bucket IN ('hsp_menu', 'hsp_inv_items') AND LOWER(TRIM(company)) = LOWER(TRIM(?1)) AND COALESCE(voided, 0) = 0
-       ORDER BY bucket ASC, row_id ASC`
-    ).bind(company).all();
+      `SELECT bucket, row_id, voided, payload_json FROM industry_custom_rows
+       WHERE bucket IN ('hsp_menu', 'hsp_inv_items') ORDER BY bucket ASC, row_id ASC`
+    ).all();
+    edits = await db.prepare(
+      `SELECT edit_key, payload_json FROM industry_row_edits
+       WHERE edit_key LIKE ?1 OR edit_key LIKE ?2 OR payload_json LIKE ?1 OR payload_json LIKE ?2`
+    ).bind('%hsp_menu%', '%hsp_inv_items%').all();
   } catch (_) {
     return null;
   }
+  // Ids (upper-cased) that are unsafe to read as stored, per bucket.
+  const unsafe = { hsp_menu: new Set(), hsp_inv_items: new Set() };
+  const seenId = { hsp_menu: new Set(), hsp_inv_items: new Set() };
+  for (const r of (res.results || [])) {
+    const b = r.bucket;
+    const obj = safeParseJson(r.payload_json, null);
+    const idsUp = [String(r.row_id || ''), (obj && typeof obj === 'object' && !Array.isArray(obj)) ? String(obj.id || obj.code || '') : '']
+      .map(x => x.trim().toUpperCase()).filter(Boolean);
+    for (const idUp of new Set(idsUp)) {
+      if (seenId[b].has(idUp)) unsafe[b].add(idUp);   // two rows under one id (in any case)
+      seenId[b].add(idUp);
+      if (Number(r.voided || 0) || posRowVoidedFlag(obj)) unsafe[b].add(idUp);
+    }
+  }
+  for (const e of (edits.results || [])) {
+    const key = String(e.edit_key || '');
+    const ev = safeParseJson(e.payload_json, null) || {};
+    const parts = key.split('::');
+    const snap = (ev.void_snapshot && typeof ev.void_snapshot === 'object') ? ev.void_snapshot.domainTblKey : ev.domainTblKey;
+    for (const b of ['hsp_menu', 'hsp_inv_items']) {
+      const named = parts.length >= 3 && (parts[1].trim() === b || (typeof snap === 'string' && snap.trim() === b));
+      if (!named) continue;
+      unsafe[b].add(parts.slice(2).join('::').trim().toUpperCase());
+      if (typeof ev.primaryId === 'string' && ev.primaryId.trim()) unsafe[b].add(ev.primaryId.trim().toUpperCase());
+    }
+  }
+  const coOf = v => String(v === null || v === undefined ? '' : v).trim().toLowerCase();
   const menuBySku = new Map();
   const menuById = new Map();
   const items = new Map();
+  const ambiguousMenu = new Set();
+  const ambiguousItems = new Set();
   for (const r of (res.results || [])) {
     const obj = safeParseJson(r.payload_json, null);
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj.voided) continue;
+    if (posRowVoidedFlag(obj) || Number(r.voided || 0)) continue;
+    if (coOf(obj.company) !== coOf(company)) continue;
     const rowId = String(r.row_id || '');
+    const idUp = String(obj.id || obj.code || rowId).trim().toUpperCase();
     if (r.bucket === 'hsp_menu') {
+      if (unsafe.hsp_menu.has(idUp) || unsafe.hsp_menu.has(rowId.trim().toUpperCase())) continue;
       const skuK = posStockSkuKey(obj.sku || obj.id || rowId);
       const idK = posStockSkuKey(obj.id || rowId);
-      if (skuK && !menuBySku.has(skuK)) menuBySku.set(skuK, obj);
-      if (idK && !menuById.has(idK)) menuById.set(idK, obj);
+      for (const k of new Set([skuK, idK])) {
+        if (!k) continue;
+        if (menuBySku.has(k) || menuById.has(k)) ambiguousMenu.add(k);
+      }
+      if (skuK) menuBySku.set(skuK, obj);
+      if (idK) menuById.set(idK, obj);
     } else if (r.bucket === 'hsp_inv_items') {
+      if (unsafe.hsp_inv_items.has(idUp) || unsafe.hsp_inv_items.has(rowId.trim().toUpperCase())) continue;
       if (obj.active === false) continue;
       const k = posStockSkuKey(obj.sku || obj.code || '') || posStockSkuKey(String(obj.id || rowId).replace(/^INV-[A-Z]{3}-/i, ''));
-      if (k) items.set(k, posNormStockItem(obj, k));
+      if (!k) continue;
+      if (items.has(k)) ambiguousItems.add(k);
+      items.set(k, posNormStockItem(obj, k));
     }
   }
+  for (const k of ambiguousMenu) { menuBySku.delete(k); menuById.delete(k); }
+  for (const k of ambiguousItems) items.delete(k);
   return { menuBySku, menuById, items };
+}
+
+// A unit worked out from stored figures is frozen only when every part is a finite number of stock units in a
+// sane range: a stray value (an infinite quantity, a near-zero unit size) leaves the item on the current recipe.
+const POS_FROZEN_MAX_PER_UNIT = 1e6;
+function posUnitPartsSane(out) {
+  if (!out) return null;
+  for (const q of out.values()) {
+    if (typeof q !== 'number' || !Number.isFinite(q) || q < 0 || q > POS_FROZEN_MAX_PER_UNIT) return null;
+  }
+  return out;
 }
 
 // Recipe-unit quantity of a stock item -> stock units of raw SKUs (explodeSku). False when a stock item is missing.
@@ -2171,7 +2235,7 @@ function posExplodeMenuUnit(src, menuSku) {
     if (!m.stockSku) return null;
     const it = src.items.get(posStockSkuKey(m.stockSku));
     if (!it) return null;
-    return posExplodeSku(src, m.stockSku, it.rps, out, 1, new Set()) ? out : null;
+    return posExplodeSku(src, m.stockSku, it.rps, out, 1, new Set()) ? posUnitPartsSane(out) : null;
   }
   const linked = m.bom.filter(b => b.stockSku);
   if (!linked.length) return null;
@@ -2183,17 +2247,19 @@ function posExplodeMenuUnit(src, menuSku) {
     if (uomL && uomL === it.stockUom.toLowerCase() && uomL !== it.recipeUom.toLowerCase()) rq *= it.rps;
     if (!posExplodeSku(src, b.stockSku, rq, out, 1, new Set())) return null;
   }
-  return out;
+  return posUnitPartsSane(out);
 }
 
 // One recipe unit of a modifier's stock item -> stock units. Null when a stock item is missing.
 function posExplodeModUnit(src, stockSku) {
   const out = new Map();
-  return posExplodeSku(src, stockSku, 1, out, 1, new Set()) ? out : null;
+  return posExplodeSku(src, stockSku, 1, out, 1, new Set()) ? posUnitPartsSane(out) : null;
 }
 
 // What the row already froze, plus the items it has not seen yet that can be worked out now (sorted by SKU).
-function freezePosUnits(prev, skus, explode) {
+// Each entry is [sku, parts, frozen at]: "recipe as sold" means the recipe when that item's first sale of the
+// day reached the cloud. Working out one item never fails the re-total: that item just stays unfrozen.
+function freezePosUnits(prev, skus, explode, nowIso) {
   const bySku = (a, c) => (a[0] < c[0] ? -1 : (a[0] > c[0] ? 1 : 0));
   const map = new Map();
   for (const e of (Array.isArray(prev) ? prev : [])) {
@@ -2202,9 +2268,10 @@ function freezePosUnits(prev, skus, explode) {
   }
   for (const k of skus) {
     if (!k || map.has(k) || map.size >= POS_FROZEN_MAX_UNITS) continue;
-    const out = explode(k);
+    let out = null;
+    try { out = explode(k); } catch (_) { out = null; }
     if (!out || out.size > POS_FROZEN_MAX_PARTS) continue;
-    map.set(k, [k, Array.from(out.entries()).sort(bySku).map(([s, q]) => [s, round9(q)])]);
+    map.set(k, [k, Array.from(out.entries()).sort(bySku).map(([s, q]) => [s, round9(q)]), String(nowIso || '')]);
   }
   return Array.from(map.values()).sort(bySku);
 }
@@ -2309,8 +2376,8 @@ async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso, src = null)
     const lines = b ? Array.from(b.lines.values()).sort(sortK) : [];
     const modLines = b ? Array.from(b.mods.values()).sort((a, c) => (a.kind < c.kind ? -1 : (a.kind > c.kind ? 1 : 0)) || (a.stock_sku < c.stock_sku ? -1 : (a.stock_sku > c.stock_sku ? 1 : 0))) : [];
     const outlet = b ? b.outlet : (asciiPosText(exObj.outlet, 60) || 'Gate Desk');
-    const recipeUnits = freezePosUnits(exObj.recipe_units, lines.map(l => posStockSkuKey(l.sku)), k => (src ? posExplodeMenuUnit(src, k) : null));
-    const modUnits = freezePosUnits(exObj.mod_units, modLines.map(m => posStockSkuKey(m.stock_sku)), k => (src ? posExplodeModUnit(src, k) : null));
+    const recipeUnits = freezePosUnits(exObj.recipe_units, lines.map(l => posStockSkuKey(l.sku)), k => (src ? posExplodeMenuUnit(src, k) : null), nowIso);
+    const modUnits = freezePosUnits(exObj.mod_units, modLines.map(m => posStockSkuKey(m.stock_sku)), k => (src ? posExplodeModUnit(src, k) : null), nowIso);
     const body = {
       id: rowId,
       date: day,
