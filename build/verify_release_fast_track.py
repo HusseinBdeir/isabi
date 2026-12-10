@@ -145,12 +145,15 @@ def main() -> int:  # noqa: PLR0915
         # too).
         import re as _re  # noqa: PLC0415
         wf_text = (BUILD.parent / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
-        plain = {m.group(2) for m in _re.finditer(r"\b(?:python3?|node)((?:\s+-[-\w]+)*)\s+(build/(?:verify|audit|check)_"
-                                                  r"[\w.-]+\.(?:py|mjs|cjs|js))", wf_text)
+        plain = {m.group(2) for m in _re.finditer(r"\b(?:python3?|node)((?:\s+-[-\w]+)*)\s+(?:\./)?(build/(?:verify|audit|"
+                                                  r"check)_[\w.-]+\.(?:py|mjs|cjs|js))", wf_text)
                  if "--check" not in m.group(1).split()}
         ci_real = RB._tools_lane_ci_tests(BUILD.parent)
         ci_checks = {rel for rel, _i, _a, _s, is_check in ci_real if is_check}
-        check(ci_checks == plain and len(ci_checks) >= 25
+        # A check whose command the lane could only name (shell variables, quotes, an odd interpreter flag) would never
+        # run before the push again: every check CI runs must be one the lane can run as written.
+        ci_named_only = sorted(rel for rel, _i, _a, sh, is_check in ci_real if is_check and sh)
+        check(ci_checks == plain and len(ci_checks) >= 25 and not ci_named_only
               and {"build/verify_release_batch.py", "build/verify_release_batch_cap.py", "build/verify_release_lead.py",
                    "build/verify_release_catch_up.py"} <= ci_checks
               and ("build/verify_live_parity.mjs", "node", ("--smoke-browser",), False, True) in ci_real
@@ -160,7 +163,8 @@ def main() -> int:  # noqa: PLR0915
               and not any(rel == "build/release_lock.py" for rel, *_x in ci_real),
               f"0b .github/workflows/deploy.yml reads as the tests a push to main runs ({len(ci_checks)} checks read, the "
               f"same as a plain reading finds: {sorted(plain ^ ci_checks) or 'no difference'}; the four release-tool tests "
-              "among them), and not the emergency deploy's steps (its lock, its live parity run, its seed checks)")
+              f"among them; none the lane could only name: {ci_named_only or 'none'}), and not the emergency deploy's "
+              "steps (its lock, its live parity run, its seed checks)")
 
         # ------------------------------------------------------------------ 1. Pure classifier: positive scoped cases
         svg_html = BASE_HTML.replace(

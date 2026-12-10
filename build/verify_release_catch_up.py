@@ -2636,6 +2636,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                 "          python3 build/verify_ci18p.py\n"
                 "          python3 build/ci18_report.py --json >/dev/null\n"
                 "          python3 build/ci18_stage.py out18\n"
+                "          python3 build/verify_deploy_preflight.py\n"
                 "      - name: One more\n"
                 "        timeout-minutes: 10\n"
                 "        run: python3 build/verify_ci18c.py   # a step of its own\n"
@@ -2741,19 +2742,22 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                   f"lane's trees [{state}: {ks}]")
             # CI's commands that are no check: a read-only one the lane knows runs; any other is named, not run.
             saved_runs = RB._TOOLS_LANE_CI_TOOL_RUNS
-            RB._TOOLS_LANE_CI_TOOL_RUNS = saved_runs | {("build/ci18_report.py", ("--json",))}
+            RB._TOOLS_LANE_CI_TOOL_RUNS = {**saved_runs, ("build/ci18_report.py", ("--json",)): ("ISABI_TIER_SHADOW_LOG",)}
             try:
                 V.feature(S, "wt/t18cit", {"build/ci18_rep_dep.py": "r = 2\n"})
                 state, msg, out, ks = lane_ship(site_branch="wt/t18cit", wait_s=0)
             finally:
                 RB._TOOLS_LANE_CI_TOOL_RUNS = saved_runs
             u_t = ci_units.get("ci:isabi: python build/ci18_report.py --json") or {}
+            shadow_t = str((u_t.get("run_env") or {}).get("ISABI_TIER_SHADOW_LOG") or "")
             check(state == "SHIPPED" and ks == ["static:syntax:site", "ci:isabi: python build/ci18_report.py --json"]
                   and u_t.get("argv", [])[1:] == ["build/ci18_report.py", "--json"] and "tl-" in str(u_t.get("cwd") or "")
+                  and "ci-tool-reads-nothing-of-this-pc" in shadow_t and not pathlib.Path(shadow_t).exists()
                   and "build/ci18_stage.py out18" in out and "it is a tool, not a check" in out
                   and log_recs()[-1].get("ciTests") == ["isabi: python build/ci18_report.py --json"],
                   f"18ci a read-only tool CI runs on push runs in the lane from its own command (no stand-in --json "
-                  f"redirection); a tool that may write is named, not run [{state}: {ks}]")
+                  f"redirection), what it would read of this PC pointed at a path that is not there, as on CI's runner; "
+                  f"a tool that may write is named, not run [{state}: {ks}]")
             site_cf = mains()[1]
             t_cf = V.feature(S, "wt/t18cif", {"build/ci18_deep.py": "d = 4\n"})
             ticket_cf = RB._ticket_path({"site": {"branch": "wt/t18cif", "sha": t_cf}})
@@ -2797,6 +2801,17 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                   and rec.get("ciTests") == [GATE_CIP] and rec.get("ownGates") == [GATE_CIP],
                   f"18ci a gate the release runs only after a sync, edited, that CI runs on every push: CI's run takes "
                   f"its place, as CI runs it (no sync flag) [{state}: {msg[:120]} {ks}]")
+            site_pf = mains()[1]
+            V.feature(S, "wt/t18cipf", {"build/verify_ci18p.py": "p = 3\n"})
+            fail["verify_ci18p"] = 2
+            try:
+                state, msg, out, ks = lane_ship(site_branch="wt/t18cipf", wait_s=0)
+            finally:
+                fail.pop("verify_ci18p", None)
+            check(state == "FAILED" and "reads app/, which only a sync writes" in msg and "--no-tools-lane" in msg
+                  and mains()[1] == site_pf,
+                  f"18ci such a gate failing in the lane: FAILED, nothing pushed, and the message says the line (where a "
+                  f"sync runs first) is the way for a change that needs its own sync [{state}: {msg[-220:]}]")
             V.feature(S, "wt/t18cio", {"build/verify_ci18o.py": "o = 2\n"})
             state, msg, out, ks = lane_ship(site_branch="wt/t18cio", wait_s=0)
             u_o = ci_units.get(f"gates:{GATE_CIO}") or {}
@@ -2808,10 +2823,26 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                   and rec.get("ciTests") == [GATE_CIO] and rec.get("ownGates") == [GATE_CIO],
                   f"18ci a listed release gate, edited, that CI also runs: once, as the release runs it, the longer limit, "
                   f"counted in both lists [{state}: {ks}]")
+            # A STATIC_GATES command CI also runs: not run twice while it is there; deleted, it fails (the static step
+            # leaves a missing script out, and CI would fail on main without it).
+            SG18 = "static:isabi/build/verify_deploy_preflight.py"
+            outside(P, {"build/verify_deploy_preflight.py": "# a stand-in of a static gate CI also runs\n"},
+                    "a stand-in static gate")
+            V.feature(S, "wt/t18cis0", {"build/verify_deploy_preflight.py": "# edited\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cis0", wait_s=0)
+            check(state == "SHIPPED" and ks == [SG18, "static:syntax:site"],
+                  f"18ci a static gate CI also runs, edited: it runs once, in the static step [{state}: {ks}]")
+            site_sg = mains()[1]
+            ci_delete("wt/t18cis", "build/verify_deploy_preflight.py")
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cis", wait_s=0)
+            check(state == "FAILED" and "is not in this batch" in msg and mains()[1] == site_sg
+                  and "this change deletes it (CI would fail on main without it)" in out,
+                  f"18ci a static gate CI also runs, deleted: FAILED, nothing pushed [{state}: {msg[:160]} {ks}]")
         finally:
             RB._lead_exec = fake_exec
-        outside(P, {".github/workflows/ci18.yml": None, ".github/workflows/manual18.yml": None, "build/sync_app.py": None},
-                "the stand-in CI workflows and sync_app.py go")
+        outside(P, {".github/workflows/ci18.yml": None, ".github/workflows/manual18.yml": None, "build/sync_app.py": None,
+                    "build/verify_deploy_preflight.py": None},
+                "the stand-in CI workflows, sync_app.py and static gate go")
         # How a workflow is read, layouts the stand-in above does not use; and a walk cut short.
         wf_dir = tmp / "ci18wf"
         put(wf_dir / ".github" / "workflows" / "a.yml",
@@ -2819,7 +2850,8 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
             "        python3 build/verify_flat18.py   # a comment\n        python3 -m py_compile build/verify_pyc18.py\n"
             "        node --check build/verify_chk18.mjs\n        python3 build/tool_not_a_check18.py\n"
             "        python3 build/verify_fd18.py 2>&1 | tee fd.log\n        python3 -X utf8 build/verify_xf18.py\n"
-            "        FOO=1 python3 build/verify_env18.py\n")
+            "        FOO=1 python3 build/verify_env18.py\n        node --experimental-vm-modules build/verify_vm18.mjs\n"
+            "        python3 ./build/verify_dot18.py\n")
         put(wf_dir / ".github" / "workflows" / "b.yaml",
             '"on":\n  push:\njobs:\n  b:\n    runs-on: x\n    steps:\n      - run: node build/verify_q18.mjs --x=1\n'
             '      - run: "python3 build/verify_qr18.py"\n')
@@ -2832,11 +2864,14 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                           ("build/verify_fd18.py", "python", (), False, True),
                           ("build/verify_xf18.py", "python", (), False, True),
                           ("build/verify_env18.py", "python", (), True, True),
+                          ("build/verify_vm18.mjs", "node", (), True, True),
+                          ("build/verify_dot18.py", "python", (), False, True),
                           ("build/verify_q18.mjs", "node", ("--x=1",), False, True),
                           ("build/verify_qr18.py", "python", (), False, True)],
               f"18ci a workflow is read with a step list at the indent of `steps:`, `on:` inline or quoted, a quoted "
               f"run; a shell comment and a file descriptor before a redirection are no arguments; a flag may take a "
-              f"value; a VAR=x before the command is the shell's; py_compile and node --check run no script; a script "
+              f"value (only a harmless one runs as written); a VAR=x before the command is the shell's; ./build/ is "
+              f"build/; py_compile and node --check run no script; a script "
               f"that is no check is read as a tool; a pull-request-only workflow and a file that is no workflow are not "
               f"read {ci_read}")
         put(wf_dir / "build" / "verify_cap18.py", "import cap18_a\n")

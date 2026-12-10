@@ -7280,13 +7280,19 @@ TOOLS_LANE_CI_TIMEOUT_S = 1800   # each CI test (GitHub gives each release-tool 
 # `python3 [flags] build/<file> [args]` or `node [flags] build/<file> [args]` in a run: line (a flag may take a value:
 # `-X utf8`); the args end at a shell operator. A flag that runs something else (`node --check`, `python3 -m x`, `-c`)
 # makes it no run of that file (_TOOLS_LANE_CI_NOT_RUN).
-_TOOLS_LANE_CI_CMD_RE = re.compile(r"(?:^|[\s;&|(])(python3?|node)((?:[ \t]+-{1,2}[A-Za-z][\w-]*(?:=\S+|[ \t]+(?!build/)[^\s-]\S*)?)*)"
-                                   r"[ \t]+(build/[\w./-]+\.(?:py|mjs|cjs|js))((?:[ \t]+[^\s|&;<>()]+)*)")
+_TOOLS_LANE_CI_CMD_RE = re.compile(r"(?:^|[\s;&|(])(python3?|node)((?:[ \t]+-{1,2}[A-Za-z][\w-]*(?:=\S+|[ \t]+(?!(?:\./)?build/)"
+                                   r"[^\s-]\S*)?)*)[ \t]+(?:\./)?(build/[\w./-]+\.(?:py|mjs|cjs|js))((?:[ \t]+[^\s|&;<>()]+)*)")
 _TOOLS_LANE_CI_NOT_RUN = frozenset({"--check", "-c", "-m", "-e", "--eval", "-p", "--print"})
+# Interpreter flags the lane may leave out (the gate command carries none): they change no result. Any other flag
+# (`--experimental-vm-modules`, `--import x`) makes the command one the lane cannot run as CI does: named, not run.
+_TOOLS_LANE_CI_HARMLESS_FLAGS = frozenset({"--no-warnings", "--no-deprecation", "-u", "-B", "-X", "utf8"})
 _TOOLS_LANE_CI_SHELL_RE = re.compile(r"[$`\"'\\*?~{}\[\]]")   # an argument only the runner's shell could give
-# CI's commands that are no check (_GATE_SCRIPT_RE) but read only, so the lane runs them too when they load the change;
+# CI's commands that are no check (_GATE_SCRIPT_RE) but read only, so the lane runs them too when they load the change
+# (each with the variables that point what it reads of this PC, which CI does not have, at a path that is not there);
 # any other is named, not run (a tool may write, stage or publish).
-_TOOLS_LANE_CI_TOOL_RUNS = frozenset({("build/tier_shadow_report.py", ("--json",))})
+_TOOLS_LANE_CI_TOOL_RUNS: dict[tuple[str, tuple[str, ...]], tuple[str, ...]] = {
+    ("build/tier_shadow_report.py", ("--json",)): ("ISABI_TIER_SHADOW_LOG", "ISABI_POST_SWEEP_DIR"),
+}
 # What a reached file loads (beyond the test's own text): a JavaScript import or require of a file, or a Python
 # importlib.import_module("name").
 _TOOLS_LANE_JS_IMPORT_RE = re.compile(rb"(?:\bfrom|\bimport|\brequire)\s*\(?\s*[\"']([^\"'\n]+\.(?:mjs|cjs|js|json))[\"']")
@@ -7842,7 +7848,8 @@ def _tools_lane_ci_tests(wt_site: Path) -> list[tuple[str, str, tuple[str, ...],
                         argv = argv[:-1]   # `2>&1`: the 2 is the shell's, not an argument
                     before = re.split(r"[;&|(){}]", s[:m.start(1)])[-1]
                     shell = (bool(re.search(r"(?:^|\s)[A-Za-z_]\w*=\S*\s*$", before))
-                             or any(_TOOLS_LANE_CI_SHELL_RE.search(a) for a in argv))
+                             or any(_TOOLS_LANE_CI_SHELL_RE.search(a) for a in argv)
+                             or any(t not in _TOOLS_LANE_CI_HARMLESS_FLAGS for t in flags.split()))
                     spec = (rel, "node" if interp == "node" else "python", argv, shell, bool(_GATE_SCRIPT_RE.match(rel)))
                     if spec not in out:
                         out.append(spec)
@@ -7921,8 +7928,8 @@ def _tools_lane_ci_units(plans: dict, wt_site: Path, wt_app: Path) -> list[dict]
     static = {(rel, tuple(a)) for r, rel, a in STATIC_GATES if r == "isabi"}
     units: list[dict] = []
     for rel, interp, args, shell, is_check in tests:
-        if is_check and (rel, args) in static:
-            continue
+        if is_check and (rel, args) in static and (wt_site / rel).is_file():
+            continue   # ran already (a missing one ran nowhere: _static_units leaves it out; it fails below)
         seen, loaded, capped = _tools_lane_ci_loads(roots, index, ("isabi", rel), memo)
         hit = next(((repo, p, live) for repo, p, live in changes
                     if (repo, p) in seen or (not live and p.rsplit("/", 1)[-1] in loaded)), None)
@@ -7941,8 +7948,10 @@ def _tools_lane_ci_units(plans: dict, wt_site: Path, wt_app: Path) -> list[dict]
                     "timeout": TOOLS_LANE_CI_TIMEOUT_S, "env": env,
                     "why": f"GitHub CI runs it on every push to main, and {why}: it runs here first, before the push"}
         else:   # a tool, not a check: _gate_command would refuse it, so it runs from its own argv (only if listed)
+            gone = wt_site.parent / "ci-tool-reads-nothing-of-this-pc"   # never made: what CI has of this PC's files
             unit = {"step": "gates", "key": f"ci:{g}", "label": g, "ci": True, "retry": True,
-                    "timeout": TOOLS_LANE_CI_TIMEOUT_S, "env": env, "cwd": wt_site,
+                    "timeout": TOOLS_LANE_CI_TIMEOUT_S, "cwd": wt_site,
+                    "env": {**env, **{name: str(gone / name.lower()) for name in _TOOLS_LANE_CI_TOOL_RUNS.get((rel, args), ())}},
                     "argv": [("node" if interp == "node" else sys.executable), rel, *args],
                     "why": f"GitHub CI runs it on every push to main, and {why}: it runs here first, before the push"}
             if (rel, args) not in _TOOLS_LANE_CI_TOOL_RUNS and not shell:
@@ -7951,8 +7960,9 @@ def _tools_lane_ci_units(plans: dict, wt_site: Path, wt_app: Path) -> list[dict]
                                      "not run it: only CI runs it, after the push")
         if shell:
             unit["skip_note"] = (f"GitHub CI runs it on every push to main, and {why}; but part of its command is the "
-                                 "runner's shell's to give ($VAR, quotes, a glob, a VAR=x before it), so the lane cannot "
-                                 "run it as written: only CI runs it, after the push")
+                                 "runner's shell's to give ($VAR, quotes, a glob, a VAR=x before it) or an interpreter "
+                                 "flag the lane does not pass on, so the lane cannot run it as written: only CI runs it, "
+                                 "after the push")
         units.append(unit)
     return units
 
@@ -8061,6 +8071,12 @@ def _tools_lane_units(wt_site: Path, wt_app: Path, plans: dict, gates: list[str]
         if trust_bf and spec is not None and not spec[3] and not unit.get("ci"):
             unit["browser_free_key"] = f"{spec[0]}/{spec[1]}"   # sync_app.gate_pass_key of the same command
         units.append(unit)
+    for unit in units:   # CI runs a post-sync gate on main's committed app/: a change that needs its own sync fails here
+        spec = _canonical_gate_spec(unit["gate"]) if unit.get("ci") and unit.get("gate") else None
+        if spec is not None and spec[0] == "isabi" and spec[1] in lists["post_sync"]:
+            unit["fail_hint"] = (f" {spec[1]} reads app/, which only a sync writes, and CI runs it on main's app/ as "
+                                 "committed: if it fails because this change needs its own sync, send the change through "
+                                 "the line (the same command with --no-tools-lane), where a sync runs first.")
     return units
 
 
@@ -8142,7 +8158,8 @@ def _tools_lane_checks(units: list[dict], *, logs: Path, tag: str, env: dict, wt
             for ln in tail:
                 say("   | " + ln[:230])
             return "FAILED", (f"{label} failed (exit {rc}) on main plus this change alone: nothing was pushed. Log: {log}. "
-                              "If the same check fails on plain main too, that is main's to fix first.")
+                              "If the same check fails on plain main too, that is main's to fix first."
+                              + str(unit.get("fail_hint") or ""))
         say(f"[tools lane] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''})")
         if bf_out is not None:
             # Only a run that found both trees untouched at every pass vouches for its gates (as preflight hands them
