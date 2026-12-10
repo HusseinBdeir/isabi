@@ -8,6 +8,9 @@ Validates in isolated temporary git bare+worktree repos:
   Rule 3: Chronological culprit search runs only the single failed check across grouped releases.
   Rule 4: Failed post-sweep freezes narrow tiers to Shared core and stages a clean roll-forward `revert-culprit`.
   Rule 5: Forbidden narrow paths (schema, seed, migrations, functions, sw.js, manifest, rm, mv) fail closed.
+  Phase 5: a batch lead narrowed owes its sweep at done() even under a debt freeze (10); the phone notice drill
+          (`sweep-drill`) leaves the request the THEO host service reads, waits for its receipt, never reaches the
+          release room, and agrees with theo-hub on file names and key shape (11).
 Usage:
   python build/verify_post_sweep_safety.py
 """
@@ -104,6 +107,92 @@ def _init_repos(tmp: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.
 
     store = {"lock": None, "entries": {}}
     return s1_site, s1_app, d_site, d_app, store
+
+
+DRILL_KEY_RE = r"^isabi-rel-sweep-drill-\d{8}T\d{6}Z-[0-9a-f]{6}$"   # theo-hub unsaved-work.js RELEASE_POST_SWEEP_DRILL_KEY_RE
+
+
+def drill_checks() -> None:
+    """Phase 5 phone notice drill (owner 2026-12-10 "#2"): `release_batch.py sweep-drill` leaves the request the THEO
+    host service reads, waits for its receipt, and never touches the release room."""
+    import re
+    print("11. phone notice drill (sweep-drill)", flush=True)
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-sweep-drill-"))
+    saved = {k: os.environ.get(k) for k in (RB.POST_SWEEP_DIR_ENV, "ISABI_RELEASE_LIVE_SHELL")}
+    orig_mono, orig_req = RB._mono, RL._cf_request
+    room_calls: list = []
+
+    def _no_room(*a, **k):
+        room_calls.append(a)
+        raise AssertionError("sweep-drill must not reach the release room")
+
+    req_p, rec_p = tmp / RB.SWEEP_DRILL_FILE, tmp / RB.SWEEP_DRILL_RECEIPT_FILE
+    quiet = lambda *_a, **_k: None  # noqa: E731
+    try:
+        os.environ[RB.POST_SWEEP_DIR_ENV] = str(tmp)
+        os.environ["ISABI_RELEASE_LIVE_SHELL"] = "19.6.567"
+        RL._cf_request = _no_room
+        t0 = 1_765_375_200.0   # 2025-12-10T14:00:00Z, a fixed clock
+        st_q, _m = RB.sweep_drill(wait_s=0, say=quiet, clock=lambda: t0)
+        doc = json.loads(req_p.read_text(encoding="utf-8"))
+        check(st_q == "QUEUED" and doc.get("kind") == "drill" and re.match(DRILL_KEY_RE, str(doc.get("key")))
+              and doc.get("versions") == ["19.6.567"] and doc.get("atMs") == int(t0 * 1000) and doc.get("by"),
+              "11a sweep-drill leaves one request the service reads (drill key, live version, time, this PC)", json.dumps(doc))
+        st_again, _m = RB.sweep_drill(wait_s=0, say=quiet, clock=lambda: t0 + 60)
+        check(st_again == "WAITING" and json.loads(req_p.read_text(encoding="utf-8"))["key"] == doc["key"],
+              "11b a second drill while one waits sends nothing new")
+        req_p.write_text(json.dumps({**doc, "atMs": int((t0 - 31 * 60) * 1000)}), encoding="utf-8")
+        st_stale, _m = RB.sweep_drill(wait_s=0, say=quiet, clock=lambda: t0)
+        check(st_stale == "QUEUED" and json.loads(req_p.read_text(encoding="utf-8"))["key"] != doc["key"],
+              "11c a request older than 30 minutes (the service ignores it) does not block a new drill")
+
+        def _answer(ok_n: int, dev_n: int):
+            def _sleep(_s):
+                key = json.loads(req_p.read_text(encoding="utf-8"))["key"]
+                rec_p.write_text(json.dumps({"v": 1, "key": key, "sentAt": "2025-12-10T14:00:05Z", "by": "Theo",
+                                             "devices": dev_n, "ok": ok_n, **({"error": "Push HTTP 410"} if not ok_n else {})}),
+                                 encoding="utf-8")
+            return _sleep
+        req_p.unlink()
+        st_sent, m_sent = RB.sweep_drill(wait_s=30, say=quiet, sleep=_answer(1, 2), clock=lambda: t0)
+        req_p.unlink(missing_ok=True)
+        st_ns, m_ns = RB.sweep_drill(wait_s=30, say=quiet, sleep=_answer(0, 1), clock=lambda: t0)
+        req_p.unlink(missing_ok=True)
+        rec_p.write_text(json.dumps({"key": "isabi-rel-sweep-drill-20251210T135000Z-000000", "ok": 1, "devices": 1}), encoding="utf-8")
+        fake_now = [0.0]
+        RB._mono = lambda: fake_now[0]
+
+        def _tick(s):
+            fake_now[0] += s
+        st_to, _m = RB.sweep_drill(wait_s=5, say=quiet, sleep=_tick, clock=lambda: t0)
+        check(st_sent == "SENT" and "1 of 2" in m_sent and st_ns == "NOT_SENT" and "410" in m_ns
+              and st_to == "WAITING" and req_p.is_file(),
+              "11d it waits for its own receipt: SENT (n of m phones), NOT_SENT (none took it), WAITING (no receipt, "
+              "an older receipt is not this drill's; the request stays)", f"{st_sent} {st_ns} {st_to}")
+        check(not room_calls, "11e the drill never reaches the release room (no lane freezes, no card shows a failed sweep)")
+        hub = next((p for p in (BUILD.parent.parent / "theo-hub" / "unsaved-work.js",
+                                pathlib.Path.home() / "bhfirms" / "theo-hub" / "unsaved-work.js") if p.is_file()), None)
+        if hub is None:
+            print("  NOTE theo-hub not next to this checkout: 11f (file names and key shape agree with the service) skipped",
+                  flush=True)
+        else:
+            js = hub.read_text(encoding="utf-8")
+            if "RELEASE_POST_SWEEP_DRILL_FILE" not in js:
+                print(f"  NOTE {hub} has no drill reader yet (theo-hub before Phase 5): 11f skipped", flush=True)
+            else:
+                check(f"'{RB.SWEEP_DRILL_FILE}'" in js and f"'{RB.SWEEP_DRILL_RECEIPT_FILE}'" in js
+                      and f"RELEASE_POST_SWEEP_DRILL_MAX_AGE_MS = {RB.SWEEP_DRILL_MAX_AGE_S // 60} * 60 * 1000" in js
+                      and f"/{DRILL_KEY_RE}/" in js
+                      and "'release-post-sweep'" in js,
+                      f"11f file names, folder, age limit and key shape agree with the THEO host service ({hub})")
+    finally:
+        RB._mono, RL._cf_request = orig_mono, orig_req
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> int:
@@ -512,6 +601,39 @@ def main() -> int:
             "9 ISABI_TIERS=on forcedFull Shared core done() clears ancestor failed debt and skips pending sweep on itself",
             f"ff_entry={store['entries'][ff_eid]['entry']} prev={store['entries'][ff_fail_prev]['entry']['postDeploySweep']}",
         )
+
+        # 10 (Phase 5): lead narrowed this very batch's checks (tierNarrowed in its lead record), then done() runs
+        # under a debt freeze (forcedFull). It still owes its own sweep and clears nobody's debt.
+        nl_prev = "20261209T000510Z-hhh88888"
+        store["entries"][nl_prev] = {"v": "v1", "entry": {
+            "id": nl_prev, "state": "shipped", "holder": "s1", "summary": "failed sweep on main",
+            "shippedVersion": "19.6.102", "shippedAt": fresh_iso,
+            "app": {"sha": a2_sha}, "site": {"sha": s2_sha},
+            "postDeploySweep": {"state": "failed", "siteSha": s2_sha, "appSha": a2_sha, "failedGate": "isabi-app/build/verify_mfg.mjs"},
+        }}
+        nl_eid = "20261209T000520Z-hhh99999"
+        store["entries"][nl_eid] = {"v": "v1", "entry": {
+            "id": nl_eid, "state": "waiting", "holder": "owner", "summary": "narrowed then frozen",
+            "batch": {"lockId": core_lock_id}, "app": {"sha": core_app_sha}, "site": {"sha": core_site_head},
+        }}
+        RB._write_local_json(d_site, RB.BATCH_FILE, {
+            "lockId": core_lock_id, "holder": "owner", "shell": "19.6.104",
+            "entries": [{"id": nl_eid, "holder": "owner", "summary": "narrowed then frozen", "app": {"sha": core_app_sha}, "site": {"sha": core_site_head}}],
+            "scope": {"tier": "full", "reason": "post-sweep freeze", "forcedFull": True,
+                      "footprint": {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_revenue"], "units": []}},
+        })
+        RB._write_local_json(d_site, RB.LEAD_FILE, {"lockId": core_lock_id, "tierNarrowed": "cosmetic", "done": []})
+        store["lock"] = {"lockId": core_lock_id, "holder": "owner", "expiresAt": exp_iso, "deployed": [{"sha": core_site_head, "site": core_site_head, "app": core_app_sha, "shell": "19.6.104", "at": fresh_iso}]}
+        os.environ["ISABI_TIERS"] = "cosmetic"
+        RB.done(d_site, quiet=True)
+        nl_ps = store["entries"][nl_eid]["entry"].get("postDeploySweep") or {}
+        check(
+            nl_ps.get("state") == "pending" and nl_ps.get("siteSha") == core_site_head
+            and store["entries"][nl_prev]["entry"]["postDeploySweep"]["state"] == "failed",
+            "10 a batch lead narrowed owes its own sweep at done() even under a debt freeze, and clears nobody's debt",
+            f"entry={store['entries'][nl_eid]['entry']} prev={store['entries'][nl_prev]['entry']['postDeploySweep']}",
+        )
+        RB._write_local_json(d_site, RB.LEAD_FILE, None)
     finally:
         RB._lead_exec = orig_exec
         RL._cf_request = orig_store["req"]
@@ -530,6 +652,7 @@ def main() -> int:
         os.environ.update(saved_env)
         shutil.rmtree(tmp, ignore_errors=True)
 
+    drill_checks()
     print(f"\nverify_post_sweep_safety: {PASSES} passed, {len(FAILS)} failed")
     if FAILS:
         print("FAILURES:\n  " + "\n  ".join(FAILS))

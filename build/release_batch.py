@@ -5206,12 +5206,10 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
         if RS.tiers_mode() != "off"
         else None
     )
-    owes_tier_sweep = bool(
-        not scope_forced_full
-        and RS.tiers_mode() == "on"
-        and isinstance(done_tier_plan, dict)
-        and done_tier_plan.get("owesPostSweep")
-    )
+    # Only a batch that ran its tier's checks owes the sweep (a tier still in shadow ran everything); what lead
+    # recorded for this very batch wins over the plan worked out again here (_tier_sweep_owed).
+    owes_tier_sweep = _tier_sweep_owed(done_tier_plan, forced_full=scope_forced_full,
+                                       lead_state=_local_json(cwd, LEAD_FILE), lock_id=str(batch.get("lockId") or ""))
     done_now_iso = RL._iso(RL._now())
     post_sweep_doc = (
         {
@@ -8152,6 +8150,25 @@ def _compute_tier_plan(cwd: Path, batch: dict, scope: dict | None, *, force_full
     )
 
 
+def _tier_narrows(plan: dict | None, scope: dict | None, batch: dict, cwd: Path) -> bool:
+    """True when _lead_units runs only `plan`'s tier checks for this batch: tiers on, the plan's own tier live
+    (`mode: on`, Phase 5 lists), not Shared core, not a scoped fast-track batch, not a probe run."""
+    is_scoped = isinstance(scope, dict) and scope.get("tier") == "scoped" and _sync_takes_scoped_fast_track(cwd)
+    return bool(RS.tiers_mode() == "on" and not is_scoped and not (batch.get("probe") or {}).get("peeled")
+                and isinstance(plan, dict) and plan.get("mode") == "on" and not plan.get("runAll"))
+
+
+def _tier_sweep_owed(plan: dict | None, *, forced_full: bool, lead_state: dict | None, lock_id: str) -> bool:
+    """Does a shipped batch owe the post-deploy full sweep for its tier? Yes when lead recorded that it narrowed
+    this very batch's checks (`tierNarrowed`, kept through reruns), or when the plan worked out at done() routes
+    (its tier live). A tier still in shadow ran everything and owes nothing (Phase 5, D4)."""
+    st = lead_state if isinstance(lead_state, dict) else {}
+    if lock_id and st.get("lockId") == lock_id and st.get("tierNarrowed"):
+        return True
+    return bool(not forced_full and isinstance(plan, dict) and plan.get("mode") == "on"
+                and not plan.get("runAll") and plan.get("owesPostSweep"))
+
+
 def _tier_sync_pass_key(plan: dict) -> str:
     inds = plan.get("industries")
     views = plan.get("views")
@@ -8356,7 +8373,7 @@ def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None,
         if (RS.tiers_mode() == "on" and not is_scoped and not (batch.get("probe") or {}).get("peeled"))
         else None
     )
-    tier_active = isinstance(lead_tier_plan, dict) and lead_tier_plan.get("mode") == "on" and not lead_tier_plan.get("runAll")
+    tier_active = _tier_narrows(lead_tier_plan, eff_scope, batch, cwd)
     if batch.get("shell"):  # a Command Center change: full runs desktop+mobile+boot; scoped runs boot only
         if is_scoped:
             units += [
@@ -9530,6 +9547,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         if reused:
             st["reused"] = sorted(set(list(st.get("reused") or []) + reused))
             say(f"[lead] already passed on these same trees, not run again: {', '.join(reused)}")
+    # Phase 5: this run checks only its tier (the same test as _lead_units). Kept for this batch, never cleared by a
+    # rerun of it, so done() owes the post-deploy sweep whatever it works out later.
+    if _tier_narrows(lead_tier_plan, eff_scope, batch, cwd):
+        st["tierNarrowed"] = str((lead_tier_plan or {}).get("releaseTier") or "narrow")
     _write_local_json(cwd, LEAD_FILE, st)
 
     logs = RL.git_dir(cwd) / LEAD_LOG_DIR
@@ -11313,6 +11334,72 @@ def _write_post_sweep_result(result_file: str | Path | None, payload: dict) -> N
         pass
 
 
+# Phone notice drill (Release Lanes Phase 5, owner 2026-12-10 "#2"): one urgent post-deploy sweep notice marked DRILL,
+# sent to the owner's phone the real way. This writes a request into the folder the THEO host service already watches
+# for sweep results; the service turns it into the same alert a failed sweep makes (theo-hub unsaved-work.js
+# readReleasePostSweepWatch, buildPostSweepPushPlan), pushes it to every THEO phone like one (remote.js, requireInteraction)
+# and writes a receipt. Nothing is written to the release room, so no lane freezes (_sweep_debt_status reads the room
+# only), no card shows a failed sweep and nothing is staged.
+SWEEP_DRILL_FILE = "drill-notice.json"
+SWEEP_DRILL_RECEIPT_FILE = "drill-notice-receipt.json"
+SWEEP_DRILL_MAX_AGE_S = 1800   # the service ignores an older request (unsaved-work.js RELEASE_POST_SWEEP_DRILL_MAX_AGE_MS)
+SWEEP_DRILL_KEY_PREFIX = "isabi-rel-sweep-drill-"
+
+
+def sweep_drill(*, wait_s: int = 0, version: str = "", say=print, sleep=time.sleep, clock=time.time) -> tuple[str, str]:
+    """Hand the THEO host service one DRILL notice; with `wait_s`, wait for its receipt.
+    Answers QUEUED (not waited for), SENT, NOT_SENT (no phone took it) or WAITING (no receipt yet, or an earlier drill
+    still waits)."""
+    sweep_dir = _post_sweep_dir()
+    req_p = sweep_dir / SWEEP_DRILL_FILE
+    rec_p = sweep_dir / SWEEP_DRILL_RECEIPT_FILE
+    now_s = clock()
+    old = _read_json_file(req_p)   # {} when there is none
+    try:
+        old_age_s = now_s - float(old.get("atMs") or 0) / 1000.0
+    except (TypeError, ValueError):
+        old_age_s = -1.0
+    if old and 0 <= old_age_s < SWEEP_DRILL_MAX_AGE_S:
+        return "WAITING", (f"the drill asked for at {old.get('requestedAt')} still waits for the THEO host service "
+                           f"({req_p}); is the service running a theo-hub that knows drills? Nothing new was sent.")
+    ver = version.strip().lstrip("vV")
+    if not ver:
+        try:
+            ver = live_shell_version()
+        except Exception:  # noqa: BLE001 (the title then names "the live build")
+            ver = ""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now_s))
+    key = f"{SWEEP_DRILL_KEY_PREFIX}{stamp}-{os.urandom(3).hex()}"
+    doc = {"v": 1, "kind": "drill", "key": key, "versions": [ver] if ver else [], "by": socket.gethostname(),
+           "atMs": int(now_s * 1000), "requestedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_s))}
+    sweep_dir.mkdir(parents=True, exist_ok=True)
+    tmp = req_p.with_name(f"{req_p.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+    tmp.replace(req_p)
+    say(f"[sweep-drill] asked the THEO host service for one DRILL notice ({key}, {req_p}).")
+    if wait_s <= 0:
+        return "QUEUED", f"{key} waits for the THEO host service; its receipt will be {rec_p}."
+    deadline = _mono() + wait_s
+    while True:
+        rec = _read_json_file(rec_p)
+        if rec.get("key") == key:
+            try:
+                ok_n, dev_n = int(rec.get("ok") or 0), int(rec.get("devices") or 0)
+            except (TypeError, ValueError):
+                ok_n, dev_n = 0, 0
+            if ok_n > 0:
+                return "SENT", (f"the THEO host service ({rec.get('by') or '?'}) pushed the DRILL notice to {ok_n} of "
+                                f"{dev_n} THEO device(s) at {rec.get('sentAt')}. Check the phone: it should arrive "
+                                "and stay on screen until dismissed.")
+            return "NOT_SENT", (f"the THEO host service took the drill at {rec.get('sentAt')} but no device accepted the "
+                                f"push (0 of {dev_n}; {rec.get('error') or 'no detail'}).")
+        if _mono() >= deadline:
+            return "WAITING", (f"no receipt from the THEO host service within {wait_s}s; the request stays for "
+                               f"{SWEEP_DRILL_MAX_AGE_S // 60} min ({req_p}). Is the service running a theo-hub that "
+                               "knows drills?")
+        sleep(2)
+
+
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -12350,6 +12437,10 @@ def main(argv: list[str] | None = None) -> int:
     rcp.add_argument("--dry", "--dry-run", dest="dry", action="store_true", help="print planned revert & --solo ship command only")
     rcp.add_argument("--holder", default="", help="session holder name for generated --solo command")
     rcp.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+    sdr = sub.add_parser("sweep-drill", help="send one urgent post-deploy sweep notice marked DRILL to the owner's phone "
+                                             "through the THEO host service (nothing fails, freezes or is staged)")
+    sdr.add_argument("--wait", type=int, default=180, help="seconds to wait for the service's receipt (0: do not wait)")
+    sdr.add_argument("--version", default="", help="shell version the notice names (default: the live one)")
     args = ap.parse_args(argv)
     if getattr(args, "in_main_checkout", False):
         os.environ[LEAD_IN_MAIN_CHECKOUT_ENV] = "1"   # read by take (and by lead and drive through it)
@@ -12508,6 +12599,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"RESULT: {'DRY' if info.get('dry') else 'STAGED'}: {info.get('soloCmd')}")
             return 0
+        elif args.cmd == "sweep-drill":
+            state, msg = sweep_drill(wait_s=args.wait, version=args.version)
+            print(f"RESULT: {state}: {msg}")
+            return {"SENT": 0, "QUEUED": 0, "WAITING": 4}.get(state, 3)
         else:
             leave(cwd, args.id, force=args.force)
     except RL.LockError as exc:

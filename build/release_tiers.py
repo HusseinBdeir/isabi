@@ -7,11 +7,13 @@ Reads a Phase 1 `footprint` (`classify_diff_blobs` output) together with Phase 2
   - what `ISABI_GATE_INDUSTRIES` / `ISABI_GATE_VIEWS` environment filters apply;
   - which main browser suites and `verify_speed_budget.mjs` mode run.
 
-Modes (`ISABI_TIERS`, read from `release_scope.tiers_mode()`):
+Modes (`ISABI_TIERS`, read from `release_scope.tiers_setting()`):
   off    : byte-for-byte pre-Phase-3 pipeline; returns an unfiltered `shared` plan.
   shadow : Phase 3 default; logs the computed tier plan and detects any missed
            non-flake failure while running today's full/scoped gate set untouched.
-  on     : activates tier subsetting and `ISABI_GATE_*` filters (Phase 5 after go/no-go).
+  on     : activates tier subsetting and `ISABI_GATE_*` filters for all three narrow tiers.
+  a list : (Phase 5, owner D4 2026-12-10) e.g. `cosmetic`: only the listed tiers route; a plan
+           for any other narrow tier says `mode: shadow` and its batch runs everything.
 
 Every error, unknown industry/view, empty selection, or forbidden narrow path
 (schema, seed, persisted state, SW, migrations, deletions, renames) fails closed
@@ -266,11 +268,11 @@ def compute_tier_plan(
 ) -> dict[str, Any]:
     """Build deterministic tier execution plan from a scope or footprint dict.
 
+    `mode` (an ISABI_TIERS value: `off`, `shadow`, `on` or a list of live tiers) overrides the setting in force.
+    A narrow plan routes (`mode: on`) only when its tier is live; otherwise it is the same plan with `mode: shadow`.
     Never raises: any schema error fails closed to `shared` (`runAll=True`).
     """
-    eff_mode = (mode or RS.tiers_mode() or "shadow").strip().lower()
-    if eff_mode not in ("off", "shadow", "on"):
-        eff_mode = "shadow"
+    eff_mode, live = RS.parse_tiers_setting(mode) if (mode or "").strip() else RS.tiers_setting()
 
     all_gate_keys = _full_release_gate_keys(release_gates)
     post_sync_keys = _post_sync_gate_keys(post_sync_only_gates)
@@ -434,7 +436,8 @@ def compute_tier_plan(
             speed_mode = "checks-only"
 
     return {
-        "mode": eff_mode,
+        # A tier the owner has not switched on yet stays in shadow under a partial list (Phase 5, D4).
+        "mode": eff_mode if (eff_mode != "on" or kind in live) else "shadow",
         "releaseTier": kind,
         "displayName": tier_display_name(kind),
         "industries": inds,

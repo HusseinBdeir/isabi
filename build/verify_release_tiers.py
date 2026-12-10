@@ -35,6 +35,10 @@ import app_symbol_owners as ASO  # noqa: E402
 import release_scope as RS  # noqa: E402
 
 RANK = {"cosmetic": 0, "propagation": 1, "local": 2, "shared": 3}   # the classifier's own order (release_scope._KIND_RANK)
+# The owner's yes, tier by tier (Release Lanes Phase 5, D4 2026-12-10): release_scope.TIERS_DEFAULT must equal this.
+# Switching a tier on edits both lines in one change and dates the owner's yes here; build/tier_shadow_report.py
+# says which tiers are ready. 2026-12-10: no tier switched on (the shadow log had no lead batch yet).
+OWNER_TIERS_DEFAULT = "shadow"
 FAILS: list[str] = []
 PASSES = 0
 
@@ -257,7 +261,9 @@ def main() -> int:
     r_sh_no_fp = {k: v for k, v in r_sh.items() if k != "footprint"}
     check("footprint" in r_sh and json.dumps(r_sh_no_fp, sort_keys=True) == json.dumps(r_tier, sort_keys=True),
           "1b shadow adds a footprint and leaves tier, reason, gates and scopeHash as they were")
-    check(RS.tiers_mode() == "shadow", "1c default mode is shadow")
+    check(RS.TIERS_DEFAULT == OWNER_TIERS_DEFAULT and RS.tiers_setting() == RS.parse_tiers_setting(OWNER_TIERS_DEFAULT)
+          and (OWNER_TIERS_DEFAULT == "shadow" or RS.parse_tiers_setting(OWNER_TIERS_DEFAULT)[1]),
+          f"1c with ISABI_TIERS unset the setting is the owner's TIERS_DEFAULT ({RS.TIERS_DEFAULT!r}) and it reads as written")
     os.environ[RS.TIERS_ENV] = "on"
     check(RS.tiers_mode() == "on", "1d ISABI_TIERS=on reads as on (routes nothing in Phase 1)")
     os.environ.pop(RS.TIERS_ENV, None)
@@ -803,6 +809,147 @@ def main() -> int:
           and q_ok and "quarantine" in (on_tel.get("syncTiers") or {}),
           "4b.16b ISABI_TIERS=on: unit and quarantined unit gates get no ISABI_GATE_*; light, slot and quarantined "
           "browser gates get the plan's; quarantine flags kept")
+
+    # ---------------------------------------------------------------------------- 4c. Phase 5: tiers on one at a time
+    print("4c. Phase 5 tier by tier (owner D4, 2026-12-10)")
+    P = RS.parse_tiers_setting
+    every = frozenset(RS.NARROW_TIERS)
+    check(P("") == ("shadow", frozenset()) and P("shadow") == ("shadow", frozenset()) and P("off") == ("off", frozenset())
+          and P("no") == ("off", frozenset()) and P("on") == ("on", every) and P("1") == ("on", every)
+          and P("cosmetic") == ("on", frozenset({"cosmetic"}))
+          and P(" Cosmetic, cross-industry ") == ("on", frozenset({"cosmetic", "propagation"}))
+          and P("one-industry") == ("on", frozenset({"local"})) and P("t0+t2") == ("on", frozenset({"cosmetic", "propagation"}))
+          and P("cosmetic,local,propagation") == ("on", every)
+          and P("cosmetic,bogus") == ("shadow", frozenset()) and P("cosmetik") == ("shadow", frozenset())
+          and P("shared") == ("shadow", frozenset()) and P("cosmetic,shared") == ("on", frozenset({"cosmetic"})),
+          "4c.1 ISABI_TIERS reads off, shadow, on and lists of tiers by their names; one unknown word fails closed to shadow")
+
+    tier_saved = os.environ.get(RS.TIERS_ENV)
+    try:
+        os.environ[RS.TIERS_ENV] = "cosmetic"
+        env_ok = RS.tiers_mode() == "on" and RS.live_tiers() == frozenset({"cosmetic"})
+        os.environ[RS.TIERS_ENV] = "   "
+        blank_is_default = RS.tiers_setting() == RS.parse_tiers_setting(RS.TIERS_DEFAULT)
+    finally:
+        if tier_saved is None:
+            os.environ.pop(RS.TIERS_ENV, None)
+        else:
+            os.environ[RS.TIERS_ENV] = tier_saved
+    check(env_ok and blank_is_default, "4c.2 ISABI_TIERS=cosmetic: tiers on, only Cosmetic live; a blank ISABI_TIERS is TIERS_DEFAULT")
+
+    def _plan(fp: dict, mode: str) -> dict:
+        return RT.compute_tier_plan(fp, manifest=m_doc, release_gates=SA.RELEASE_GATES,
+                                    post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, has_shell=True, mode=mode)
+
+    def _no_mode(p: dict) -> str:
+        return json.dumps({k: v for k, v in p.items() if k != "mode"}, sort_keys=True)
+
+    fp_cos = {"footprint": fp_app(rep("Venue Revenue</div>", "Venue Takings</div>"))}
+    fp_loc = {"kind": "local", "localIndustry": "hsp", "industries": ["hsp"], "views": "all", "gates": [], "why": "hsp", "units": []}
+    fp_prop = {"kind": "propagation", "industries": "all", "views": ["expenses"], "gates": [], "units": []}
+    fp_shared = {"kind": "shared", "industries": "all", "views": "all", "gates": [], "units": []}
+    part = {n: _plan(fp, "cosmetic") for n, fp in (("cos", fp_cos), ("loc", fp_loc), ("prop", fp_prop), ("shared", fp_shared))}
+    full_on = {n: _plan(fp, "on") for n, fp in (("cos", fp_cos), ("loc", fp_loc), ("prop", fp_prop), ("shared", fp_shared))}
+    shadow = {n: _plan(fp, "shadow") for n, fp in (("cos", fp_cos), ("loc", fp_loc), ("prop", fp_prop))}
+    check(part["cos"]["mode"] == "on" and not part["cos"]["runAll"] and json.dumps(part["cos"], sort_keys=True) == json.dumps(full_on["cos"], sort_keys=True)
+          and part["loc"]["mode"] == "shadow" and part["prop"]["mode"] == "shadow"
+          and _no_mode(part["loc"]) == _no_mode(full_on["loc"]) == _no_mode(shadow["loc"])
+          and _no_mode(part["prop"]) == _no_mode(full_on["prop"]) == _no_mode(shadow["prop"])
+          and part["shared"]["runAll"] and part["shared"]["releaseTier"] == "shared",
+          "4c.3 under 'cosmetic' a Cosmetic plan is the 'on' plan; One industry and Cross-industry visual plans are the same "
+          "plans marked shadow (they route nothing); Shared core runs everything")
+    check(_plan(fp_loc, "one-industry")["mode"] == "on" and _plan(fp_cos, "one-industry")["mode"] == "shadow"
+          and _plan(fp_prop, "cosmetic,propagation")["mode"] == "on" and _plan(fp_cos, "bogus")["mode"] == "shadow",
+          "4c.4 each tier routes only when listed (One industry alone; Cosmetic + Cross-industry visual); a bad list routes nothing")
+
+    # _lead_units and the batch record: a listed tier narrows exactly like 'on'; an unlisted one runs exactly like shadow.
+    loc_batch = {"lockId": "lk-test-loc", "holder": "s", "shell": "19.6.999", "entries": [],
+                 "scope": {"tier": "full", "gates": [], "footprint": fp_loc}}
+
+    def _units(batch: dict, mode: str) -> list[str]:
+        saved = os.environ.get(RS.TIERS_ENV)
+        os.environ[RS.TIERS_ENV] = mode
+        try:
+            got = RB._lead_units(BUILD.parent, p3_app_dir, batch, scope=batch["scope"])
+        finally:
+            if saved is None:
+                os.environ.pop(RS.TIERS_ENV, None)
+            else:
+                os.environ[RS.TIERS_ENV] = saved
+        return [json.dumps(u, sort_keys=True, default=str) for u in got]
+
+    def _narrows(batch: dict, mode: str) -> bool:
+        saved = os.environ.get(RS.TIERS_ENV)
+        os.environ[RS.TIERS_ENV] = mode
+        try:
+            plan = RB._compute_tier_plan(BUILD.parent, batch, batch["scope"])
+            return RB._tier_narrows(plan, batch["scope"], batch, BUILD.parent)
+        finally:
+            if saved is None:
+                os.environ.pop(RS.TIERS_ENV, None)
+            else:
+                os.environ[RS.TIERS_ENV] = saved
+
+    cos_part, cos_on, cos_sh = _units(fake_batch, "cosmetic"), _units(fake_batch, "on"), _units(fake_batch, "shadow")
+    loc_part, loc_on, loc_sh = _units(loc_batch, "cosmetic"), _units(loc_batch, "on"), _units(loc_batch, "shadow")
+    check(cos_part == cos_on and cos_part != cos_sh and loc_part == loc_sh and loc_part != loc_on,
+          "4c.5 _lead_units under 'cosmetic': a Cosmetic batch gets the 'on' units, a One industry batch the shadow units")
+    check(_narrows(fake_batch, "cosmetic") and not _narrows(loc_batch, "cosmetic") and _narrows(loc_batch, "on")
+          and not _narrows(fake_batch, "shadow") and not _narrows(fake_batch, "off")
+          and not _narrows(dict(fake_batch, probe={"peeled": True}), "on"),
+          "4c.6 lead records a narrowed run (tierNarrowed) only when its own tier is live; never in shadow, off or a probe run")
+
+    owed = RB._tier_sweep_owed
+    lk = "lk-test"
+    check(owed(part["cos"], forced_full=False, lead_state={}, lock_id=lk)
+          and not owed(part["loc"], forced_full=False, lead_state={}, lock_id=lk)
+          and not owed(part["shared"], forced_full=False, lead_state={}, lock_id=lk)
+          and not owed(None, forced_full=False, lead_state={}, lock_id=lk)
+          and not owed(part["cos"], forced_full=True, lead_state={}, lock_id=lk)
+          and owed(part["shared"], forced_full=True, lead_state={"lockId": lk, "tierNarrowed": "cosmetic"}, lock_id=lk)
+          and owed(part["loc"], forced_full=False, lead_state={"lockId": lk, "tierNarrowed": "cosmetic"}, lock_id=lk)
+          and not owed(part["loc"], forced_full=False, lead_state={"lockId": "other", "tierNarrowed": "cosmetic"}, lock_id=lk)
+          and not owed(part["loc"], forced_full=False, lead_state={"lockId": "", "tierNarrowed": "x"}, lock_id=""),
+          "4c.7 a batch owes the sweep when its tier was live, or when lead narrowed this very batch (even if done() later "
+          "sees a debt freeze or another setting); a tier still in shadow and Shared core owe nothing")
+
+    # tier_shadow_report: readiness per tier, live batches apart, the switch it would take (never made by itself).
+    def _row(i: int, tier: str, mode: str = "shadow", **kw) -> dict:
+        return {"source": "lead", "lockId": f"lk{i}", "releaseTier": tier, "mode": mode, "tierMiss": False, **kw}
+    rows = [_row(i, "cosmetic") for i in range(10)] + [_row(10 + i, "local") for i in range(3)]
+    rows += [_row(20, "shared"), _row(21, "shared"), _row(21, "shared")]   # lk21 twice (a failed attempt, then the run)
+    rows += [_row(22, "propagation", tierMiss=True, tierMissGate="isabi-app/build/verify_table_craft.mjs")]
+    rows += [{"source": "preflight", "lockId": "pf-x", "releaseTier": "propagation", "mode": "shadow"}]
+    rep_p = Path(_TMP_CACHE) / "shadow_phase5.jsonl"
+    rep_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    tsr_saved = os.environ.get(RS.TIERS_ENV)
+    try:
+        os.environ.pop(RS.TIERS_ENV, None)
+        r_sh = TSR.summarize_shadow_log(rep_p)
+        t_sh = TSR.format_report(r_sh)
+        os.environ[RS.TIERS_ENV] = "cosmetic"
+        with rep_p.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(_row(30, "cosmetic", "on", lockSecs=600.0)) + "\n" + json.dumps(_row(31, "cosmetic", "on", lockSecs=420.0)) + "\n")
+        r_live = TSR.summarize_shadow_log(rep_p)
+        t_live = TSR.format_report(r_live)
+    finally:
+        if tsr_saved is None:
+            os.environ.pop(RS.TIERS_ENV, None)
+        else:
+            os.environ[RS.TIERS_ENV] = tsr_saved
+    c, lo, pr = r_sh["tiers"]["cosmetic"], r_sh["tiers"]["local"], r_sh["tiers"]["propagation"]
+    check(r_sh["distinctBatches"] == 16 and c["shadowBatches"] == 10 and c["ready"] and not c["live"]
+          and lo["shadowBatches"] == 3 and not lo["ready"] and pr["misses"] == 1 and not pr["ready"]
+          and r_sh["readyTiers"] == ["cosmetic"] and r_sh["switchSetting"] == "cosmetic" and not r_sh["readyForPhase5"]
+          and 'TIERS_DEFAULT = "cosmetic"' in t_sh and "Cosmetic" in t_sh and "One industry" in t_sh
+          and not re.search("[—→]", t_sh),
+          "4c.8 tier_shadow_report: a tier is ready at 15 batches in all, 10 of its own in shadow and 0 misses of its own; "
+          "it prints the setting with the owner's yes and changes nothing")
+    cl = r_live["tiers"]["cosmetic"]
+    check(cl["live"] and cl["liveBatches"] == 2 and cl["shadowBatches"] == 10 and cl["liveLockSecsMedian"] == 510.0
+          and r_live["liveTiers"] == ["cosmetic"] and r_live["switchSetting"] == "" and "Live" in t_live
+          and "No tier is ready to switch on yet." in t_live and not re.search("[—→]", t_live),
+          "4c.9 a live tier's batches count apart with their median lock time; nothing new to switch on")
 
     # ---------------------------------------------------------------------------- 5. the real js/app.js
     print("5. real isabi-app js/app.js and css/app.css")

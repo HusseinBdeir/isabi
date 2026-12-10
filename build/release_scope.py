@@ -23,7 +23,7 @@ from typing import Iterable, Sequence
 
 FAST_TRACK_ENV = "ISABI_FAST_TRACK"
 # Release Lanes Phase 1: every classification also carries a `footprint` (see compute_footprint). `off` drops it and
-# gives today's output byte for byte; `shadow` (default) and `on` compute it. Nothing routes on it before Phase 3.
+# gives today's output byte for byte; `shadow` (default), `on` and a list of live tiers compute it (tiers_setting).
 TIERS_ENV = "ISABI_TIERS"
 FOOTPRINT_EXHAUSTIVE_ENV = "ISABI_FOOTPRINT_EXHAUSTIVE"
 
@@ -2165,12 +2165,58 @@ _RE_SVG_PATH = re.compile(r"^(?:css/brand/|img/|icons?/)?[A-Za-z0-9_./-]+\.svg$"
 _RE_GATE_DATA_PATH = re.compile(r"^build/[A-Za-z0-9_]+_(?:known|allow)\.json$")
 
 
+# Release Lanes Phase 5 (owner D4, 2026-12-10: tiers go on one at a time). ISABI_TIERS is `off`, `shadow`, `on` (all
+# three narrow tiers) or the list of narrow tiers that are live, e.g. `cosmetic` or `cosmetic,propagation`. A narrow
+# tier left out of the list stays in shadow: its batches run every check and log what the tier would have run.
+# TIERS_DEFAULT is the setting with ISABI_TIERS unset. It changes only on the owner's yes for a tier
+# (`python build/tier_shadow_report.py` says which tiers are ready), and verify_release_tiers.py pins it.
+TIERS_DEFAULT = "shadow"
+NARROW_TIERS = ("cosmetic", "local", "propagation")
+_TIER_WORDS = {
+    "cosmetic": "cosmetic", "t0": "cosmetic",
+    "local": "local", "one-industry": "local", "one_industry": "local", "oneindustry": "local", "t1": "local",
+    "propagation": "propagation", "cross-industry": "propagation", "cross_industry": "propagation",
+    "cross-industry-visual": "propagation", "crossindustry": "propagation", "t2": "propagation",
+    "shared": "", "shared-core": "", "t3": "",   # Shared core always runs everything: naming it turns nothing on
+}
+
+
+def parse_tiers_setting(raw: str | None) -> tuple[str, frozenset[str]]:
+    """`(mode, live)` for one ISABI_TIERS value: mode `off` | `shadow` | `on`, `live` the narrow tiers whose plans
+    route (empty unless mode is `on`). An unknown word anywhere in a list fails closed to shadow with nothing live."""
+    s = (raw or "").strip().lower()
+    if s in ("off", "0", "false", "no"):
+        return "off", frozenset()
+    if s in ("on", "1", "true", "yes"):
+        return "on", frozenset(NARROW_TIERS)
+    if s in ("", "shadow"):
+        return "shadow", frozenset()
+    live: set[str] = set()
+    for word in re.split(r"[\s,;+|]+", s):
+        if not word:
+            continue
+        if word not in _TIER_WORDS:
+            return "shadow", frozenset()
+        if _TIER_WORDS[word]:
+            live.add(_TIER_WORDS[word])
+    return ("on", frozenset(live)) if live else ("shadow", frozenset())
+
+
+def tiers_setting() -> tuple[str, frozenset[str]]:
+    """The setting in force: ISABI_TIERS when set, TIERS_DEFAULT otherwise."""
+    raw = os.environ.get(TIERS_ENV)
+    return parse_tiers_setting(raw if raw is not None and raw.strip() else TIERS_DEFAULT)
+
+
 def tiers_mode() -> str:
-    """`off` | `shadow` | `on` from ISABI_TIERS (default shadow). Phase 1 routes nothing on it either way."""
-    raw = (os.environ.get(TIERS_ENV) or "").strip().lower()
-    if raw in ("off", "0", "false", "no"):
-        return "off"
-    return "on" if raw in ("on", "1", "true", "yes") else "shadow"
+    """`off` | `shadow` | `on` (`on` when at least one narrow tier is live; which ones: `live_tiers()`). Callers
+    that route must read the tier plan's own `mode`: a plan whose tier is not live says `shadow`."""
+    return tiers_setting()[0]
+
+
+def live_tiers() -> frozenset[str]:
+    """The narrow tiers whose batches run only their tier's checks (empty in shadow and off)."""
+    return tiers_setting()[1]
 
 
 class FootprintContext:
