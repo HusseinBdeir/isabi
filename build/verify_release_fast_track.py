@@ -135,6 +135,20 @@ def main() -> int:  # noqa: PLR0915
         # leave both blind without a word. This gate is in the browser-free tier, so the lane runs it on such a change.
         check(len(real_known) >= 100,
               f"0 sync_app.py RELEASE_GATES reads as a plain literal list ({len(real_known)} gates read; 100 at least)")
+        # The same for the tests GitHub CI runs on a push to main (release_batch.py _tools_lane_ci_tests, c. of the
+        # tools lane's own checks): a workflow rewritten so that its reading finds no test would leave the lane running
+        # none of them, with no word. A change to a workflow goes through the line, where this gate runs.
+        ci_real = RB._tools_lane_ci_tests(BUILD.parent)
+        ci_names = {rel for rel, _i, _a, _s in ci_real}
+        check(len(ci_real) >= 25 and not any(sh for _r, _i, _a, sh in ci_real)
+              and {"build/verify_release_batch.py", "build/verify_release_batch_cap.py", "build/verify_release_lead.py",
+                   "build/verify_release_catch_up.py"} <= ci_names
+              and ("build/verify_live_parity.mjs", "node", ("--smoke-browser",), False) in ci_real
+              and ("build/verify_live_parity.mjs", "node", (), False) not in ci_real
+              and not any(rel == "build/verify_r2_seed_parity.py" and args for rel, _i, args, _s in ci_real),
+              f"0b .github/workflows/deploy.yml reads as the tests a push to main runs ({len(ci_real)} read; 25 at least, "
+              "the four release-tool tests among them), and not the emergency deploy's steps (its live parity run, its "
+              "seed checks)")
 
         # ------------------------------------------------------------------ 1. Pure classifier: positive scoped cases
         svg_html = BASE_HTML.replace(

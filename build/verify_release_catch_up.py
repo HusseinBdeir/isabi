@@ -2606,6 +2606,194 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
             RB._lead_exec = fake_exec
         outside(P, {"build/sync_app.py": None, "build/_sync18.py": None, "build/verify_post18.py": None},
                 "the stand-in sync_app.py goes")
+
+        # ------------------------------------------------------- 18ci. the tests GitHub CI runs on a push to main
+        # (owner 2026-12-10, "Have the tools lane run the tests of the code it changes"): a test a push runs that loads
+        # what the change touches runs in the lane first. A stand-in workflow on main; the stand-in tests are run by
+        # fake_exec like every other step here.
+        CI18 = ("# the stand-in of the push-to-main checks\n"
+                "name: Checks\n"
+                "on:\n"
+                "  push:\n"
+                "    branches: [main]\n"
+                "  workflow_dispatch:\n"
+                "jobs:\n"
+                "  checks:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "      - name: Offline checks\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                "          node --check build/verify_ci18b.mjs\n"
+                "          python3 -m py_compile build/ci18_mod.py\n"
+                "          python3 build/verify_ci18a.py\n"
+                '          node --no-warnings build/verify_ci18b.mjs --smoke > "$RUNNER_TEMP/b.log" || { tail -n 40 '
+                '"$RUNNER_TEMP/b.log"; exit 1; }\n'
+                '          python3 build/verify_ci18g.py --out "$RUNNER_TEMP/g.json"\n'
+                "      - name: One more\n"
+                "        timeout-minutes: 10\n"
+                "        run: python3 build/verify_ci18c.py   # a step of its own\n"
+                "      - name: Emergency deploy only\n"
+                "        if: inputs.deploy\n"
+                "        run: python3 build/verify_ci18d.py\n"
+                "  emergency:\n"
+                "    if: inputs.deploy\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python3 build/verify_ci18e.py\n")
+        MANUAL18 = ("on: workflow_dispatch\njobs:\n  go:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    "    - run: python3 build/verify_ci18f.py\n")
+        outside(P, {".github/workflows/ci18.yml": CI18, ".github/workflows/manual18.yml": MANUAL18,
+                    "build/verify_ci18a.py": "import ci18_mod  # the tool it tests\n",
+                    "build/ci18_mod.py": ("import importlib\n\n\ndef later():\n    import ci18_deep\n"
+                                          '    return importlib.import_module("ci18_dyn")\n'),
+                    "build/ci18_deep.py": "d = 1\n", "build/ci18_dyn.py": "y = 1\n",
+                    "build/verify_ci18b.mjs": "import { x } from './_ci18.mjs';\nconst named = ['python', 'build/ci18_named.py'];\n",
+                    "build/_ci18.mjs": "export { y } from './ci18_js_deep.mjs';\nexport const x = 1;\n",
+                    "build/ci18_js_deep.mjs": "export const y = 2;\n", "build/ci18_named.py": "n = 1\n",
+                    "build/verify_ci18c.py": "import ci18_hub\n",
+                    # a hub that names other files in its text only (as release_batch.py names nearly every gate)
+                    "build/ci18_hub.py": "# ci18_deep.py, ci18_only_d.py and verify_ci18a.py are named here only\nh = 1\n",
+                    "build/verify_ci18d.py": "import ci18_only_d\n", "build/verify_ci18e.py": "import ci18_only_d\n",
+                    "build/verify_ci18f.py": "import ci18_only_d\n", "build/ci18_only_d.py": "o = 1\n",
+                    "build/verify_ci18g.py": "import ci18_deep\n"}, "a stand-in CI workflow and its tests")
+        GATE_CIA = "isabi: python build/verify_ci18a.py"
+        GATE_CIB = "isabi: node build/verify_ci18b.mjs --smoke"
+        GATE_CIC = "isabi: python build/verify_ci18c.py"
+        ci_units: dict[str, dict] = {}
+
+        def ci_exec(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+            ci_units[unit["key"]] = {**unit, "run_env": {**env, **(unit.get("env") or {})}}
+            return fake_exec(unit, log, env, cwd)
+
+        def ci_delete(branch: str, rel: str) -> None:
+            git(S, "fetch", "-q", "origin")
+            git(S, "checkout", "-q", "-B", branch, "origin/main")
+            git(S, "rm", "-q", "--", rel)
+            git(S, "commit", "-q", "-m", branch)
+            git(S, "push", "-q", "-f", "origin", branch)
+
+        RB._lead_exec = ci_exec
+        try:
+            t_ci1 = V.feature(S, "wt/t18ci1", {"build/ci18_deep.py": "d = 2\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18ci1", wait_s=0)
+            u_a = ci_units.get(f"gates:{GATE_CIA}") or {}
+            rec = log_recs()[-1]
+            check(state == "SHIPPED" and ks == ["static:syntax:site", f"gates:{GATE_CIA}"] and mains()[1] == t_ci1
+                  and "GitHub CI runs it on every push to main, and it loads isabi/build/ci18_deep.py, which this change edits" in out
+                  and u_a.get("ci") is True and u_a.get("retry") is True and u_a.get("timeout") == RB.TOOLS_LANE_CI_TIMEOUT_S
+                  and "tl-" in str(u_a.get("run_env", {}).get("ISABI_ROOT") or "")
+                  and str(u_a.get("run_env", {}).get("ISABI_APP_SRC") or "").replace("\\", "/").endswith("/isabi-app")
+                  and "ISABI_SYNC_IN_PROGRESS" not in (u_a.get("env") or {})
+                  and rec.get("ciTests") == [GATE_CIA] and "CI's tests" in out and not sandboxes(),
+                  f"18ci a tool that a CI test loads (through a module it imports, by a lazy import) is changed: that test "
+                  f"runs in the lane before the push, from the lane's trees, for its own limit and once more after a "
+                  f"failure; the batch log names it [{state}: {msg[:120]} {ks}]")
+            check("verify_ci18g.py" in out and "cannot run it as written" in out
+                  and not any("verify_ci18g" in k for k in ks) and not any("verify_ci18c" in k for k in ks)
+                  and not any(x in k for k in ks for x in ("verify_ci18d", "verify_ci18e", "verify_ci18f")),
+                  f"18ci and not: a test whose arguments are the runner's shell's (said, not run), a test whose module "
+                  f"names the file in its text only, a step or job with `if:` (the emergency deploy's), a workflow that "
+                  f"does not run on push {ks}")
+            picked: dict[str, list[str]] = {}
+            for br, files in (("wt/t18ci2", {"build/_ci18.mjs": "export { y } from './ci18_js_deep.mjs';\nexport const x = 2;\n"}),
+                              ("wt/t18ci3", {"build/ci18_named.py": "n = 2\n"}),
+                              ("wt/t18ci4", {"build/verify_ci18c.py": "import ci18_hub  # edited\n"}),
+                              ("wt/t18ci5", {"build/ci18_hub.py": "h = 2\n"}),
+                              ("wt/t18ci6", {"build/tool18ci_none.py": "t = 1\n"}),
+                              ("wt/t18ci7", {"build/ci18_only_d.py": "o = 2\n"}),
+                              ("wt/t18ci8", {"build/ci18_dyn.py": "y = 2\n"}),
+                              ("wt/t18ci9", {"build/ci18_js_deep.mjs": "export const y = 3;\n"})):
+                V.feature(S, br, files)
+                st_c, _m_c, _o_c, k_c = lane_ship(site_branch=br, wait_s=0)
+                picked[br] = [st_c, *(k.removeprefix("gates:") for k in k_c if k.startswith("gates:"))]
+            check(picked == {"wt/t18ci2": ["SHIPPED", GATE_CIB], "wt/t18ci3": ["SHIPPED", GATE_CIB],
+                             "wt/t18ci4": ["SHIPPED", GATE_CIC], "wt/t18ci5": ["SHIPPED", GATE_CIC],
+                             "wt/t18ci6": ["SHIPPED"], "wt/t18ci7": ["SHIPPED"], "wt/t18ci8": ["SHIPPED", GATE_CIA],
+                             "wt/t18ci9": ["SHIPPED", GATE_CIB]},
+                  f"18ci which CI test runs: the one a JavaScript helper it imports is changed in (with CI's own arguments, "
+                  f"not the shell's redirection), the one whose own text names the file, the test itself, the module it "
+                  f"imports, a module loaded by import_module at depth, a file a helper imports; none for a tool no CI "
+                  f"test loads, nor for one only an emergency or manual step loads {picked}")
+            V.feature(S, "wt/t18cin", {"build/ci18_deep.py": "d = 3\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cin", gates=[GATE_CIA], wait_s=0)
+            u_n = ci_units.get(f"gates:{GATE_CIA}") or {}
+            check(state == "SHIPPED" and ks == ["static:syntax:site", f"gates:{GATE_CIA}"]
+                  and log_recs()[-1].get("ciTests") == [GATE_CIA]
+                  and "tl-" in str(u_n.get("run_env", {}).get("ISABI_APP_SRC") or ""),
+                  f"18ci a CI test the session also names runs once, as named, on the lane's trees [{state}: {ks}]")
+            site_cf = mains()[1]
+            t_cf = V.feature(S, "wt/t18cif", {"build/ci18_deep.py": "d = 4\n"})
+            ticket_cf = RB._ticket_path({"site": {"branch": "wt/t18cif", "sha": t_cf}})
+            ticket_cf.parent.mkdir(parents=True, exist_ok=True)
+            ticket_cf.write_text('{"v": 2}\n', encoding="utf-8")
+            fail["verify_ci18a"] = 2
+            try:
+                state, msg, out, ks = lane_ship(site_branch="wt/t18cif", wait_s=0)
+            finally:
+                fail.pop("verify_ci18a", None)
+            check(state == "FAILED" and ks == ["static:syntax:site", f"gates:{GATE_CIA}", f"gates:{GATE_CIA}"]
+                  and "nothing was pushed" in msg and mains()[1] == site_cf and not ticket_cf.exists() and not sandboxes(),
+                  f"18ci a CI test that fails twice: FAILED, nothing pushed, a ticket of the same commits taken away; the "
+                  f"broken tool never reaches main [{state}: {msg[:160]} {ks}]")
+            site_cd = mains()[1]
+            ci_delete("wt/t18cie", "build/verify_ci18c.py")
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cie", wait_s=0)
+            check(state == "FAILED" and "is not in this batch" in msg and mains()[1] == site_cd
+                  and "this change deletes it (CI would fail on main without it)" in out,
+                  f"18ci a change that deletes a test CI runs: FAILED, nothing pushed [{state}: {msg[:160]}]")
+            ci_delete("wt/t18cid", "build/ci18_deep.py")
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cid", wait_s=0)
+            check(state == "SHIPPED" and ks == [f"gates:{GATE_CIA}"]
+                  and "it loads isabi/build/ci18_deep.py, which this change deletes" in out,
+                  f"18ci a module a CI test imports, deleted: that test runs (by the module's name), no script left to "
+                  f"parse [{state}: {msg[:120]} {ks}]")
+        finally:
+            RB._lead_exec = fake_exec
+        outside(P, {".github/workflows/ci18.yml": None, ".github/workflows/manual18.yml": None},
+                "the stand-in CI workflows go")
+        # How a workflow is read, layouts the stand-in above does not use; and a walk cut short.
+        wf_dir = tmp / "ci18wf"
+        put(wf_dir / ".github" / "workflows" / "a.yml",
+            "on: [push, workflow_dispatch]\njobs:\n  a:\n    steps:\n    - name: flat list\n      run: |\n"
+            "        python3 build/verify_flat18.py   # a comment\n        python3 -m py_compile build/verify_pyc18.py\n"
+            "        node --check build/verify_chk18.mjs\n        python3 build/tool_not_a_check18.py\n")
+        put(wf_dir / ".github" / "workflows" / "b.yaml",
+            '"on":\n  push:\njobs:\n  b:\n    runs-on: x\n    steps:\n      - run: node build/verify_q18.mjs --x=1\n')
+        put(wf_dir / ".github" / "workflows" / "c.yml",
+            "on:\n  pull_request:\njobs:\n  c:\n    steps:\n      - run: python3 build/verify_pr18.py\n")
+        put(wf_dir / ".github" / "workflows" / "d.txt", "on: push\njobs:\n  d:\n    steps:\n      - run: python3 build/verify_txt18.py\n")
+        ci_read = RB._tools_lane_ci_tests(wf_dir)
+        check(ci_read == [("build/verify_flat18.py", "python", (), False), ("build/verify_q18.mjs", "node", ("--x=1",), False)],
+              f"18ci a workflow is read with a step list at the indent of `steps:`, `on:` inline or quoted; a shell "
+              f"comment is no argument; py_compile, node --check, a script that is no check, a pull-request-only "
+              f"workflow and a file that is no workflow are not tests {ci_read}")
+        put(wf_dir / "build" / "verify_cap18.py", "import cap18_a\n")
+        put(wf_dir / "build" / "cap18_a.py", "import cap18_b\n")
+        put(wf_dir / "build" / "cap18_b.py", "b = 1\n")
+        put(wf_dir / "build" / "other18.py", "o = 1\n")
+        put(wf_dir / ".github" / "workflows" / "a.yml", "on: push\njobs:\n  a:\n    steps:\n      - run: python3 build/verify_cap18.py\n")
+        for gone in ("b.yaml", "c.yml", "d.txt"):
+            (wf_dir / ".github" / "workflows" / gone).unlink()
+        git(wf_dir, "init", "-q")
+        git(wf_dir, "add", "-A")
+        plan_other = {"site": {"changes": [{"path": "build/other18.py", "oid": "x"}]}}
+        plan_deep = {"site": {"changes": [{"path": "build/cap18_b.py", "oid": "x"}]}}
+        not_cut = [u["gate"] for u in RB._tools_lane_ci_units(plan_other, wf_dir, wf_dir)]
+        deep_ok = [u["gate"] for u in RB._tools_lane_ci_units(plan_deep, wf_dir, wf_dir)]
+        saved_max = RB._TOOLS_LANE_REACH_MAX
+        RB._TOOLS_LANE_REACH_MAX = 2
+        try:
+            cut = RB._tools_lane_ci_units(plan_other, wf_dir, wf_dir)
+        finally:
+            RB._TOOLS_LANE_REACH_MAX = saved_max
+        check(not_cut == [] and deep_ok == ["isabi: python build/verify_cap18.py"]
+              and [u["gate"] for u in cut] == ["isabi: python build/verify_cap18.py"]
+              and "loads more files than the lane follows" in cut[0]["why"],
+              f"18ci a test whose walk stops at the lane's limit counts as loading every change (it runs) "
+              f"{not_cut} {deep_ok} {[u['why'][:80] for u in cut]}")
         # the lists, read from files that are not all there or do not parse
         lists_dir = tmp / "lists18"
         put(lists_dir / "build" / "sync_app.py", "RELEASE_GATES = [\n")

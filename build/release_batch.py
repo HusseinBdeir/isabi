@@ -7211,8 +7211,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
 #      exactly the commits that would be pushed;
 #   2. the static checks run there (STATIC_GATES), then a syntax check of every script the change touches, then the
 #      browser-free release gates when the change reaches what every sync runs, then every gate the change names
-#      (all of them: no sync_app.py step follows here that would cover one) and every check the release runs by name
-#      that the change adds or edits (see "The release's own checks" below);
+#      (all of them: no sync_app.py step follows here that would cover one), every check the release runs by name
+#      that the change adds or edits, and every test GitHub CI runs on a push to main that loads what the change
+#      touches (see "The release's own checks" below);
 #   3. ship and join push those commits to main (isabi-app, then isabi) once the guard lets them through: at once when
 #      nobody releases, or when the batch being led carries them; otherwise ship waits, holding no lock and no place
 #      in line, and pushes when it may (within --wait; join does not wait). preflight stops after 2 and writes no
@@ -7246,6 +7247,18 @@ _TOOLS_LANE_SCRIPT_SUFFIXES = (".py", ".mjs", ".cjs", ".js")
 # Both read the lists from the trees being checked (main plus the change), so a gate the change adds to RELEASE_GATES
 # counts. Both are power units, as in preflight: they wait for a leader's sync and for AC (ship and join only within
 # --wait), and one that fails while the PC ran on battery ends BATTERY (not counted, no ticket voided), never FAILED.
+#   c. the tests GitHub CI runs on a push to main (owner 2026-12-10, "Have the tools lane run the tests of the code it
+#      changes") that load what the change touches run before the push, as CI would run them after it
+#      (_tools_lane_ci_units). On 2026-12-10 a change to release_batch.py (isabi 869929c) reached main after 7 quick
+#      checks: verify_release_batch.py, _lead.py, _catch_up.py and _batch_cap.py, the tests of the release tools, are in
+#      no release list (so neither a. nor b. runs them) and run only in CI, after the push. A test loads a file when it
+#      is that file, names it (a spawn, a read, an import), or imports a module that imports it, at any depth. Names
+#      count in the test's own text only: the release tools name nearly every gate, so following names through them
+#      takes every test for every change (all 33 on 2026-12-10); imports alone took 15 for release_batch.py. The list is
+#      read from the trees (.github/workflows/*.yml of isabi; a change to a workflow never takes the lane): only a
+#      workflow that runs on push, only steps and jobs with no `if:` (an emergency deploy's steps, its live probe, have
+#      one). Gate units like b., with ISABI_ROOT / ISABI_APP_SRC on the lane's trees; one already named or run by b.
+#      runs once.
 _TOOLS_LANE_HELPER_RE = re.compile(r"^build/_[^/]+\.(?:mjs|cjs|js)$")   # a JavaScript helper the checks load
 _TOOLS_LANE_RELEASE_SCRIPT_RE = re.compile(r"^build/release_[^/]+\.py$")
 _TOOLS_LANE_SYNC_ROOTS = ("build/sync_app.py", "build/release_batch.py")   # what they load or read counts too
@@ -7259,6 +7272,17 @@ _TOOLS_LANE_TRIPLE_RE = re.compile(rb"\(\s*[\"'](isabi|isabi-app|mfg-web)[\"']\s
 TOOLS_LANE_SCOPED_TIMEOUT_S = 3600   # lead's limit for a gate it runs by name in a scoped release (_lead_units)
 TOOLS_LANE_SPEED_TIMEOUT_S = 2700   # sync_app.py SPEED_GATE_TIMEOUT_S: a gate with arguments of its own runs once
 TOOLS_LANE_MAIN_SUITE_TIMEOUT_S = 5400   # lead's own limit for a main suite (_lead_units)
+_TOOLS_LANE_CI_DIR = ".github/workflows"
+TOOLS_LANE_CI_TIMEOUT_S = 1800   # each CI test (GitHub gives each release-tool test 600 s on its runner)
+# `python3 [flags] build/<file> [args]` or `node [flags] build/<file> [args]` in a run: line; the args end at a shell
+# operator. `node --check` (syntax only) and `python3 -m ...` never match as a test.
+_TOOLS_LANE_CI_CMD_RE = re.compile(r"(?:^|[\s;&|(])(python3?|node)[ \t]+((?:-{1,2}[A-Za-z][\w-]*(?:=\S+)?[ \t]+)*)"
+                                   r"(build/[\w./-]+\.(?:py|mjs|cjs|js))((?:[ \t]+[^\s|&;<>()]+)*)")
+_TOOLS_LANE_CI_SHELL_RE = re.compile(r"[$`\"'\\*?~{}\[\]]")   # an argument only the runner's shell could give
+# What a reached file loads (beyond the test's own text): a JavaScript import or require of a file, or a Python
+# importlib.import_module("name").
+_TOOLS_LANE_JS_IMPORT_RE = re.compile(rb"(?:\bfrom|\bimport|\brequire)\s*\(?\s*[\"']([^\"'\n]+\.(?:mjs|cjs|js|json))[\"']")
+_TOOLS_LANE_DYN_IMPORT_RE = re.compile(rb"\bimport_module\(\s*[\"']([A-Za-z_][A-Za-z0-9_.]*)[\"']")
 # One process for all of a repo's changed scripts: Python sources are parsed here, JavaScript by `node --check`.
 _TOOLS_LANE_SYNTAX_SRC = (
     "import ast, subprocess, sys\n"
@@ -7429,6 +7453,21 @@ def _tools_lane_tree(repo: Path, wt: Path, main_sha: str, tip: str) -> tuple[str
     return _head(wt), ""
 
 
+def _tools_lane_index(roots: dict[str, Path]) -> dict[str, set[tuple[str, str]]]:
+    """Every file git tracks under build/ in the trees `roots` (repo -> worktree), by file name: name -> {(repo,
+    build/ path)}. A tree that cannot be listed adds nothing."""
+    index: dict[str, set[tuple[str, str]]] = {}
+    for repo, root in roots.items():
+        try:
+            raw = _run(["ls-files", "-z", "--", "build"], root, check=False).stdout.decode("utf-8", errors="surrogateescape")
+        except BatchError:
+            raw = ""
+        for p in raw.split("\0"):
+            if p:
+                index.setdefault(p.rsplit("/", 1)[-1], set()).add((repo, p))
+    return index
+
+
 def _tools_lane_reach(roots: dict[str, Path],
                       starts: list[tuple[str, str]]) -> tuple[set[tuple[str, str]], set[str], set[tuple[str, bool, str]]]:
     """What the release's own checks can load or read, from the files `starts` ((repo, build/ path)), at any depth
@@ -7444,15 +7483,7 @@ def _tools_lane_reach(roots: dict[str, Path],
     no_scan = ({("isabi-app" if r == "isabi-app" else "isabi", rel) for r, rel, _a in STATIC_GATES}
                | {("isabi", rel) for rel in _TOOLS_LANE_SYNC_ROOTS})
     scanned: set[tuple[str, bool, str]] = set()
-    index: dict[str, set[tuple[str, str]]] = {}
-    for repo, root in roots.items():
-        try:
-            raw = _run(["ls-files", "-z", "--", "build"], root, check=False).stdout.decode("utf-8", errors="surrogateescape")
-        except BatchError:
-            raw = ""
-        for p in raw.split("\0"):
-            if p:
-                index.setdefault(p.rsplit("/", 1)[-1], set()).add((repo, p))
+    index = _tools_lane_index(roots)
     seen: set[tuple[str, str]] = set()
     mentioned: set[str] = set()
     todo = list(starts)
@@ -7686,6 +7717,213 @@ def _tools_lane_own_gates(plans: dict, lists: dict, wt_site: Path, wt_app: Path)
     return units
 
 
+def _tools_lane_ci_runs(text: str) -> list[str]:
+    """The `run:` scripts a push runs in one GitHub workflow file (c. above): none unless its `on:` names push, and
+    of those only the steps with no `if:`, in jobs with no `if:` (an emergency deploy's steps and its live probe have
+    one). Read by indentation, never run: a file laid out otherwise gives fewer scripts, never more (the real one is
+    held to a floor by verify_release_fast_track.py)."""
+    lines = text.splitlines()
+
+    def ind(s: str) -> int:
+        return len(s) - len(s.lstrip(" "))
+
+    def skip(s: str) -> bool:   # a blank or comment line never ends a block
+        return not s.strip() or s.lstrip().startswith("#")
+
+    def block_end(i: int) -> int:   # the end of the lines indented deeper than lines[i]
+        j = i + 1
+        while j < len(lines) and (skip(lines[j]) or ind(lines[j]) > ind(lines[i])):
+            j += 1
+        return j
+
+    on_push = False
+    for i, ln in enumerate(lines):
+        m = re.match(r"""^(?:on|"on"|'on')\s*:\s*(.*)$""", ln)
+        if m:
+            rest = m.group(1).split("#", 1)[0]
+            on_push = (bool(re.search(r"\bpush\b", rest)) if rest.strip() else
+                       any(re.match(r"^\s+(?:-\s*)?push\s*(?::|$)", s) for s in lines[i + 1:block_end(i)]))
+            break
+    jobs_at = next((i for i, ln in enumerate(lines) if re.match(r"^jobs\s*:\s*(?:#.*)?$", ln)), -1)
+    if not on_push or jobs_at < 0:
+        return []
+    runs: list[str] = []
+    jobs_end, i = block_end(jobs_at), jobs_at + 1
+    while i < jobs_end:
+        if skip(lines[i]):
+            i += 1
+            continue
+        job_end = block_end(i)
+        kids = [k for k in range(i + 1, job_end) if not skip(lines[k])]
+        k_ind = min((ind(lines[k]) for k in kids), default=0)
+        mine = [k for k in kids if ind(lines[k]) == k_ind]
+        if any(re.match(r"^\s*if\s*:", lines[k]) for k in mine):
+            i = job_end
+            continue
+        at = next((k for k in mine if re.match(r"^\s*steps\s*:\s*(?:#.*)?$", lines[k])), -1)
+        items: list[int] = []
+        item_ind, j = -1, at + 1
+        while at >= 0 and j < job_end:   # a step list may sit at the indent of `steps:` itself, or deeper
+            s = lines[j]
+            if not skip(s):
+                dash = s.lstrip().startswith("- ") or s.strip() == "-"
+                if item_ind < 0:
+                    if not dash or ind(s) < k_ind:
+                        break
+                    item_ind = ind(s)
+                if ind(s) < item_ind or (ind(s) == item_ind and not dash):
+                    break
+                if ind(s) == item_ind and dash:
+                    items.append(j)
+            j += 1
+        for n, a in enumerate(items):
+            b = items[n + 1] if n + 1 < len(items) else j
+            first = lines[a].lstrip()[1:]
+            key_ind = item_ind + 1 + (len(first) - len(first.lstrip(" ")))
+            body = [" " * key_ind + first.lstrip(" ")] + lines[a + 1:b]
+            keys = [k for k, s in enumerate(body) if not skip(s) and ind(s) == key_ind]
+            if any(re.match(r"^\s*if\s*:", body[k]) for k in keys):
+                continue
+            for k in keys:
+                m = re.match(r"^\s*run\s*:\s*(.*)$", body[k])
+                if not m:
+                    continue
+                val = m.group(1).strip()
+                if val[:1] in ("|", ">"):
+                    e = k + 1
+                    while e < len(body) and (not body[e].strip() or ind(body[e]) > key_ind):
+                        e += 1
+                    runs.append("\n".join(body[k + 1:e]))
+                else:
+                    runs.append(val)
+        i = job_end
+    return runs
+
+
+def _tools_lane_ci_tests(wt_site: Path) -> list[tuple[str, str, tuple[str, ...], bool]]:
+    """Every check GitHub CI runs on a push to isabi main, in its order (c. above): (build/ path, interp, args,
+    shell) for each `python3|node [flags] build/<check> [args]` in the runs of .github/workflows/*.yml
+    (_tools_lane_ci_runs); only checks by _GATE_SCRIPT_RE, a syntax-only `node --check` left out. `shell`: an
+    argument holds what only the runner's shell can give ($VAR, quotes, a glob), so it is not run as written."""
+    try:
+        files = sorted(p for p in (wt_site / _TOOLS_LANE_CI_DIR).iterdir()
+                       if p.suffix in (".yml", ".yaml") and p.is_file())
+    except OSError:
+        return []
+    out: list[tuple[str, str, tuple[str, ...], bool]] = []
+    for f in files:
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for run in _tools_lane_ci_runs(text):
+            for line in run.splitlines():
+                s = re.split(r"\s#", " " + line.strip(), maxsplit=1)[0].strip()   # a shell comment ends the line
+                if not s:
+                    continue
+                for m in _TOOLS_LANE_CI_CMD_RE.finditer(s):
+                    interp, flags, rel, args = m.groups()
+                    if "--check" in flags.split() or ".." in rel or not _GATE_SCRIPT_RE.match(rel):
+                        continue
+                    argv = tuple(args.split())
+                    spec = (rel, "node" if interp == "node" else "python", argv,
+                            any(_TOOLS_LANE_CI_SHELL_RE.search(a) for a in argv))
+                    if spec not in out:
+                        out.append(spec)
+    return out
+
+
+def _tools_lane_ci_loads(roots: dict[str, Path], index: dict[str, set[tuple[str, str]]], start: tuple[str, str],
+                         memo: dict[tuple[str, str], set[str]]) -> tuple[set[tuple[str, str]], set[str], bool]:
+    """What one CI test loads (c. above), from its file `start` ((repo, build/ path)), across both repos: every
+    build/ file whose name the test's own text mentions (a spawn, a read, an import, `[node, 'build/x.mjs']`), then,
+    at any depth from those, every module a reached Python file imports (a lazy import and import_module("x") too)
+    and every file a reached JavaScript file imports or requires. Names in the text of a file other than the test
+    itself are not followed (see c.). Returns (the files reached, every file name they load, so a file the change
+    deletes is judged by its name, and whether the walk stopped at _TOOLS_LANE_REACH_MAX: then the test counts as
+    loading everything). `memo` keeps each file's names between tests of the same trees."""
+
+    def names_of(item: tuple[str, str], top: bool) -> set[str]:
+        key = (item[0], item[1] + ("\0top" if top else ""))
+        if key in memo:
+            return memo[key]
+        try:
+            data = (roots[item[0]] / item[1]).read_bytes()
+        except (OSError, KeyError):
+            data = b""
+        names: set[str] = set()
+        if top:
+            names |= {m.decode("utf-8", errors="replace") for m in _TOOLS_LANE_MENTION_RE.findall(data)}
+        if item[1].endswith(".py"):
+            for from_mod, import_list in _TOOLS_LANE_IMPORT_RE.findall(data):
+                for part in ([from_mod] if from_mod else import_list.split(b",")):
+                    words = part.strip().split()
+                    if words:
+                        names.add(words[0].split(b".")[0].decode("utf-8", errors="replace") + ".py")
+            names |= {m.split(b".")[0].decode("utf-8", errors="replace") + ".py"
+                      for m in _TOOLS_LANE_DYN_IMPORT_RE.findall(data)}
+        else:
+            names |= {m.decode("utf-8", errors="replace").replace("\\", "/").rsplit("/", 1)[-1]
+                      for m in _TOOLS_LANE_JS_IMPORT_RE.findall(data)}
+        memo[key] = names
+        return names
+
+    seen: set[tuple[str, str]] = set()
+    loaded: set[str] = set()
+    todo: list[tuple[tuple[str, str], bool]] = [(start, True)]
+    while todo:
+        if len(seen) >= _TOOLS_LANE_REACH_MAX:
+            return seen, loaded, True
+        item, top = todo.pop()
+        if item in seen:
+            continue
+        seen.add(item)
+        names = names_of(item, top)
+        loaded |= names
+        for n in names:
+            todo.extend((hit, False) for hit in index.get(n, ()) if hit not in seen)
+    return seen, loaded, False
+
+
+def _tools_lane_ci_units(plans: dict, wt_site: Path, wt_app: Path) -> list[dict]:
+    """c. above: one gate unit for every test GitHub CI runs on a push to isabi main that loads a file this change
+    edits or deletes (_tools_lane_ci_loads), in CI's order, run as CI runs it: from the isabi tree, with its own
+    arguments, once more after a failure (as any gate here). A test that is itself deleted fails (CI would fail on
+    main without it); one whose arguments only the runner's shell could give is named, not run (`skip_note`)."""
+    changes = [("isabi" if k == "site" else "isabi-app", str(c.get("path") or ""), bool(c.get("oid")))
+               for k in ("site", "app") for c in (plans.get(k) or {}).get("changes") or ()]
+    tests = _tools_lane_ci_tests(wt_site) if changes else []
+    if not tests:
+        return []
+    roots = {"isabi": wt_site, "isabi-app": wt_app}
+    index = _tools_lane_index(roots)
+    memo: dict[tuple[str, str], set[str]] = {}
+    units: list[dict] = []
+    for rel, interp, args, shell in tests:
+        seen, loaded, capped = _tools_lane_ci_loads(roots, index, ("isabi", rel), memo)
+        hit = next(((repo, p, live) for repo, p, live in changes
+                    if (repo, p) in seen or (not live and p.rsplit("/", 1)[-1] in loaded)), None)
+        if hit is None and not capped:
+            continue
+        g = " ".join(["isabi:", interp, *(shlex.quote(x) for x in (rel, *args))])
+        if hit is None:
+            why = f"it loads more files than the lane follows ({_TOOLS_LANE_REACH_MAX}), so it counts as loading this change"
+        elif hit[:2] == ("isabi", rel):
+            why = "this change edits it" if hit[2] else "this change deletes it (CI would fail on main without it)"
+        else:
+            why = f"it loads {hit[0]}/{hit[1]}, which this change {'edits' if hit[2] else 'deletes'}"
+        unit = {"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "ci": True, "retry": True,
+                "timeout": TOOLS_LANE_CI_TIMEOUT_S,
+                "why": f"GitHub CI runs it on every push to main, and {why}: it runs here first, before the push",
+                "env": {"ISABI_ROOT": str(wt_site), "ISABI_APP_SRC": str(wt_app)}}
+        if shell:
+            unit["skip_note"] = (f"GitHub CI runs it on every push to main, and {why}; but its arguments are the runner's "
+                                 "shell's to give ($VAR, quotes or a glob), so the lane cannot run it as written: only CI "
+                                 "runs it, after the push")
+        units.append(unit)
+    return units
+
+
 def _tools_lane_refusal(wt_site: Path, site_main: str) -> str:
     """Why the lane cannot check a change whose isabi part stands in `wt_site` (main plus the change), or "": main's
     build/sync_app.py runs the browser-free release gates and the change's no longer can (the flag moved or dropped,
@@ -7724,8 +7962,9 @@ def _tools_lane_refusal(wt_site: Path, site_main: str) -> str:
 
 def _tools_lane_units(wt_site: Path, wt_app: Path, plans: dict, gates: list[str], *, site_main: str = "") -> list[dict]:
     """The checks of the tools lane, in order: STATIC_GATES, the syntax of every script the change touches, the
-    browser-free release gates when the change reaches what every sync runs, then every gate the change names and
-    every check the release runs by name that the change adds, edits or newly lists (each command once).
+    browser-free release gates when the change reaches what every sync runs, then every gate the change names, every
+    check the release runs by name that the change adds, edits or newly lists, and every test GitHub CI runs on a push
+    to main that loads what the change touches (each command once).
     `site_main`: the isabi main the trees stand on, whose sync_app.py lists tell what the change newly lists."""
     units = _static_units(wt_site, wt_app)
     for kind, wt in (("app", wt_app), ("site", wt_site)):
@@ -7760,17 +7999,19 @@ def _tools_lane_units(wt_site: Path, wt_app: Path, plans: dict, gates: list[str]
             units[-1]["passes_floor"] = (len(py) + 1) // 2
     kept: dict = {}
     named = [{"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "retry": True, "timeout": 3600} for g in gates]
-    for unit in named + _tools_lane_own_gates(plans, lists, wt_site, wt_app):
+    for unit in named + _tools_lane_own_gates(plans, lists, wt_site, wt_app) + _tools_lane_ci_units(plans, wt_site, wt_app):
         spec = _canonical_gate_spec(unit["gate"])
         dedup = spec if spec is not None else unit["gate"]
-        if dedup in kept:   # named by the session and edited by the change: once, as named, run as the release runs it
+        if dedup in kept:   # named by the session, edited by the change, run by CI: once, the first way it came
             first = kept[dedup]
-            if unit.get("own") and not unit.get("skip_note") and not first.get("skip_note"):
+            if (unit.get("own") or unit.get("ci")) and not unit.get("skip_note") and not first.get("skip_note"):
                 if unit.get("env"):
                     first["env"] = {**(first.get("env") or {}), **unit["env"]}
                 first["timeout"] = max(int(first.get("timeout") or 0), int(unit.get("timeout") or 0))
                 first["retry"] = bool(first.get("retry")) and bool(unit.get("retry"))
-                first["own"] = True   # the batch log counts it among the release's own gates the change ran
+                for mark in ("own", "ci"):   # the batch log counts it among the release's own gates / CI's tests
+                    if unit.get(mark):
+                        first[mark] = True
             continue
         kept[dedup] = unit
         if trust_bf and spec is not None and not spec[3]:
@@ -8243,13 +8484,14 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
             now_key = tuple(_out(["rev-parse", f"{tips.get(k) or mains[k]}^{{tree}}"], repos[k]) for k in ("app", "site"))
             if now_key != checked:
                 units = _tools_lane_units(wts["site"], wts["app"], plans, named_gates, site_main=mains["site"])
-                long_ones = [u for u in units if (u["key"] == BROWSER_FREE_KEY or u.get("own")) and not u.get("skip_note")]
+                long_ones = [u for u in units if (u["key"] == BROWSER_FREE_KEY or u.get("own") or u.get("ci"))
+                             and not u.get("skip_note")]
                 lane_heavy = bool(named_gates or long_ones)
                 say(f"[tools lane] main ({mains['site'][:7]} / {mains['app'][:7]}) plus this change"
                     + ("".join(f"; {_TOOLS_LANE_LABEL[k]} replayed onto main as {s[:7]}" for k, s in replayed.items() if k in tips))
                     + f": {len(units)} check{'s' if len(units) != 1 else ''}; logs in {logs}"
-                    + (f" ({len(long_ones)} of them the release's own gates, which take minutes: run this command in the "
-                       "background)" if long_ones and not named_gates else ""))
+                    + (f" ({len(long_ones)} of them the release's own gates or CI's tests, which take minutes: run this "
+                       "command in the background)" if long_ones and not named_gates else ""))
                 state, msg = _tools_lane_checks(units, logs=logs, tag=tag, env=env, wt_site=wts["site"], wt_app=wts["app"],
                                                 retries=retries, say=say, hold_until=deadline if push else None)
                 if state == "FAILED":
@@ -8263,10 +8505,12 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 if state:
                     return state, msg + on_main_note()
                 checked, n_checks = now_key, len([u for u in units if not u.get("skip_note")])
-                # For the batch log: what of the release's own checks this change ran (a. and b. above).
+                # For the batch log: what of the release's own checks (a. and b. above) and of CI's tests (c.) this
+                # change ran.
                 own_ran = [u["label"] for u in units if u.get("own") and not u.get("skip_note")]
+                ci_ran = [u["label"] for u in units if u.get("ci") and not u.get("skip_note")]
                 lane_extra = {**({"browserFree": True} if any(u["key"] == BROWSER_FREE_KEY for u in units) else {}),
-                              **({"ownGates": own_ran} if own_ran else {})}
+                              **({"ownGates": own_ran} if own_ran else {}), **({"ciTests": ci_ran} if ci_ran else {})}
             if not push:
                 return "PASSED", (f"{what}: release tools and checks only, and main plus this change passed {n_checks} "
                                   f"check{'s' if n_checks != 1 else ''}. No entry ticket is written, because none is asked "
