@@ -1132,6 +1132,88 @@
       "costSecs": 15.53,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_hsp_pos_phase3.mjs": {
+      "covers": [
+        "hsp"
+      ],
+      "views": [
+        "hsp_menu",
+        "hsp_pos",
+        "tables"
+      ],
+      "kind": "browser",
+      "costSecs": 20,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_hsp_pos_phase4.mjs": {
+      "covers": [
+        "hsp"
+      ],
+      "views": [
+        "hsp_memberships",
+        "hsp_pos",
+        "tables"
+      ],
+      "kind": "browser",
+      "costSecs": 20,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_hsp_pos_phase5.mjs": {
+      "covers": [
+        "hsp"
+      ],
+      "views": [
+        "hsp_inventory",
+        "hsp_stock",
+        "hsp_memberships",
+        "hsp_pos",
+        "tables"
+      ],
+      "kind": "browser",
+      "costSecs": 90,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_hsp_inv_guard_srv.py": {
+      "covers": [
+        "hsp"
+      ],
+      "views": [
+        "hsp_inventory",
+        "hsp_pos",
+        "tables"
+      ],
+      "kind": "unit",
+      "costSecs": 30,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase7.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 60,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_hub_badge_reads.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_hub_badge_fields.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 30,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_server_json_constants.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 5,
+      "supportsFilter": false
+    },
     "isabi/build/verify_release_fast_track.py": {
       "covers": "all",
       "views": "all",
