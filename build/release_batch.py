@@ -1351,6 +1351,64 @@ def _session_for_holder(holder: str) -> dict | None:
     return own
 
 
+# Every session that joined a change shows its release pill (owner 2026-12-10: "every session that joined it", after
+# Lions Transport Phase 3 was taken over by another session and the release pill moved off the session the owner was
+# watching). `session` stays the owner's link (the session that answers for the entry: its row opens from the line,
+# its wake-up after a left-out). `alsoSessions` lists the other sessions that joined the same change: the session that
+# ran a join under another session's holder name, and the sessions of the older entries of the same branch a join
+# replaced before they shipped. Display only: the THEO host gives each of them the entry's pill.
+ALSO_SESSIONS_MAX = 6
+
+
+def _session_ref(raw) -> dict | None:
+    """{provider, id: first 8 hex digits} from a recorded session, or None."""
+    if not isinstance(raw, dict):
+        return None
+    sid = str(raw.get("id") or "").strip().lower()[:8]
+    if not re.fullmatch(r"[0-9a-f]{8}", sid):
+        return None
+    return {"provider": "claude" if str(raw.get("provider") or "").strip().lower() == "claude" else "antigravity", "id": sid}
+
+
+def _holder_session(holder: str) -> dict | None:
+    """The session a holder is named after ("claude-<8 hex> (slug)", "agy-<8 hex>"), or None."""
+    m = _HOLDER_SESSION_RE.search(holder or "")
+    if not m:
+        return None
+    return {"provider": "claude" if m.group(1).lower() == "claude" else "antigravity", "id": m.group(2).lower()}
+
+
+def _entry_owner(e: dict) -> dict | None:
+    """The session an entry answers to: its `session`, else the session its holder is named after, else None."""
+    return _session_ref(e.get("session")) or _holder_session(str(e.get("holder") or ""))
+
+
+def _entry_also(e: dict) -> list[dict]:
+    """An entry's `alsoSessions`, as recorded (bad items left out)."""
+    also = e.get("alsoSessions") if isinstance(e.get("alsoSessions"), list) else []
+    return [s for s in (_session_ref(x) for x in also) if s]
+
+
+def _entry_sessions(e: dict) -> list[dict]:
+    """Every session an entry names: its owner (when it has one) first, then its `alsoSessions`. No repeats."""
+    out: list[dict] = []
+    for s in [_entry_owner(e)] + _entry_also(e):
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _also_sessions(owner: dict | None, *groups: list[dict]) -> list[dict]:
+    """The sessions of `groups`, in order, without `owner` and without repeats, at most ALSO_SESSIONS_MAX."""
+    out: list[dict] = []
+    for group in groups:
+        for s in group:
+            s = _session_ref(s)
+            if s and s != owner and s not in out and len(out) < ALSO_SESSIONS_MAX:
+                out.append(s)
+    return out
+
+
 def default_holder(slug: str = "") -> str:
     """The holder name when --holder is left out: "claude-<8 hex> (slug)" / "agy-<8 hex> (slug)" from the session's
     own id, the slug being the branch that ships without its wt/ prefix."""
@@ -1508,6 +1566,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     carried_bypass_count = 0
     carried_bypass_lock = ""
     carried_priority: dict | None = None
+    carried_sessions: list[dict] = []   # the sessions of the older entries this join replaces (see ALSO_SESSIONS_MAX)
+    joiner = _own_session()   # the session running this join, whatever holder name it joins under
     if priority:
         _priority_room(line, parts, holder)   # raises when PRIORITY_MAX other changes are first in line already
     for old in line:
@@ -1540,6 +1600,10 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             own = _session_for_holder(holder)
             if own and not old.get("session") and old.get("holder") == holder:
                 changes["session"] = own  # an entry joined before sessions were recorded: link it now
+            if joiner and _session_ref(joiner) not in _entry_sessions({**old, **changes}):
+                # Another session joins these same commits again (under the owner's holder name, or --force): it
+                # shows the entry's pill too, newest joiner first.
+                changes["alsoSessions"] = _also_sessions(_entry_owner({**old, **changes}), [joiner], _entry_also(old))
             gates_skipped_live = False
             if gates and (old.get("gates") or []) != cleaned_gates:
                 if in_live_batch:
@@ -1618,6 +1682,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             if old_bc > carried_bypass_count:
                 carried_bypass_count = old_bc
                 carried_bypass_lock = str(old.get("lastBypassLockId") or "")
+        if old.get("state") in ("waiting", "left_out"):
+            # The sessions that joined the change before keep its pill, like --solo (a shipped entry's start clean).
+            carried_sessions.extend(_entry_sessions(old))
         _delete_entry(cwd, old)  # an older entry for the same branch (left out, or other commits): replaced
     if no_ticket_err is not None:
         raise no_ticket_err
@@ -1639,6 +1706,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     own = _session_for_holder(holder)
     if own:
         entry["session"] = own
+    also = _also_sessions(_entry_owner(entry), [joiner] if joiner else [], carried_sessions)
+    if also:
+        entry["alsoSessions"] = also
     if carried_priority is not None and not priority:
         # A mark carried from a left-out entry was not counted while that entry stood outside the waiting line:
         # it comes back only while there is room for it (a mark the session asks for now was checked above).

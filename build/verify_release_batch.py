@@ -2071,6 +2071,41 @@ def main() -> int:  # noqa: PLR0915
             eS4 = quiet(RB.join, C, holder="agy-18509b2a (till-date)", summary="sl4", app_branch="wt/sl4")
             check("session" not in entry(C, eS4["id"]),
                   "an entry joined under a holder naming another session keeps that session's link, not this one's")
+            # Every session that joined a change shows its pill (owner 2026-12-10): the session that ran a join under
+            # another session's holder name, and the sessions of the older entries of the branch a join replaced
+            # before they shipped, go to alsoSessions; `session` stays the owner's link.
+            mine = {"provider": "claude", "id": "8d47b890"}
+            check(entry(C, eS4["id"]).get("alsoSessions") == [mine],
+                  "a join under a holder naming another session records the session that ran it in alsoSessions")
+            check(entry(C, eS2["id"]).get("alsoSessions") == [mine] and line_ids(C, "waiting").count(eS2["id"]) == 1,
+                  "another session joining the same commits again goes to alsoSessions, place kept")
+            check("alsoSessions" not in entry(C, eS3["id"]) and "alsoSessions" not in entry(C, eS1["id"]),
+                  "a join by the entry's own session records no alsoSessions")
+            feature(appC, "wt/sl5", {"js/sl5.js": "sl5\n"})
+            tick()
+            eS5 = quiet(RB.join, C, holder="agy-45006ae6 (lions)", summary="sl5", app_branch="wt/sl5")
+            RB._set_fields(C, eS5["id"], {"state": "left_out", "note": "merge clash"})
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "a4fe52ff-f919-4b32-a7a3-277aab06f96f"
+            feature(appC, "wt/sl5", {"js/sl5.js": "sl5 fixed\n"})
+            tick()
+            eS5b = quiet(RB.join, C, holder="claude-a4fe52ff", summary="sl5", app_branch="wt/sl5", force=True)
+            got5 = entry(C, eS5b["id"])
+            check(eS5b["id"] != eS5["id"] and not entry(C, eS5["id"])
+                  and got5.get("session") == {"provider": "claude", "id": "a4fe52ff"}
+                  and got5.get("alsoSessions") == [{"provider": "antigravity", "id": "45006ae6"}, mine],
+                  "a session taking over a left-out change keeps its earlier sessions (the holder's and the joiner's)")
+            RB._set_fields(C, eS5b["id"], {"state": "shipped", "shippedVersion": "19.6.998", "shippedAt": RB.RL._iso(RB.RL._now())})
+            os.environ["CLAUDE_CODE_SESSION_ID"] = claude_id
+            feature(appC, "wt/sl5", {"js/sl5.js": "sl5 next\n"})
+            tick()
+            eS5c = quiet(RB.join, C, holder="claude-8d47b890", summary="sl5 next", app_branch="wt/sl5")
+            check(not entry(C, eS5b["id"]) and "alsoSessions" not in entry(C, eS5c["id"]),
+                  "a later change on the branch of a shipped entry starts clean: no alsoSessions carried")
+            many = [{"provider": "claude", "id": f"{i:08x}"} for i in range(9)]
+            check(RB._also_sessions(many[0], many + [{"provider": "claude", "id": "nothex!!"}, many[1]]) == many[1:7]
+                  and RB._entry_sessions({"holder": "THEO hbdei (x)", "alsoSessions": [many[2], "bad", many[2]]}) == [many[2]],
+                  "alsoSessions leaves out the owner, repeats and malformed items, and keeps at most 6")
+            quiet(RB.leave, C, eS5c["id"], force=True)
             check(RB._session_for_holder("claude-8d47b890 (x)") == {"provider": "claude", "id": "8d47b890"}
                   and RB._session_for_holder("THEO hbdei (x)") == {"provider": "claude", "id": "8d47b890"},
                   "a holder naming this session, or no session, takes this session's id")
