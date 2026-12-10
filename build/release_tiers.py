@@ -22,10 +22,12 @@ to `shared` (`Shared core`), running the full suite unchanged.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
 import re
+import socket
 from typing import Any
 
 import gate_manifest as GM
@@ -567,11 +569,121 @@ def append_shadow_record(
         row["lockSecs"] = round(float(lock_secs), 1)
     if tier_narrowed:   # some step of this batch ran narrowed to its tier (lead's tierNarrowed): never shadow evidence
         row["tierNarrowed"] = True
+    line = json.dumps(row, ensure_ascii=False)
     try:   # telemetry only: a bad log path never stops a preflight or a lead
         p = shadow_log_path(log_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            fh.write(line + "\n")
     except (OSError, ValueError):
-        pass
+        return row
+    mirror_shadow_row(row, line, p)
     return row
+
+
+# ---- One fleet-wide count (owner 2026-12-11, "#1": the go/no-go counts every PC's batches) ---------------------------
+# Each PC logs the batches it led (and the misses its preflights found) in its own shadow log. The rows the Phase 5
+# report counts (every lead row, every miss) are mirrored to the release room (theo-edge-relay IsabiReleaseRoom,
+# /release/tiers), and tier_shadow_report.py counts the union of every PC's rows. A row is mirrored when it is written
+# (best effort, a few seconds at most) and again by every report run until the room holds it. Only the live log is
+# mirrored (release_tiers.DEFAULT_SHADOW_LOG, the one a lead on this PC writes): a test's log beside its batch log, or
+# a named log, never reaches the room. ISABI_TIER_FLEET=off: nothing is mirrored and the report counts this log only.
+FLEET_ENV = "ISABI_TIER_FLEET"
+FLEET_ROW_KEYS: tuple[str, ...] = (
+    "at", "source", "mode", "version", "lockId", "holder", "releaseScope", "releaseTier", "failedGate", "retryPassed",
+    "timedOut", "tierMiss", "tierMissGate", "tierNarrowed", "lockSecs",
+)
+FLEET_ROW_ID_RE = re.compile(r"^t-[0-9a-f]{32}$")
+FLEET_PC_RE = re.compile(r"^[A-Za-z0-9._ -]{1,64}$")
+FLEET_MIRROR_TIMEOUT_S = 5
+FLEET_ADD_MAX_ROWS = 50      # the room takes at most this many rows per call
+FLEET_PAGE_ROWS = 500        # and gives back at most this many per read
+
+
+def fleet_off(env: dict | None = None) -> bool:
+    return str((env if env is not None else os.environ).get(FLEET_ENV) or "").strip().lower() in ("off", "0", "false", "no")
+
+
+def is_live_shadow_log(p: str | pathlib.Path) -> bool:
+    """The live log a lead on this PC writes (not a test's log or a named one)."""
+    try:
+        return pathlib.Path(p).resolve() == DEFAULT_SHADOW_LOG.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def fleet_pc(name: str | None = None) -> str:
+    """This PC as the room names it: its host name, kept to the characters the room takes."""
+    raw = name if name is not None else (os.environ.get("ISABI_TIER_FLEET_PC") or socket.gethostname() or "")
+    clean = re.sub(r"[^A-Za-z0-9._ -]+", "-", str(raw)).strip(" .-")[:64]
+    return clean or "pc"
+
+
+def fleet_row_id(line: str) -> str:
+    """One id per logged line, the same whenever it is read again, so a row sent twice is kept once. The PC is not
+    part of it: a PC renamed between two reads still counts its own rows once (two PCs never log the same line: it
+    holds the second, the session and the lock)."""
+    return "t-" + hashlib.sha256(f"isabi-tier-row-v1\n{line}".encode("utf-8")).hexdigest()[:32]
+
+
+def fleet_wanted(row: dict) -> bool:
+    """The rows the report counts across PCs: every lead row and every miss (a preflight that passed adds nothing)."""
+    return str(row.get("source") or "lead") == "lead" or bool(row.get("tierMiss"))
+
+
+def fleet_row(row: dict, *, pc: str, n: int, line: str) -> dict:
+    """The room's copy of one logged row: the fields the report reads, the PC that logged it and its line number there
+    (`n`, which orders two rows of one second)."""
+    out: dict[str, Any] = {"id": fleet_row_id(line), "pc": pc, "n": int(n)}
+    for k in FLEET_ROW_KEYS:
+        if k not in row:
+            continue
+        v = row[k]
+        if isinstance(v, str):
+            v = v[:300]
+        elif not isinstance(v, (bool, int, float)) and v is not None:
+            continue
+        out[k] = v
+    return out
+
+
+class FleetRoom:
+    """The release room's tier rows, through release_lock's room client (its address and this PC's pairing key)."""
+
+    def __init__(self, timeout: float = 8.0):
+        self.timeout = timeout
+
+    @staticmethod
+    def available() -> bool:
+        """False on a checkout whose release backend is git (a local remote: tests and old setups)."""
+        import release_lock as RL   # not at the top: release_batch and sync_app import this module
+        try:
+            return RL._release_backend(RL.ISABI_ROOT) == "cloudflare"
+        except Exception:   # noqa: BLE001 - no backend, no room
+            return False
+
+    def pull(self, after: int, limit: int = FLEET_PAGE_ROWS) -> dict:
+        import release_lock as RL
+        return RL._cf_request("GET", f"/tiers?after={int(after)}&limit={int(limit)}", timeout=self.timeout)
+
+    def add(self, rows: list[dict]) -> dict:
+        import release_lock as RL
+        return RL._cf_request("POST", "/tiers/add", {"rows": rows}, timeout=self.timeout)
+
+
+def mirror_shadow_row(row: dict, line: str, log_path: str | pathlib.Path, *, room: Any = None) -> bool:
+    """Send one row just written to the live log to the release room. Best effort, never raises: the report sends any
+    row the room still lacks at its next run."""
+    try:
+        if not fleet_wanted(row) or fleet_off() or not is_live_shadow_log(log_path):
+            return False
+        if room is None:
+            if not FleetRoom.available():
+                return False
+            room = FleetRoom(timeout=FLEET_MIRROR_TIMEOUT_S)
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            n = sum(1 for ln in fh if ln.strip()) - 1
+        res = room.add([fleet_row(row, pc=fleet_pc(), n=max(0, n), line=line)])
+        return bool(isinstance(res, dict) and res.get("ok"))
+    except Exception:   # noqa: BLE001 - telemetry: a lead or a preflight never stops on it
+        return False

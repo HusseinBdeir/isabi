@@ -1149,6 +1149,242 @@ def main() -> int:
           "a batch narrowed at some step and finished under shadow is no shadow evidence; nothing new to switch on")
     check(TSR.POST_SWEEP_DIR_ENV == RB.POST_SWEEP_DIR_ENV and TSR.DRILL_RECEIPT_FILE == RB.SWEEP_DRILL_RECEIPT_FILE,
           "4c.10 the report reads the drill receipt where release_batch.py sweep-drill waits for it")
+    check(r_sh["fleet"]["mode"] == "local" and r_sh["fleet"]["checked"] and "Counted from this log only" in t_sh,
+          "4c.11 a test's log (not the live one) is counted alone, as before: no release room, the switch offered on it")
+
+    # ---------------------------------------------------------------------------- 4d. one fleet-wide count
+    # Owner 2026-12-11 ("#1"): each PC logs only the batches it led and its own preflights' misses, so the live log's
+    # report sends this PC's rows to the release room, reads every PC's back and counts them all; it offers the switch
+    # only when that read worked and the room holds every row of this PC.
+    print("4d. one fleet-wide count through the release room")
+
+    class FakeRoom:
+        """The room's /release/tiers as release.js keeps it: seq order, a known id kept as first written, pages."""
+
+        def __init__(self) -> None:
+            self.rows: list[dict] = []
+            self.next_seq = 1
+            self.page = TSR.RT.FLEET_PAGE_ROWS
+            self.fail_pull = self.fail_add = False
+            self.calls: list[tuple[str, int]] = []
+
+        def pull(self, after: int, limit: int = 500) -> dict:
+            self.calls.append(("pull", after))
+            if self.fail_pull:
+                raise RuntimeError("room down")
+            newer = [r for r in self.rows if r["seq"] > after]
+            page = newer[: min(limit, self.page)]
+            return {"ok": True, "rows": [{"seq": r["seq"], "id": r["id"], "pc": r["pc"], "row": r["row"]} for r in page],
+                    "lastSeq": page[-1]["seq"] if page else after, "more": len(newer) > len(page),
+                    "rev": str(self.rows[-1]["seq"] if self.rows else 0)}
+
+        def add(self, rows: list[dict]) -> dict:
+            self.calls.append(("add", len(rows)))
+            if self.fail_add:
+                raise RuntimeError("room refused")
+            assert len(rows) <= TSR.RT.FLEET_ADD_MAX_ROWS
+            known = {r["id"] for r in self.rows}
+            for r in rows:
+                if r["id"] not in known:
+                    known.add(r["id"])
+                    self.rows.append({"seq": self.next_seq, "id": r["id"], "pc": r["pc"], "row": json.loads(json.dumps(r))})
+                    self.next_seq += 1
+            return {"ok": True}
+
+    fl_dir = Path(_TMP_CACHE) / "fleet"
+    fl_dir.mkdir(parents=True, exist_ok=True)
+    log_a, log_b = fl_dir / "a.jsonl", fl_dir / "b.jsonl"
+    cache_a, cache_b = fl_dir / "a-cache.json", fl_dir / "b-cache.json"
+    drill_ok_p = fl_dir / "drill.json"
+    drill_ok_p.write_text(json.dumps({"v": 1, "key": "isabi-rel-sweep-drill-20261211T080000Z-abcdef",
+                                      "sentAt": "2026-12-11T08:00:05Z", "devices": 2, "ok": 2}), encoding="utf-8")
+
+    def _frow(i: int, tier: str, at: str, **kw) -> dict:
+        return {**_row(i, tier), "at": at, "holder": f"s{i}", "version": f"19.6.{600 + i}", **kw}
+
+    def _write_log(p: Path, rows_w: list[dict]) -> None:
+        p.write_text("".join(json.dumps(r) + "\n" for r in rows_w), encoding="utf-8")
+
+    rows_a = [_frow(40 + i, "cosmetic", f"2026-12-11T01:0{i}:00Z") for i in range(9)]
+    rows_a += [_frow(50 + i, "shared", f"2026-12-11T02:0{i}:00Z") for i in range(5)]
+    rows_a += [{"source": "preflight", "lockId": "pf-a", "releaseTier": "cosmetic", "mode": "shadow", "releaseScope": "full",
+                "at": "2026-12-11T02:30:00Z", "tierMiss": False}]   # a preflight that passed: never sent
+    # lk60: a failed attempt and the run that shipped, logged in the same second: the line order decides the last row.
+    rows_a += [_frow(60, "shared", "2026-12-11T03:00:00Z", failedGate="isabi-app/build/verify_a.mjs"),
+               _frow(60, "shared", "2026-12-11T03:00:00Z")]
+    _write_log(log_a, rows_a)
+    _write_log(log_b, [_frow(70, "cosmetic", "2026-12-11T04:00:00Z")])
+    room = FakeRoom()
+    fl_saved = {k: os.environ.get(k) for k in (RS.TIERS_ENV, TSR.RT.FLEET_ENV, "ISABI_RELEASE_BACKEND")}
+    try:
+        os.environ.pop(RS.TIERS_ENV, None)
+        os.environ.pop(TSR.RT.FLEET_ENV, None)
+        # No row written here may reach the real room: with no stand-in, the room client sees a git backend (none).
+        os.environ["ISABI_RELEASE_BACKEND"] = "git"
+
+        def rep_on(p: Path, cache: Path, pc: str, rm=None) -> dict:
+            return TSR.summarize_shadow_log(p, drill_receipt=drill_ok_p, fleet=rm or room, fleet_cache=cache, pc=pc)
+
+        f_a1 = rep_on(log_a, cache_a, "PcA")             # A alone so far: 9 of its own, plus 6 Shared core
+        sent_a = [r["row"].get("lockId") for r in room.rows]
+        n_room_a = len(room.rows)
+        f_b1 = rep_on(log_b, cache_b, "PcB")             # B sends its one row and reads A's
+        f_a2 = rep_on(log_a, cache_a, "PcA")             # A now reads B's
+        t_a2 = TSR.format_report(f_a2)
+        adds_before = sum(1 for c in room.calls if c[0] == "add")
+        f_a3 = rep_on(log_a, cache_a, "PcA")             # nothing new: nothing sent again
+        adds_after = sum(1 for c in room.calls if c[0] == "add")
+        check(f_a1["fleet"]["checked"] and f_a1["tiers"]["cosmetic"]["shadowBatches"] == 9 and not f_a1["tiers"]["cosmetic"]["ready"]
+              and f_a1["evidenceBatches"] == 15 and "pf-a" not in sent_a and n_room_a == len(rows_a) - 1
+              and f_a1["switchSetting"] == "",
+              "4d.1 A's own rows go to the room (every lead row, not a preflight that passed); 9 Cosmetic runs are not 10 "
+              f"({f_a1['tiers']['cosmetic']['shadowBatches']}, evidence {f_a1['evidenceBatches']}, room {n_room_a})")
+        c_a2 = f_a2["tiers"]["cosmetic"]
+        check(f_b1["fleet"]["checked"] and f_b1["tiers"]["cosmetic"]["ready"] and f_b1["switchSetting"] == "cosmetic"
+              and c_a2["shadowBatches"] == 10 and c_a2["ready"] and f_a2["switchSetting"] == "cosmetic"
+              and f_a2["evidenceBatches"] == 16 and f_a2["distinctBatches"] == 16
+              and [d["pc"] for d in f_a2["fleet"]["pcs"]] == ["PcA", "PcB"] and f_a2["fleet"]["pcs"][1]["batches"] == 1
+              and "Counted on every PC through the release room: PcA 15 batches, PcB 1 batch" in t_a2,
+              "4d.2 a batch led on another PC counts on this one: A's 9 plus B's 1 make Cosmetic ready on both PCs, "
+              f"each row once (A {c_a2['shadowBatches']}, evidence {f_a2['evidenceBatches']}, pcs {f_a2['fleet']['pcs']})")
+        check(adds_after == adds_before and f_a3["evidenceBatches"] == 16 and f_a3["totalRows"] == f_a2["totalRows"],
+              "4d.3 a row the room already holds is never sent again, and is counted once though both the log and the room hold it")
+        lk60 = [b for b in TSR._lead_batches(sorted(
+            ({**r["row"], "pc": r["pc"]} for r in room.rows), key=lambda r: (str(r.get("at") or ""), str(r.get("pc") or ""), int(r.get("n") or 0))))
+            if b.get("lockId") == "lk60"]
+        check(len(lk60) == 1 and not lk60[0].get("failedGate") and f_b1["evidenceBatches"] == 16,
+              "4d.4 on another PC, two rows of one lock logged in the same second keep their order (line number): the run "
+              "that shipped is that lock's last row there too")
+
+        # A preflight on B finds a miss in Cosmetic: A's tier is held back and the switch is gone, with B named.
+        with log_b.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"source": "preflight", "lockId": "pf-b", "releaseTier": "cosmetic", "mode": "shadow",
+                                 "releaseScope": "full", "at": "2026-12-11T05:00:00Z", "version": "19.6.700",
+                                 "failedGate": "isabi-app/build/verify_table_craft.mjs", "tierMiss": True,
+                                 "tierMissGate": "isabi-app/build/verify_table_craft.mjs"}) + "\n")
+        f_b2 = rep_on(log_b, cache_b, "PcB")
+        f_a4 = rep_on(log_a, cache_a, "PcA")
+        t_a4 = TSR.format_report(f_a4)
+        c_a4 = f_a4["tiers"]["cosmetic"]
+        check(c_a4["misses"] == 1 and c_a4["ownMisses"] == 0 and not c_a4["ready"] and f_a4["switchSetting"] == ""
+              and f_a4["missCount"] == 1 and f_a4["ownMissCount"] == 0
+              and f_a4["misses"] == [{"at": "2026-12-11T05:00:00Z", "version": "19.6.700", "releaseTier": "cosmetic",
+                                      "tierMissGate": "isabi-app/build/verify_table_craft.mjs", "pc": "PcB", "own": False}]
+              and f_b2["tiers"]["cosmetic"]["ownMisses"] == 1 and f_b2["misses"][0]["own"] is True
+              and "MISS 2026-12-11T05:00:00Z v19.6.700 (Cosmetic) on PcB" in t_a4,
+              "4d.5 a miss a preflight logged on another PC holds the tier back on this PC's report too, named with its PC "
+              f"(misses {c_a4['misses']}, own {c_a4['ownMisses']}, switch {f_a4['switchSetting']!r})")
+
+        # The room cannot be read: the last read rows still count, but nothing is offered.
+        log_c, cache_c = fl_dir / "c.jsonl", fl_dir / "c-cache.json"
+        _write_log(log_c, [_frow(80 + i, "propagation", f"2026-12-11T06:0{i}:00Z") for i in range(10)])
+        room_c = FakeRoom()
+        for i in range(15):
+            room_c.add([TSR.RT.fleet_row(_frow(90 + i, "shared", f"2026-12-11T00:{10 + i}:00Z"), pc="PcD", n=i,
+                                         line=json.dumps(_frow(90 + i, "shared", f"2026-12-11T00:{10 + i}:00Z")))])
+        f_c1 = rep_on(log_c, cache_c, "PcC", room_c)
+        room_c.fail_pull = True
+        f_c2 = rep_on(log_c, cache_c, "PcC", room_c)
+        t_c2 = TSR.format_report(f_c2)
+        check(f_c1["switchSetting"] == "propagation" and f_c1["fleet"]["checked"]
+              and not f_c2["fleet"]["checked"] and "room down" in f_c2["fleet"]["error"]
+              and f_c2["tiers"]["propagation"]["ready"] and f_c2["evidenceBatches"] == 25
+              and f_c2["switchSetting"] == "" and f_c2["switchWaitsForFleet"] and not f_c2["switchWaitsForDrill"]
+              and "Fleet count NOT checked (RuntimeError: room down)" in t_c2 and "no tier is offered until it is" in t_c2,
+              "4d.6 a room that cannot be read leaves the count unchecked: the rows read before still count, but no tier is "
+              f"offered ({f_c2['switchSetting']!r}, waits for fleet {f_c2['switchWaitsForFleet']})")
+        room_c.fail_pull = False
+        room_c.fail_add = True
+        with log_c.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(_frow(99, "shared", "2026-12-11T07:00:00Z")) + "\n")
+        f_c3 = rep_on(log_c, cache_c, "PcC", room_c)
+        room_c.fail_add = False
+        f_c4 = rep_on(log_c, cache_c, "PcC", room_c)
+        check(not f_c3["fleet"]["checked"] and f_c3["fleet"]["unsent"] == 1 and f_c3["switchSetting"] == ""
+              and f_c4["fleet"]["checked"] and f_c4["fleet"]["unsent"] == 0 and f_c4["switchSetting"] == "propagation",
+              "4d.7 a row of this PC the room did not take keeps the count unchecked until a later run sends it")
+
+        # The room was cleared (its newest seq went back): everything is read again and this PC's rows sent again.
+        room_c.rows = []
+        f_c5 = rep_on(log_c, cache_c, "PcC", room_c)
+        check(f_c5["fleet"]["checked"] and len(room_c.rows) == 11 and f_c5["evidenceBatches"] == 11
+              and [d["pc"] for d in f_c5["fleet"]["pcs"]] == ["PcC"],
+              f"4d.8 a cleared room is read again from its start and this PC's rows sent again ({len(room_c.rows)} rows)")
+
+        # Pages: a room that gives 3 rows per read is read to its end.
+        room_p = FakeRoom()
+        room_p.page = 3
+        for r in room.rows:
+            room_p.add([r["row"]])
+        f_p = rep_on(log_b, fl_dir / "p-cache.json", "PcB", room_p)
+        check(f_p["fleet"]["checked"] and f_p["evidenceBatches"] == f_a4["evidenceBatches"]
+              and sum(1 for c in room_p.calls if c[0] == "pull") >= len(room.rows) // 3,
+              "4d.9 the room is read page by page to its end")
+
+        # This PC's live log only: a test's log beside its batch log is counted alone; ISABI_TIER_FLEET=off as well.
+        f_off_local = TSR.summarize_shadow_log(log_a, drill_receipt=drill_ok_p, pc="PcA")
+        os.environ[TSR.RT.FLEET_ENV] = "off"
+        f_off = TSR.summarize_shadow_log(None, drill_receipt=drill_ok_p, pc="PcA")
+        os.environ.pop(TSR.RT.FLEET_ENV, None)
+        check(f_off_local["fleet"]["mode"] == "local" and f_off_local["evidenceBatches"] == 15
+              and f_off["fleet"]["mode"] == "off" and f_off["fleet"]["checked"]
+              and "ISABI_TIER_FLEET=off" in TSR.format_report(f_off),
+              "4d.10 only the live log reaches the room: a named or test log counts itself alone, and ISABI_TIER_FLEET=off "
+              "keeps the live log to this PC")
+
+        # Writing a row: only a lead row or a miss, only on the live log, never with the fleet off; the room's copy holds
+        # the report's fields, the PC and the line number.
+        class Recorder:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+
+            def add(self, rows_s: list[dict]) -> dict:
+                self.sent.extend(rows_s)
+                return {"ok": True}
+
+        rec = Recorder()
+        live_tmp = fl_dir / "live.jsonl"
+        saved_default = TSR.RT.DEFAULT_SHADOW_LOG
+        try:
+            TSR.RT.DEFAULT_SHADOW_LOG = live_tmp
+            r1 = TSR.RT.append_shadow_record(p_cos, version="19.6.801", lock_id="lk-m1", holder="s", release_scope="full",
+                                             log_path=live_tmp)
+            line1 = live_tmp.read_text(encoding="utf-8").splitlines()[-1]
+            m_live = TSR.RT.mirror_shadow_row(r1, line1, live_tmp, room=rec)
+            r2 = TSR.RT.append_shadow_record(p_cos, version="19.6.801", lock_id="lk-m1", holder="s", release_scope="full",
+                                             source="preflight", log_path=live_tmp)
+            line2 = live_tmp.read_text(encoding="utf-8").splitlines()[-1]
+            m_pf = TSR.RT.mirror_shadow_row(r2, line2, live_tmp, room=rec)
+            m_test = TSR.RT.mirror_shadow_row(r1, line1, sh_tmp, room=rec)
+            os.environ[TSR.RT.FLEET_ENV] = "off"
+            m_off = TSR.RT.mirror_shadow_row(r1, line1, live_tmp, room=rec)
+            os.environ.pop(TSR.RT.FLEET_ENV, None)
+
+            class BadRoom:
+                def add(self, rows_s: list[dict]) -> dict:
+                    raise OSError("net down")
+
+            m_bad = TSR.RT.mirror_shadow_row(r1, line1, live_tmp, room=BadRoom())
+            m_nobackend = TSR.RT.mirror_shadow_row(r1, line1, live_tmp)   # git backend: no room, nothing sent
+        finally:
+            TSR.RT.DEFAULT_SHADOW_LOG = saved_default
+        sent1 = rec.sent[0] if rec.sent else {}
+        check(m_live and not m_pf and not m_test and not m_off and not m_bad and not m_nobackend and len(rec.sent) == 1
+              and sent1.get("id") == TSR.RT.fleet_row_id(line1) and sent1.get("n") == 0 and sent1.get("lockId") == "lk-m1"
+              and sent1.get("releaseTier") == "cosmetic" and sent1.get("releaseScope") == "full" and sent1.get("tierMiss") is False
+              and set(sent1) <= {"id", "pc", "n", *TSR.RT.FLEET_ROW_KEYS} and "industries" not in sent1,
+              "4d.11 a lead row written to the live log goes to the room at once with the report's fields; a preflight that "
+              "passed, a test's log, ISABI_TIER_FLEET=off and a room that fails send nothing and never raise")
+        check(TSR.RT.fleet_row_id('{"a": 1}') == TSR.RT.fleet_row_id('{"a": 1}') != TSR.RT.fleet_row_id('{"a": 2}')
+              and TSR.RT.FLEET_ROW_ID_RE.match(TSR.RT.fleet_row_id("x"))
+              and TSR.RT.fleet_pc("Theo") == "Theo" and TSR.RT.fleet_pc("PC/ä:x") == "PC-x" and TSR.RT.fleet_pc("") == "pc",
+              "4d.12 a row's id is its line's (the same on every read, never the PC's name); a PC name keeps to what the room takes")
+    finally:
+        for k, v in fl_saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     # ---------------------------------------------------------------------------- 5. the real js/app.js
     print("5. real isabi-app js/app.js and css/app.css")
