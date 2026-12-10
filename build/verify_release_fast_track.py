@@ -138,17 +138,29 @@ def main() -> int:  # noqa: PLR0915
         # The same for the tests GitHub CI runs on a push to main (release_batch.py _tools_lane_ci_tests, c. of the
         # tools lane's own checks): a workflow rewritten so that its reading finds no test would leave the lane running
         # none of them, with no word. A change to a workflow goes through the line, where this gate runs.
+        # Pinned against a plain reading of the same file: every check the workflow runs by `python3|node build/<check>`
+        # (a `node --check` aside) is read, by name, so no layout the reader misses can drop one without this failing.
+        # A check run only in a step with `if:` would have to be named here (none is: the emergency deploy runs
+        # verify_live_parity.mjs and verify_r2_seed_parity.py with arguments of its own, and the push-time steps run them
+        # too).
+        import re as _re  # noqa: PLC0415
+        wf_text = (BUILD.parent / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+        plain = {m.group(2) for m in _re.finditer(r"\b(?:python3?|node)((?:\s+-[-\w]+)*)\s+(build/(?:verify|audit|check)_"
+                                                  r"[\w.-]+\.(?:py|mjs|cjs|js))", wf_text)
+                 if "--check" not in m.group(1).split()}
         ci_real = RB._tools_lane_ci_tests(BUILD.parent)
-        ci_names = {rel for rel, _i, _a, _s in ci_real}
-        check(len(ci_real) >= 25 and not any(sh for _r, _i, _a, sh in ci_real)
+        ci_checks = {rel for rel, _i, _a, _s, is_check in ci_real if is_check}
+        check(ci_checks == plain and len(ci_checks) >= 25
               and {"build/verify_release_batch.py", "build/verify_release_batch_cap.py", "build/verify_release_lead.py",
-                   "build/verify_release_catch_up.py"} <= ci_names
-              and ("build/verify_live_parity.mjs", "node", ("--smoke-browser",), False) in ci_real
-              and ("build/verify_live_parity.mjs", "node", (), False) not in ci_real
-              and not any(rel == "build/verify_r2_seed_parity.py" and args for rel, _i, args, _s in ci_real),
-              f"0b .github/workflows/deploy.yml reads as the tests a push to main runs ({len(ci_real)} read; 25 at least, "
-              "the four release-tool tests among them), and not the emergency deploy's steps (its live parity run, its "
-              "seed checks)")
+                   "build/verify_release_catch_up.py"} <= ci_checks
+              and ("build/verify_live_parity.mjs", "node", ("--smoke-browser",), False, True) in ci_real
+              and ("build/verify_live_parity.mjs", "node", (), False, True) not in ci_real
+              and not any(rel == "build/verify_r2_seed_parity.py" and args for rel, _i, args, _s, _c in ci_real)
+              and ("build/tier_shadow_report.py", "python", ("--json",), False, False) in ci_real
+              and not any(rel == "build/release_lock.py" for rel, *_x in ci_real),
+              f"0b .github/workflows/deploy.yml reads as the tests a push to main runs ({len(ci_checks)} checks read, the "
+              f"same as a plain reading finds: {sorted(plain ^ ci_checks) or 'no difference'}; the four release-tool tests "
+              "among them), and not the emergency deploy's steps (its lock, its live parity run, its seed checks)")
 
         # ------------------------------------------------------------------ 1. Pure classifier: positive scoped cases
         svg_html = BASE_HTML.replace(
