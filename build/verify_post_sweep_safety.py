@@ -210,6 +210,9 @@ def main() -> int:
         os.environ["ISABI_POST_SWEEP_DIR"] = str(sweep_dir)
         os.environ["ISABI_RELEASE_ROOT"] = str(tmp)
         os.environ["ISABI_RELEASE_BATCH_LOG"] = str(tmp / "batches.log")   # release_batch.BATCH_LOG_ENV (also moves shadow rows)
+        # done() below runs on a stand-in Cloudflare backend, so it would write its stand-in batches into the real
+        # ~/bhfirms/memory/ISABICommandReleasesReference.md (it did on 2026-12-09 and 2026-12-10). Never.
+        os.environ[RB.RELEASE_LOG_ENV] = "off"
         os.environ["ISABI_PASSES"] = "0"
         os.environ["ISABI_POST_SWEEP_MAX_RELEASES"] = "3"
         os.environ["ISABI_POST_SWEEP_MAX_AGE_S"] = "5400"
@@ -260,6 +263,8 @@ def main() -> int:
         RB._quiet_host_active = lambda: False
         RB._maybe_spawn_post_sweep = lambda _c=None: False
         RB._fetch_main = lambda r: _git(r, "fetch", "-q", "origin")
+        check(RB._resolve_release_log_path(d_site) == (None, False),
+              "0 the stand-in batches never reach the real release log (THEO_RELEASE_LOG=off)")
 
         # ------------------------------------------------------------------ Rule 1: debt cap & shared clear
         now_dt = dt.datetime.now(dt.timezone.utc)
