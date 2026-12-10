@@ -2291,6 +2291,97 @@ def main() -> int:  # noqa: PLR0915
             check(SA.GATE_PASSES_IN_ENV == RB.GATE_PASSES_IN_ENV and SA.GATE_PASSES_OUT_ENV == RB.GATE_PASSES_OUT_ENV
                   and SA.GATE_PASS_MAX_AGE_H == RB.PASS_MAX_AGE_H and SA.GATE_PASSES_V == RB.GATE_PASSES_V,
                   "sync_app.py and release_batch.py agree on the two files, their format and how long a gate pass counts")
+
+            # 12s-4. rule 7 of the tickets (owner 2026-12-10: Lions Phase 3 and Client Portal Phase 7 each met their failing
+            # release gates one batch or preflight at a time): a change left out of a batch for a failed gate comes back
+            # only on a ticket whose preflight ran every release gate, and its preflight turns --full on by itself
+            change(1, "rj_a")
+            pre(1, "rj_a")
+            trj = joined(1, "rj_a")
+            quiet(RB._set_fields, S[0], trj["id"], {"state": "left_out", "gateFailed": True, "batch": None,
+                                                     "note": "gates failed in the batch: isabi/build/verify_rj.py"})
+            V.feature(apps[0], "wt/rj_a", {"js/rj_a.js": "rj_a fixed\n"})
+            tick()
+            os.environ[RB.REJOIN_FULL_ENV] = "off"
+            try:
+                n_rj0 = len(calls)
+                st_rj0, _m = pre(1, "rj_a")       # a plain ticket for the fix, as before the rule
+                plain_keys = keys(n_rj0)
+            finally:
+                os.environ.pop(RB.REJOIN_FULL_ENV, None)
+            kind_rj, msg_rj = raises(joined, 1, "rj_a")
+            check(st_rj0 == "PASSED" and "sync" not in plain_keys and kind_rj == "BatchError"
+                  and "every release gate (--full)" in msg_rj and "preflight --app-branch wt/rj_a --full" in msg_rj
+                  and "verify_rj.py" in msg_rj and V.entry(S[0], trj["id"]).get("state") == "left_out"
+                  and not [e for e in RB.read_line(S[0]) if e.get("state") == "waiting" and (e.get("app") or {}).get("branch") == "wt/rj_a"],
+                  "12s-4 a change left out for a failed gate cannot rejoin on a plain ticket: join names the --full "
+                  "preflight, and the left-out entry stays")
+            n_rj1 = len(calls)
+            st_rj1, _m = pre(1, "rj_a")
+            auto_keys = keys(n_rj1)
+            trj2 = joined(1, "rj_a")
+            check(st_rj1 == "PASSED" and "sync" in auto_keys and trj2.get("state") == "waiting" and trj2.get("suspect") is True
+                  and (trj2.get("ticket") or {}).get("level") == "full" and not V.entry(S[0], trj["id"]),
+                  "12s-4 the preflight of such a change runs every release gate by itself (--full), and on that ticket it "
+                  "rejoins, marked suspect, in place of the left-out entry")
+            # joined again with the same commits and a plain ticket on record: it keeps its place and its full ticket
+            os.environ[RB.REJOIN_FULL_ENV] = "off"
+            try:
+                pre(1, "rj_a")   # the same trees: every step passed already; the ticket on record is now a plain one
+            finally:
+                os.environ.pop(RB.REJOIN_FULL_ENV, None)
+            trj3 = joined(1, "rj_a")
+            check(trj3.get("id") == trj2["id"] and (V.entry(S[0], trj2["id"]).get("ticket") or {}).get("level") == "full",
+                  "12s-4 a suspect change already in line keeps its place and its full ticket when a plain one turns up")
+            # new commits of that waiting suspect change, on a plain ticket: refused before anything in the line changes
+            sha_rj_old = (V.entry(S[0], trj2["id"]).get("app") or {}).get("sha")
+            V.feature(apps[0], "wt/rj_a", {"js/rj_a.js": "rj_a fixed again\n"})
+            tick()
+            os.environ[RB.REJOIN_FULL_ENV] = "off"
+            try:
+                pre(1, "rj_a")
+            finally:
+                os.environ.pop(RB.REJOIN_FULL_ENV, None)
+            kind_rw, msg_rw = raises(joined, 1, "rj_a")
+            e_rw = V.entry(S[0], trj2["id"])
+            check(kind_rw == "BatchError" and "--full" in msg_rw and "marked suspect" in msg_rw
+                  and e_rw.get("state") == "waiting" and bool(sha_rj_old) and (e_rw.get("app") or {}).get("sha") == sha_rj_old
+                  and (e_rw.get("ticket") or {}).get("level") == "full",
+                  "12s-4 new commits of a suspect change already in line, on a plain ticket: refused, and its waiting "
+                  "entry keeps its commits, its place and its full ticket")
+            # the owner's word still lets one back in; a merge clash is not a failed gate
+            change(2, "rj_b")
+            pre(2, "rj_b")
+            trb = joined(2, "rj_b")
+            quiet(RB._set_fields, S[1], trb["id"], {"state": "left_out", "gateFailed": True, "batch": None,
+                                                     "note": "gates failed in the batch: isabi/build/verify_rj.py"})
+            V.feature(apps[1], "wt/rj_b", {"js/rj_b.js": "rj_b fixed\n"})
+            tick()
+            trb2 = joined(2, "rj_b", no_ticket="the owner: back in without the full run")
+            change(3, "rj_c")
+            pre(3, "rj_c")
+            trc = joined(3, "rj_c")
+            quiet(RB._set_fields, S[2], trc["id"], {"state": "left_out", "batch": None, "note": "does not merge with main"})
+            V.feature(apps[2], "wt/rj_c", {"js/rj_c.js": "rj_c rebased\n"})
+            tick()
+            n_rc = len(calls)
+            pre(3, "rj_c")
+            clash_keys = keys(n_rc)
+            trc2 = joined(3, "rj_c")
+            check(trb2.get("suspect") is True and bool((trb2.get("ticket") or {}).get("waived"))
+                  and "sync" not in clash_keys and trc2.get("state") == "waiting" and not trc2.get("suspect")
+                  and (trc2.get("ticket") or {}).get("level") == "suites",
+                  "12s-4 the owner's --no-ticket word still lets such a change back in; one left out for a merge clash "
+                  "rejoins on a plain ticket, as before")
+            parts_rj = {"app": {"branch": "wt/rj_a", "sha": "x"}}
+            check(RB._preflight_hint(parts_rj, []).endswith("--app-branch wt/rj_a")
+                  and RB._preflight_hint(parts_rj, [], full=True).endswith("--app-branch wt/rj_a --full")
+                  and RB._ticket_full({"level": "full"}) and RB._ticket_full({"waived": "x"})
+                  and not RB._ticket_full({"level": "suites"}) and not RB._ticket_full({"level": "scoped"})
+                  and not RB._ticket_full(None),
+                  "12s-4 only a full ticket (or the owner's word) counts, and the hint says --full")
+            for sx, ex in ((S[0], trj2), (S[1], trb2), (S[2], trc2)):
+                quiet(RB.leave, sx, ex["id"])
         finally:
             os.environ[RB.TICKETS_ENV] = "off"
             os.environ[RB.PASSES_ENV] = "off"

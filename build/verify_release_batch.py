@@ -263,8 +263,199 @@ def main() -> int:  # noqa: PLR0915
         st, _msg, again = RB.ship(A, holder="session A", summary="A change", app_branch="wt/a", wait_s=0, poll_s=0, quiet=True)
         git(A, "checkout", "-q", "--", "app/sw.js")
         check(RB.poll_once(A, eA["id"])[0] == "LEADER" and st == "LEADER" and [e["id"] for e in again["entries"]] == [eA["id"]]
-              and RB.poll_once(B, eA["id"])[0] == "IN_BATCH",
-              "asked again from the leader's own worktree (sync output and all), ship says LEADER: it never waits on itself")
+              and RB.poll_once(B, eA["id"])[0] == "IN_BATCH" and RB._LAST_SHIP_TOOK[0] is False,
+              "asked again from the leader's own worktree (sync output and all), ship says LEADER: it never waits on itself "
+              "(and did not form that batch, so the ship command starts no lead on it)")
+
+        # 3b. ship leads what it takes (owner 2026-12-10: a ship that answered LEADER took the lock and left it idle until
+        # it nearly ran out): the ship command starts lead on a batch it formed, detached, and says where it logs; never a
+        # second lead, never on a batch a lead already ran and stopped on, never with --no-lead or ISABI_SHIP_LEAD=off,
+        # and never on a batch it only found led from here already
+        spawned: list[dict] = []
+
+        class FakeLead:
+            def __init__(self, rc=None):
+                self.pid, self._rc = 424242, rc
+
+            def poll(self):
+                return self._rc
+
+        def claim_live(repo: pathlib.Path) -> None:
+            RB._write_local_json(repo, RB.LEAD_PID_FILE, {"pid": os.getppid(), "host": socket.gethostname(), "at": "now"})
+
+        def fake_spawn(rc=None, claims=True, records=False, broke_away=True):
+            def spawn(cwd, *, holder):
+                spawned.append({"cwd": cwd, "holder": holder})
+                if claims:
+                    claim_live(cwd)
+                if records:   # a lead that got as far as its steps, and one failed in seconds
+                    RB._write_local_json(cwd, RB.LEAD_FILE, {"lockId": bA["lockId"], "done": []})
+                log_f = RL.git_dir(cwd) / RB.LEAD_LOG_DIR / "ship-lead-test.log"
+                put(log_f, "[lead] ERROR: stand-in refusal\n")
+                return FakeLead(rc), log_f, broke_away
+            return spawn
+
+        old_spawn_sl = RB._spawn_ship_lead
+        try:
+            RB._spawn_ship_lead = fake_spawn()
+            note_ok = RB._ship_starts_lead(A, holder="session A", confirm_s=5)
+            started_ok = [s["holder"] for s in spawned] == ["session A"] and spawned[0]["cwd"] == A
+            note_busy = RB._ship_starts_lead(A, holder="session A", took=False)    # ship again while its lead runs
+            note_stale = RB._ship_starts_lead(A, holder="session A", confirm_s=5)  # a fresh batch, a claim still standing
+            RB._write_local_json(A, RB.LEAD_PID_FILE, None)
+            n_sp = len(spawned)
+            note_no = RB._ship_starts_lead(A, holder="session A", no_lead=True)
+            os.environ[RB.SHIP_LEAD_ENV] = "off"
+            note_off = RB._ship_starts_lead(A, holder="session A")
+            os.environ.pop(RB.SHIP_LEAD_ENV)
+            note_found = RB._ship_starts_lead(A, holder="session A", took=False)
+            none_started = len(spawned) == n_sp
+            RB._spawn_ship_lead = fake_spawn(rc=2, claims=False)
+            note_dead = RB._ship_starts_lead(A, holder="session A", confirm_s=5)
+            RB._spawn_ship_lead = fake_spawn(rc=1, claims=False, records=True)
+            note_step = RB._ship_starts_lead(A, holder="session A", confirm_s=5)
+            n_sp2 = len(spawned)
+            note_ran = RB._ship_starts_lead(A, holder="session A", confirm_s=5)   # the record of that lead stays
+            ran_none = len(spawned) == n_sp2
+            RB._write_local_json(A, RB.LEAD_FILE, None)
+            RB._spawn_ship_lead = fake_spawn(broke_away=False)
+            note_job = RB._ship_starts_lead(A, holder="session A", confirm_s=5)
+            RB._write_local_json(A, RB.LEAD_PID_FILE, None)
+            RB._spawn_ship_lead = fake_spawn(rc=1)   # another lead claimed the worktree first; the one started gave way
+            note_race = RB._ship_starts_lead(A, holder="session A", confirm_s=5)
+            RB._write_local_json(A, RB.LEAD_PID_FILE, None)
+
+            def spawn_raises(_cwd, *, holder):
+                raise RuntimeError(f"stand-in fault for {holder}")
+
+            RB._spawn_ship_lead = spawn_raises
+            old_ship_x, old_root_x = RB.ship, RB.ISABI_ROOT
+
+            def ship_took(*_a, **_kw):
+                RB._LAST_SHIP_TOOK[0] = True
+                return "LEADER", "you lead batch v19.6.101 with 1 change.", {}
+
+            RB.ship, RB.ISABI_ROOT = ship_took, A
+            buf_x = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf_x):
+                    rc_x = RB.main(["ship", "--holder", "session A", "--summary", "x", "--app-branch", "wt/a", "--wait", "0"])
+            finally:
+                RB.ship, RB.ISABI_ROOT = old_ship_x, old_root_x
+        finally:
+            RB._spawn_ship_lead = old_spawn_sl
+            os.environ.pop(RB.SHIP_LEAD_ENV, None)
+            RB._write_local_json(A, RB.LEAD_PID_FILE, None)
+            RB._write_local_json(A, RB.LEAD_FILE, None)
+        check(started_ok and f"lead runs it now in the background (process {os.getppid()}, started by this ship" in note_ok
+              and "ship-lead-test.log" in note_ok and "do not run the release steps by hand" in note_ok
+              and "could not leave" not in note_ok,
+              "3b a ship that formed its batch starts lead on it, says the process that claimed the worktree and its log, "
+              "and that the steps are not to be run by hand")
+        check("lead already runs on it here" in note_busy and "let it finish" in note_busy and "delete" not in note_busy
+              and n_sp == 1,
+              "3b ship again while that lead runs: none is started, and nobody is told to clear the claim of a lead that runs")
+        check("no lead was started" in note_stale and "since now" in note_stale and "delete" in note_stale and n_sp == 1,
+              "3b a claim that stands beside a batch formed just now can only be a dead lead's whose number was reused: "
+              "nothing is started, and the answer says since when, what to check and how to clear it")
+        check("a lead that claimed this worktree first" in note_race and "gave way" in note_race,
+              "3b a lead started by ship that gives way to one that claimed the worktree first is reported as such")
+        check(note_no == "" and note_off == "" and "this ship starts none" in note_found and none_started,
+              "3b --no-lead and ISABI_SHIP_LEAD=off start nothing (the steps, as before); nor does a ship that only found "
+              "the batch led from here already, which says how to start one")
+        check("ended at once with exit 2" in note_dead and "stand-in refusal" in note_dead
+              and 'python build/release_batch.py lead --holder "session A"' in note_dead,
+              "3b a lead that ends at once is reported with the end of its log and the command to run by hand")
+        check("ended at once with exit 1" in note_step and "one failed: fix it, or drop" in note_step
+              and "Run it yourself" not in note_step,
+              "3b a lead that reached its steps and failed one at once is not to be rerun as is: fix or drop, then lead")
+        check("ran here and stopped" in note_ran and ran_none,
+              "3b no lead is started on a batch a lead already ran and stopped on (a failed step waits for a person)")
+        check("could not leave this shell's job" in note_job,
+              "3b a lead that could not leave the shell's job is said to end with it")
+        check(rc_x == 0 and "RESULT: LEADER: you lead batch v19.6.101 with 1 change. ship could not start lead by itself "
+              "(RuntimeError: stand-in fault for session A)" in buf_x.getvalue(),
+              "3b whatever goes wrong starting lead, the session is still told it holds the lock (RESULT: LEADER)")
+
+        popen_seen: list[tuple[list, dict]] = []
+        old_popen_sl = RB.subprocess.Popen
+
+        def popen_stub(argv, **kw):
+            popen_seen.append((list(argv), dict(kw)))
+            if os.name == "nt" and kw.get("creationflags", 0) & RB._CREATE_BREAKAWAY_FROM_JOB:
+                raise OSError("stand-in: this job allows no breakaway")
+            return FakeLead()
+
+        os.environ[RB.LEAD_RESULT_ENV] = str(tmp / "drive-reads-this.json")
+        try:
+            RB.subprocess.Popen = popen_stub
+            _proc_sl, log_sl, away_sl = RB._spawn_ship_lead(A, holder="session A")
+        finally:
+            RB.subprocess.Popen = old_popen_sl
+            os.environ.pop(RB.LEAD_RESULT_ENV, None)
+        argv_sl, kw_sl = popen_seen[-1]
+        detached = ((len(popen_seen) == 2 and popen_seen[0][1]["creationflags"] == RB._ship_lead_flags(True)
+                     and kw_sl["creationflags"] == RB._ship_lead_flags(False) and away_sl is False
+                     and "allows no breakaway" in text(log_sl)) if os.name == "nt"
+                    else (len(popen_seen) == 1 and kw_sl.get("start_new_session") is True and away_sl is True))
+        check(argv_sl[2:] == ["lead"] and pathlib.Path(argv_sl[1]).name == "release_batch.py"
+              and kw_sl["cwd"] == str(A) and kw_sl["stdin"] is subprocess.DEVNULL and kw_sl["stderr"] is subprocess.STDOUT
+              and RB.LEAD_RESULT_ENV not in kw_sl["env"] and bool(detached)
+              and log_sl.parent == RL.git_dir(A) / RB.LEAD_LOG_DIR and log_sl.name == "ship-lead-19_6_101.log"
+              and "starts lead on it: python build/release_batch.py lead\n" in text(log_sl),
+              "3b the lead ship starts is this script's own lead, in this worktree, with no --holder (it carries on with "
+              "this batch and never takes another), detached, out of the shell's job when the job allows it (said in "
+              "its log when not), its output in ship-lead-<batch>.log beside its steps' logs")
+        # Windows: a hidden console of its own, never DETACHED_PROCESS (no console: every git, node and deploy it starts
+        # would open a visible window, and closing one ends that step). Numbers, so this is checked in WSL too.
+        check(RB._ship_lead_flags(True) == 0x09000200 and RB._ship_lead_flags(False) == 0x08000200
+              and not RB._ship_lead_flags(True) & 0x00000008
+              and (os.name != "nt" or (RB._CREATE_NO_WINDOW == subprocess.CREATE_NO_WINDOW
+                                       and RB._CREATE_NEW_PROCESS_GROUP == subprocess.CREATE_NEW_PROCESS_GROUP
+                                       and RB._CREATE_BREAKAWAY_FROM_JOB == subprocess.CREATE_BREAKAWAY_FROM_JOB)),
+              "3b on Windows the lead gets CREATE_NO_WINDOW and a process group of its own, never DETACHED_PROCESS")
+
+        buf_pb = io.StringIO()
+        RB._SHIP_WILL_LEAD[0] = True
+        try:
+            with contextlib.redirect_stdout(buf_pb):
+                RB._print_batch(A, appA, bA)
+        finally:
+            RB._SHIP_WILL_LEAD[0] = False
+        buf_pb2 = io.StringIO()
+        with contextlib.redirect_stdout(buf_pb2):
+            RB._print_batch(A, appA, bA)
+        check("Do not run them by hand" in buf_pb.getvalue() and "Next, the usual release steps" not in buf_pb.getvalue()
+              and "Next, the usual release steps" in buf_pb2.getvalue(),
+              "3b the batch a ship forms is listed with 'lead runs the steps; do not run them by hand', not the steps to "
+              "type; take (and ship --no-lead) still list them")
+
+        sl_calls: list[dict] = []
+        seen_will: list[bool] = []
+        old_ship_c, old_root_c, old_sl_c = RB.ship, RB.ISABI_ROOT, RB._ship_starts_lead
+
+        def ship_leader(*_a, **_kw):
+            seen_will.append(RB._SHIP_WILL_LEAD[0])
+            RB._LAST_SHIP_TOOK[0] = True
+            return "LEADER", "you lead batch v19.6.101 with 1 change.", {}
+
+        RB.ship, RB.ISABI_ROOT = ship_leader, A
+        RB._ship_starts_lead = lambda _cwd, **kw: (sl_calls.append(kw) or "lead runs it now (stand-in).")
+        buf_sl = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_sl):
+                rc_sl1 = RB.main(["ship", "--holder", "session A", "--summary", "x", "--app-branch", "wt/a", "--wait", "0"])
+                rc_sl2 = RB.main(["ship", "--holder", "session A", "--summary", "x", "--app-branch", "wt/a", "--wait", "0",
+                                  "--no-lead"])
+        finally:
+            RB.ship, RB.ISABI_ROOT, RB._ship_starts_lead = old_ship_c, old_root_c, old_sl_c
+        check(rc_sl1 == 0 and rc_sl2 == 0
+              and "RESULT: LEADER: you lead batch v19.6.101 with 1 change. lead runs it now (stand-in)." in buf_sl.getvalue()
+              and sl_calls == [{"holder": "session A", "no_lead": False, "took": True},
+                               {"holder": "session A", "no_lead": True, "took": True}]
+              and seen_will == [True, False] and RB._SHIP_WILL_LEAD[0] is False,
+              "3b the ship command adds what lead does to its one RESULT: LEADER line, and passes --no-lead on (the batch "
+              "listing knows which, and the mark is gone after)")
 
         # 4. three changes finish while A is releasing: they wait in line
         sha_b = feature(appB, "wt/b", {"js/other.js": "other B\n"}, stamp="19.6.102")
@@ -424,8 +615,10 @@ def main() -> int:  # noqa: PLR0915
         # 12. ship: one command for a session
         tick()
         st, _msg, bD3 = RB.ship(D, holder="session D", summary="D change", app_branch="wt/d", wait_s=0, poll_s=0, quiet=True)
-        check(st == "LEADER" and [e["id"] for e in bD3["entries"]] == [eD2["id"]] and bD3["shell"] == "19.6.103",
-              "ship with nothing releasing: the change leads at once (its place in line reused)")
+        check(st == "LEADER" and [e["id"] for e in bD3["entries"]] == [eD2["id"]] and bD3["shell"] == "19.6.103"
+              and RB._LAST_SHIP_TOOK[0] is True,
+              "ship with nothing releasing: the change leads at once (its place in line reused), and the ship command "
+              "knows this ship formed the batch (so it starts lead on it)")
         feature(appC, "wt/c", {"js/app.js": APP_JS.replace("line9\n", "line9 C2\n")})
         tick()
         st, _msg, _b = RB.ship(C, holder="session C", summary="C change again", app_branch="wt/c", wait_s=0, poll_s=0, quiet=True)
@@ -436,7 +629,8 @@ def main() -> int:  # noqa: PLR0915
         tick()
         quiet(RB.done, D)
         st, msg, _b = RB.ship(C, holder="session C", summary="C change again", app_branch="wt/c", wait_s=0, poll_s=0, quiet=True)
-        check(st == "LEFT_OUT" and "js/app.js" in msg and RL.read_remote_lock(A) == ("", {}) and not RB._local_json(C, RB.BATCH_FILE),
+        check(st == "LEFT_OUT" and "js/app.js" in msg and RL.read_remote_lock(A) == ("", {}) and not RB._local_json(C, RB.BATCH_FILE)
+              and RB._LAST_SHIP_TOOK[0] is False,
               "a batch where nothing merges ships nothing: the lock is released and the session is told why")
 
         # 13. a batch with no Command Center change keeps the shell version

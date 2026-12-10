@@ -26,7 +26,9 @@ Each entry holds one document, ENTRY.json: who, a one-line summary, the pushed i
 with the exact commits, and the gates that change needs. Joining creates a new entry, so two sessions never
 collide; every later change to an entry is a compare-and-swap on the version this session read.
 
-  ship   join the line, then: nothing releasing and you are first -> you lead the batch (same as `take`);
+  ship   join the line, then: nothing releasing and you are first -> you lead the batch (same as `take`), and the
+         ship command starts `lead` on it in the background at once (owner 2026-12-10: a lock taken and left idle ran
+         out; --no-lead only takes it);
          a release is running -> wait until your change is live (shipped by another leader), left out, or it is
          your turn to lead.
   take   take the release lock, check out `release/batch-<lock>` at origin/main in this isabi worktree and its sibling
@@ -118,7 +120,7 @@ Commands
   python build/release_batch.py join  (zero-token session entry: join, spawn heartbeat keepalive, and exit; host driver ships)
   python build/release_batch.py ship --holder "<session>" --summary "<what ships>" [--app-branch wt/x]
                                      [--site-branch wt/y] [--gate "isabi-app: node build/verify_x.mjs"]... [--wait 540]
-                                     [--solo] [--change breaking|feat|fix] [--priority]
+                                     [--solo] [--change breaking|feat|fix] [--priority] [--no-lead]
   python build/release_batch.py prioritize --id <entry> [--off] [--by "<who>"] [--json]
                                      (only on the owner's word: that change goes first in line, in a batch of its own;
                                       see "owner priority jump". Test: python build/verify_release_priority.py)
@@ -130,7 +132,8 @@ Commands
   python build/release_batch.py leave --id <entry> [--force]
   python build/release_batch.py lead --holder "<session>" [--max N] [--from gates|main|sync|deploy|push]
   python build/release_batch.py drive --holder "<session>" [--batches N] [--wait 1800] [--idle 0] [--stopped-sessions] [--auto-drop]
-ship and wait end with one line, `RESULT: <STATE>: ...`: LEADER (you hold the lock: run the release steps), SHIPPED
+ship and wait end with one line, `RESULT: <STATE>: ...`: LEADER (you hold the lock; from ship, lead already runs the
+release steps in the background and the line says its log, or why it does not: then run them), SHIPPED
 (live), LEFT_OUT (why), WAITING (run the same command again), TURN (run take now), HALF_FORMED (run abort), GONE.
 On the tools lane ship and join end SHIPPED (on main: nothing of it is deployed), WAITING, CLASH (rebase, push, run
 again) or FAILED (a check failed; nothing was pushed), the last two with exit 3.
@@ -365,6 +368,7 @@ TICKETS_ENV = "ISABI_TICKETS"                  # "off": no ticket is asked for (
 TICKET_DIR_ENV = "ISABI_RELEASE_TICKETS_DIR"   # where tickets are kept (default ~/.theo/isabi-release-tickets)
 TICKET_MAX_BEHIND = 5       # releases main may be ahead of the main a ticket's preflight ran on
 TICKET_MAX_AGE_H = 24       # at the moment a change joins; a change already in line with its ticket keeps both
+REJOIN_FULL_ENV = "ISABI_REJOIN_FULL"   # "off": a change left out for a failed gate rejoins on any ticket (as before 2026-12-10)
 # Passes and tickets written by an earlier form of these rules are not read: 2 = the trees are read again when a step
 # ends, a file git does not know counts as a change, and a shell that skips checks leaves no pass.
 STORE_V = 2
@@ -396,6 +400,8 @@ LEAD_RENEW_S = 600      # `lead` renews the release lock this often while a step
 LEAD_POLL_S = 15        # ...and looks at the running step this often
 DRIVE_BUSY_MAX = 30     # `drive` gives up after this many batches in a row that another session took first
 LEAD_RESULT_ENV = "ISABI_LEAD_RESULT_FILE"         # `drive` reads each batch's outcome from this file
+SHIP_LEAD_ENV = "ISABI_SHIP_LEAD"   # "off": a ship that becomes LEADER only takes the lock (as before 2026-12-10; --no-lead)
+SHIP_LEAD_CONFIRM_S = 30            # ship waits at most this long to see the lead it started claim the worktree
 BATCH_LOG_ENV = "ISABI_RELEASE_BATCH_LOG"          # where `lead` keeps one line per batch (default ~/.theo/...)
 FULL_GATES_ENV = "ISABI_FULL_GATES"                # "1": force full 145-gate + desktop/mobile main suite even on scoped diffs
 SCOPED_FIRST_ENV = "ISABI_SCOPED_FIRST"            # "off": disable scoped-first micro-lanes; "1": enable on lead/take too
@@ -1430,7 +1436,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     `solo`: this change ships in a batch of its own (a risky migration: see _solo_rule). `windowed`: holds non-urgent
     shell polish for the twice-daily Asia/Beirut windows (06:00/14:00) unless an urgent batch ships sooner. A change
     that joins again after a leader left it out for a failed gate is marked `suspect`: it ships in a normal batch,
-    but when that batch fails a check nobody named, it is the first change set aside (see _pick_peel).
+    but when that batch fails a check nobody named, it is the first change set aside (see _pick_peel). Such a change
+    joins only on a ticket whose preflight ran every release gate (--full; "entry tickets", rule 7).
     `change`: breaking / feat / fix, the kind of this change (the batch's version level, build/shell_versions.py);
     left out, it is read from the change's own commits (Conventional Commit subjects) and kept on the entry.
     `priority`: the owner's word that this change goes first, in a batch of its own ("owner priority jump")."""
@@ -1489,6 +1496,12 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     except BatchError as exc:
         no_ticket_err = exc   # raised below, unless this change already waits in line with the ticket it joined with
     lock_sha, lock, line = read_state(cwd)
+    # A change that comes back after a failed gate (it is marked suspect below) counts only a ticket whose preflight ran
+    # every release gate (owner 2026-12-10; see "entry tickets", rule 7). Set before the loop, so an entry of the branch
+    # that waits with its ticket keeps its place and that ticket, as for any refusal below.
+    came_back = _came_back_after_gate(line, parts) if _tickets_on() else None
+    if came_back is not None and not (no_ticket_err is None and _ticket_full(ticket)):
+        ticket, no_ticket_err = None, _full_ticket_refusal(came_back, parts, cleaned_gates, cwd)
     joined_here = _local_json(cwd, JOINED_FILE)
     suspect = False
     carried_note = ""
@@ -1916,12 +1929,13 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False)
     beater.start()
     change_rec = e.get("change") if isinstance(e.get("change"), dict) else {}
     declared = str(change_rec.get("kind") or "") if change_rec.get("from") == "declared" else ""
+    need_full = e.get("suspect") is True and _rejoin_full_on()   # it came back after a failed gate: rule 7 of the tickets
     try:
         try:
             state, msg = preflight(cwd, holder=by, summary=str(e.get("summary") or ""),
                                    app_branch=(parts.get("app") or {}).get("branch", ""),
                                    site_branch=(parts.get("site") or {}).get("branch", ""), gates=gates, change=declared,
-                                   priority=bool(_priority(e)), quiet=quiet)
+                                   priority=bool(_priority(e)), quiet=quiet, full=need_full)
         except RL.LockError as exc:
             state, msg = "ERROR", str(exc)
         except Exception as exc:  # noqa: BLE001  (written on the entry, so the row never says "Checking" for a dead run)
@@ -1977,6 +1991,9 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False)
             t_at, started = RL._parse_iso(str((ticket or {}).get("at") or "")), RL._parse_iso(me["at"])
             if ticket is not None and (t_at is None or started is None or t_at < started):
                 raise BatchError("the ticket on record is older than this run (another preflight wrote it)")
+            if ticket is not None and need_full and not _ticket_full(ticket):
+                raise BatchError("the ticket on record did not run every release gate (--full), which a change that came "
+                                 "back after a failed gate needs")
         except RL.LockError as exc:
             state, msg = "ERROR", f"the preflight passed, but its ticket does not count for the change in line: {exc}"
         else:
@@ -2417,6 +2434,8 @@ def _claim_keepalive_pid(pid_path: Path, entry_id: str, my_pid: int) -> bool:
 
 
 _LAST_SHIP_ENTRY_ID: list[str] = [""]
+_LAST_SHIP_TOOK: list[bool] = [False]   # the last ship() formed its LEADER batch itself (not one led here already)
+_SHIP_WILL_LEAD: list[bool] = [False]   # set by the ship command only: _print_batch says lead runs the steps
 
 
 def run_keepalive(cwd: Path, entry_id: str, *, interval_s: int = HEARTBEAT_S,
@@ -4534,10 +4553,16 @@ def _print_batch(cwd: Path, app: Path, batch: dict) -> None:
     gates =[(e["id"], g) for e in batch["entries"] for g in e.get("gates") or []]
     if not n:
         return
+    ship_leads = bool(_SHIP_WILL_LEAD[0])   # the ship command starts lead on this batch next ("ship leads what it takes")
     if gates:
-        print("Gates named by the changes (run each on this batch):")
+        print(f"Gates named by the changes ({'lead runs each' if ship_leads else 'run each on this batch'}):")
         for eid, g in gates:
             print(f"  {g}    [{eid}]")
+    if ship_leads:
+        print("Release steps: ship starts lead on this batch now, and lead runs them all (the static checks, gates, the "
+              "main suite, sync_app.py, commit, deploy, push, done). Do not run them by hand; the RESULT line below says "
+              "where lead logs, or what to do if it could not start.")
+        return
     print("Next, the usual release steps on this batch:")
     print(f"  1. gates above plus the browser gates the changes need (isabi-app: {app})")
     print(f"  2. in {cwd}: python build/sync_app.py, commit, then deploy from this PC:")
@@ -5334,7 +5359,8 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
          priority: bool = False, tools_lane: bool = False) -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
-    steps), SHIPPED (live), LEFT_OUT, GONE, WAITING (run again), TURN (too little time left to form the batch here:
+    steps; the ship command starts lead for them, this function never does: see "ship leads what it takes"),
+    SHIPPED (live), LEFT_OUT, GONE, WAITING (run again), TURN (too little time left to form the batch here:
     run take), WINDOWED (queued cleanly for next Asia/Beirut window or urgent batch), HALF_FORMED (run abort).
     `priority`: the owner's word that this change goes first, in a batch of its own ("owner priority jump").
     `tools_lane` (the ship command asks for it): a change of release tools and checks only is checked and pushed to
@@ -5351,6 +5377,7 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
     # sync_app.py output in it, and must not be asked to be clean.)
     _LAST_SHIP_ENTRY_ID[0] = ""
     _LAST_SHIP_TOOLS_LANE[0] = False
+    _LAST_SHIP_TOOK[0] = False
     own = _own_batch(cwd, *RL.read_remote_lock(cwd))
     if own:
         return own[0], own[1], (_local_json(cwd, BATCH_FILE) or None) if own[0] == "LEADER" else None
@@ -5405,6 +5432,7 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
                                     "then fix yours and join again.")
             shell = batch.get("shell")
             lvl = SV.LEVEL_OF.get(str(batch.get("level") or ""), "")
+            _LAST_SHIP_TOOK[0] = True   # this call formed the batch: the ship command leads it (_ship_starts_lead)
             return "LEADER", (f"you lead batch {('v' + shell) if shell else '(no shell change)'}"
                               f"{(' (' + lvl + ' release)') if lvl and shell else ''} with "
                               f"{len(batch['entries'])} change{'s' if len(batch['entries']) != 1 else ''}.{note}"), batch
@@ -5417,6 +5445,170 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
                 return "WAITING", _offline_hint(str(exc).splitlines()[0], str(exc), entry["id"]), None
             return ("WAITING" if state in ("TURN", "IN_BATCH") else state), msg, None
         _sleep(max(0, _resolve_poll_s(cwd, poll_s)))  # nothing could be led this time: never ask again at once
+
+
+# ------------------------------------------------------------------------------------------ ship leads what it takes
+#
+# Owner 2026-12-10 ("build both ideas"). A ship command that answered LEADER took the release lock, printed the steps
+# and exited 0 with nothing gated: on 2026-12-09 a detached ship for Client Portal Phase 7 held the 60-minute lock idle
+# until a session noticed with 6 minutes left, and the host driver later left the change out. Now the ship command
+# starts `lead` on the batch itself, in a process of its own that outlives it (the command the session was told to run),
+# so a lock taken is a lock worked under. Not while a lead runs in this worktree, and not when a lead already ran on
+# this batch and stopped: a failed step waits for a person (fix or drop, then lead again). The function ship() itself
+# never starts anything; only the command does. --no-lead or ISABI_SHIP_LEAD=off: the lock and the steps, as before.
+
+def _ship_lead_on() -> bool:
+    return (os.environ.get(SHIP_LEAD_ENV) or "").strip().lower() not in ("off", "0", "false", "no")
+
+
+def _lead_claim_here(cwd: Path) -> tuple[int, str]:
+    """(process number, since when) of the `lead` that runs in this worktree on this PC (its claim, _lead_claim), or
+    (0, '')."""
+    doc = _read_json_file(RL.git_dir(cwd) / LEAD_PID_FILE)
+    try:
+        pid = int(doc.get("pid") or 0)
+    except (TypeError, ValueError):
+        return 0, ""
+    if pid and doc.get("host") == socket.gethostname() and pid != os.getpid() and _pid_alive(pid):
+        return pid, str(doc.get("at") or "?")
+    return 0, ""
+
+
+def _lead_alive_here(cwd: Path) -> int:
+    """The process number of the `lead` that runs in this worktree on this PC, or 0."""
+    return _lead_claim_here(cwd)[0]
+
+
+def _lead_ran_on_batch(cwd: Path) -> bool:
+    """A lead of the batch this worktree leads has run here already (its record names the batch's lock)."""
+    lock_id = _local_json(cwd, BATCH_FILE).get("lockId")
+    return bool(lock_id) and _local_json(cwd, LEAD_FILE).get("lockId") == lock_id
+
+
+def _ship_lead_plan(cwd: Path, *, took: bool = True) -> tuple[bool, str]:
+    """(start lead?, why not) for the batch this worktree leads, right after ship answered LEADER. `took`: this ship
+    formed the batch seconds ago, so a lead claim that reads as alive can only be one left by a lead killed hard whose
+    process number Windows gave to another program since: only then does the answer say how to clear it. On a batch
+    led here already the claim is that lead's, and nobody is told to delete it."""
+    batch = _local_json(cwd, BATCH_FILE)
+    if not batch or batch.get("forming") or not batch.get("entries"):
+        return False, "no formed batch is on record here"
+    pid, since = _lead_claim_here(cwd)
+    logs = RL.git_dir(cwd) / LEAD_LOG_DIR
+    if pid and not took:
+        return False, (f"lead already runs on it here (process {pid}, since {since}; logs in {logs}): nothing to run, let "
+                       "it finish.")
+    if pid:
+        return False, (f"no lead was started: this worktree's lead claim names process {pid} (since {since}), but this ship "
+                       "formed the batch just now, so that claim was left by a lead that was killed and the number is "
+                       f"another program's now. Check that process {pid} is not python running release_batch.py lead, "
+                       f"then delete {RL.git_dir(cwd) / LEAD_PID_FILE} and run python build/release_batch.py lead in the "
+                       "background (the lock lasts 60 minutes).")
+    if _lead_ran_on_batch(cwd):
+        return False, (f"a lead of this batch ran here and stopped (logs in {logs}): fix the step that failed, or drop "
+                       "the change that broke it, then run python build/release_batch.py lead again (or abort).")
+    return True, ""
+
+
+# Windows process flags of the lead ship starts (numbers, so the checks also read them where these names do not exist).
+# Never DETACHED_PROCESS: a process with no console gives every console program it starts (git, node, sync_app.py,
+# the deploy) a visible window of its own, and closing one ends that step. CREATE_NO_WINDOW gives the lead a console
+# nobody sees, shared by what it starts; its own process group keeps Ctrl+C in the session's shell away from it.
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_NO_WINDOW = 0x08000000
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def _ship_lead_flags(breakaway: bool) -> int:
+    return _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP | (_CREATE_BREAKAWAY_FROM_JOB if breakaway else 0)
+
+
+def _spawn_ship_lead(cwd: Path, *, holder: str) -> tuple[subprocess.Popen, Path, bool]:
+    """Start `lead` on the batch this worktree leads, detached: it outlives the ship command and the shell that ran
+    it. Its output goes to ship-lead-<batch>.log beside the logs of its steps. Returns (process, log, left the shell's
+    job: False only on Windows when the job allows no breakaway, so the lead ends if that job is closed). Raises
+    OSError when it cannot start. No --holder: lead only carries on with this batch, and never takes another one if
+    this one is gone by the time it starts (an abort, or done, in those seconds)."""
+    del holder   # named in the log; lead reads the holder from the batch itself
+    batch = _local_json(cwd, BATCH_FILE)
+    logs = RL.git_dir(cwd) / LEAD_LOG_DIR
+    logs.mkdir(parents=True, exist_ok=True)
+    tag = (str(batch.get("shell") or "") or str(batch.get("lockId") or "")[:8] or "batch").replace(".", "_")
+    log_path = logs / f"ship-lead-{tag}.log"
+    argv = [sys.executable, str(Path(__file__).resolve()), "lead"]
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    env.pop(LEAD_RESULT_ENV, None)   # drive's file for the lead it runs; nobody reads one for this lead
+    kwargs: dict = {"cwd": str(cwd), "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT, "close_fds": True,
+                    "env": env}
+    broke_away = True
+    with open(log_path, "a", encoding="utf-8") as log_fh:
+        log_fh.write(f"[ship] {RL._iso(RL._now())}: ship took batch {('v' + str(batch['shell'])) if batch.get('shell') else '(no shell change)'} "
+                     f"(lock {batch.get('lockId')}, {batch.get('holder') or '?'}) and starts lead on it: "
+                     f"python build/release_batch.py {' '.join(argv[2:])}\n")
+        log_fh.flush()
+        if os.name == "nt":
+            try:   # out of the shell's job as well, where the job allows it (one closed with its job ends its processes)
+                proc = subprocess.Popen(argv, stdout=log_fh, creationflags=_ship_lead_flags(True), **kwargs)
+            except OSError as exc:
+                broke_away = False
+                log_fh.write(f"[ship] the shell's job allows no breakaway ({exc}): lead stays in it and ends if that job "
+                             "is closed\n")
+                log_fh.flush()
+                proc = subprocess.Popen(argv, stdout=log_fh, creationflags=_ship_lead_flags(False), **kwargs)
+        else:
+            proc = subprocess.Popen(argv, stdout=log_fh, start_new_session=True, **kwargs)
+    return proc, log_path, broke_away
+
+
+def _ship_starts_lead(cwd: Path, *, holder: str, no_lead: bool = False, took: bool = True,
+                      confirm_s: float = SHIP_LEAD_CONFIRM_S) -> str:
+    """What the ship command adds to its RESULT: LEADER line: '' with --no-lead or ISABI_SHIP_LEAD=off (the steps were
+    printed, as before); else it starts lead (_spawn_ship_lead) and waits until that lead has claimed this worktree,
+    or has ended at once (then it says so with the end of its log, and names the command to run by hand).
+    `took` False: this ship found a batch this worktree led already (ship run again; a person may be running the
+    steps by hand), so nothing is started: it only says whether a lead runs on it."""
+    if no_lead or not _ship_lead_on():
+        return ""
+    ok, why = _ship_lead_plan(cwd, took=took)
+    if not ok:
+        return why
+    lead_cmd = "python build/release_batch.py lead" + (f' --holder "{holder.strip()}"' if holder.strip() else "")
+    by_hand = f"Run it yourself now, in the background (the lock lasts 60 minutes): {lead_cmd}"
+    if not took:
+        return ("No lead runs on it here, and this ship starts none: it found the batch led from this worktree already "
+                f"(someone may be running the steps by hand). If nobody is, run in the background: {lead_cmd}")
+    try:
+        proc, log_path, broke_away = _spawn_ship_lead(cwd, holder=holder)
+    except OSError as exc:
+        return f"ship could not start lead by itself ({exc}). {by_hand}"
+    deadline = _mono() + max(0.0, confirm_s)
+    while True:
+        rc = proc.poll()
+        if rc is not None and not _lead_alive_here(cwd):
+            tail = " ".join(_log_tail(str(log_path), 600).split())[-400:]
+            # A lead that got as far as its steps (a static check fails in seconds) recorded this batch: running it
+            # again by hand would only repeat that step.
+            after = ("It reached the release steps and one failed: fix it, or drop the change that broke it, then run "
+                     f"lead again (or abort); the steps' logs are in {RL.git_dir(cwd) / LEAD_LOG_DIR}."
+                     if _lead_ran_on_batch(cwd) else by_hand)
+            return (f"ship started lead (process {proc.pid}), but it ended at once with exit {rc}"
+                    f"{(': ' + tail) if tail else ''} (log {log_path}). {after}")
+        if _lead_alive_here(cwd):
+            break
+        if _mono() >= deadline:
+            break
+        _sleep(0.25)
+    claim_pid = _lead_alive_here(cwd)
+    if claim_pid and claim_pid != proc.pid and proc.poll() is not None:
+        # The one started here ended, and another lead holds this worktree (it claimed it first): that one runs it.
+        return (f"lead runs it now in the background (process {claim_pid}, a lead that claimed this worktree first; the "
+                f"one this ship started gave way, log {log_path}): nothing more to run, and do not run the release steps "
+                "by hand or start a second lead here.")
+    return (f"lead runs it now in the background (process {claim_pid or proc.pid}, started by this ship; log {log_path}): nothing more "
+            "to run, and do not run the release steps by hand or start a second lead here. It ends with the batch live "
+            "and the lock free, or stops at the first failure with the lock held (fix or drop, then lead again)."
+            + ("" if broke_away else " It could not leave this shell's job, so closing the program that ran ship may "
+                                     "end it: then run lead again."))
 
 
 # ------------------------------------------------------------------------------------------------------ entry tickets
@@ -5446,7 +5638,12 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
 # (the clock, the vault); (4) a ticket is for exact commits: a new push needs a new preflight; it is refused when main
 # has moved more than TICKET_MAX_BEHIND releases since; (5) a change with no ticket is never led, and never left out
 # for it either: it waits, its place kept, until its session joins it again with one; (6) --no-ticket "<reason>" is
-# the owner's word, written on the entry and shown in status.
+# the owner's word, written on the entry and shown in status; (7) a change of a branch that a leader left out for a
+# failed gate (or that waits marked suspect) comes back only on a ticket whose preflight ran sync_app.py with every
+# release gate (level "full": --full, or a change with no Command Center part). Owner 2026-12-10: a plain ticket never
+# runs the release gates, so Lions Phase 3 and Client Portal Phase 7 each met their failing gates one batch or one
+# preflight at a time. preflight turns --full on by itself for such a change (it reads the line), and so does the
+# ticket button; join refuses any other ticket and names the command. ISABI_REJOIN_FULL=off: as before.
 
 def _passes_on() -> bool:
     return (os.environ.get(PASSES_ENV) or "").strip().lower() != "off"
@@ -5685,19 +5882,60 @@ def _has_ticket(e: dict) -> bool:
     return not _tickets_on() or bool(e.get("ticket"))
 
 
-def _preflight_hint(parts: dict, gates: list[str] | tuple[str, ...], cwd: Path | None = None) -> str:
+def _preflight_hint(parts: dict, gates: list[str] | tuple[str, ...], cwd: Path | None = None, *, full: bool = False) -> str:
     """The preflight command that gives these commits their ticket. With `cwd`: for a change of release tools and
     checks only the command says --no-tools-lane, because a plain preflight of it takes the tools lane and writes no
-    ticket (whoever is told to run this joined such a change through the line on purpose)."""
+    ticket (whoever is told to run this joined such a change through the line on purpose). `full`: the ticket must have
+    run every release gate (rule 7)."""
     args = []
     if (parts.get("app") or {}).get("branch"):
         args.append(f"--app-branch {parts['app']['branch']}")
     if (parts.get("site") or {}).get("branch"):
         args.append(f"--site-branch {parts['site']['branch']}")
     args += [f'--gate "{g}"' for g in gates]
+    if full:
+        args.append("--full")
     if cwd is not None and _tools_lane_by_name(cwd, parts):
         args.append("--no-tools-lane")
     return "python build/release_batch.py preflight " + " ".join(args)
+
+
+def _rejoin_full_on() -> bool:
+    return (os.environ.get(REJOIN_FULL_ENV) or "").strip().lower() not in ("off", "0", "false", "no")
+
+
+def _came_back_after_gate(line: list[dict] | None, parts: dict) -> dict | None:
+    """Rule 7: the entry in line that makes a change joining these branches a suspect (join's own test): one of the same
+    branch left out of a batch for a failed gate, or waiting marked suspect. None when there is none or the rule is
+    off. A merge clash never counts (rule 1 of the line: rebase and come back)."""
+    if not _rejoin_full_on():
+        return None
+    for e in line or []:
+        if not any((parts.get(k) or {}).get("branch") and (e.get(k) or {}).get("branch") == parts[k]["branch"]
+                   for k in ("app", "site")):
+            continue
+        if (e.get("state") == "left_out" and e.get("gateFailed") is True) or (
+                e.get("state") == "waiting" and e.get("suspect") is True):
+            return e
+    return None
+
+
+def _ticket_full(ticket: dict | None) -> bool:
+    """A ticket whose preflight ran sync_app.py with every release gate (--full, or a change with no shell number,
+    whose preflight always does), or the owner's --no-ticket word."""
+    return isinstance(ticket, dict) and (bool(ticket.get("waived")) or str(ticket.get("level") or "") == "full")
+
+
+def _full_ticket_refusal(e: dict, parts: dict, gates: list[str] | tuple[str, ...], cwd: Path) -> BatchError:
+    """Rule 7's answer to a join with a ticket that did not run every release gate (or with none)."""
+    why = (f"was left out of a batch for a failed gate ({_short_why(str(e.get('note') or 'no reason given'))})"
+           if e.get("state") == "left_out" else "came back after a failed gate and is marked suspect")
+    return BatchError(
+        f"no entry ticket that counts: {e['id']} for this branch {why}, so the change comes back only on a ticket whose "
+        "preflight ran every release gate (--full). A plain preflight runs none of the release gates a batch runs, so a "
+        "change that failed one used to meet the next ones a batch at a time (owner 2026-12-10). Run, in the background "
+        f"(it takes no lock and deploys nothing):\n  {_preflight_hint(parts, gates, cwd, full=True)}\nthen this same "
+        "command again; a change already in line keeps its place. Only on the owner's word: --no-ticket \"<reason>\".")
 
 
 def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -> dict | None:
@@ -6460,18 +6698,29 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     ver = batch_version(cwd, app, level=SV.highest([kind_pf["kind"]]))
     say(f"[preflight] change kind: {_change_text(kind_pf)}; alone it would ship as v{ver}")
     first = bool(priority)
-    if not first:
-        # Marked first in line already (prioritize, or Ship Next on the phone)? Then its preflight is the thing the
-        # line waits for. Best effort: a line that cannot be read changes nothing.
+    came_back = None
+    if not first or (not full and _tickets_on()):
+        # Best effort: a line that cannot be read changes nothing.
         try:
-            first = any(e.get("state") == "waiting" and _priority(e)
-                        and all((e.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
-                        for e in read_line(cwd))
+            line_now = read_line(cwd)
         except RL.LockError:
-            first = False
+            line_now = []
+        # Marked first in line already (prioritize, or Ship Next on the phone)? Then its preflight is the thing the
+        # line waits for.
+        first = first or any(e.get("state") == "waiting" and _priority(e)
+                             and all((e.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
+                             for e in line_now)
+        # Left out of a batch for a failed gate before (rule 7 of the tickets): the ticket it comes back with must have
+        # run every release gate, so this preflight runs them too.
+        came_back = _came_back_after_gate(line_now, parts) if (not full and _tickets_on()) else None
     if first:
         say("[preflight] the owner put this change first in line: its preflight goes ahead of other sessions' for the "
             "host slot and the browser seats (behind the release leader)")
+    if came_back is not None:
+        full = True
+        say(f"[preflight] {came_back['id']} for this branch was left out of a batch for a failed gate (or waits marked "
+            "suspect): this preflight also runs sync_app.py with every release gate (--full), the only ticket such a "
+            "change comes back with")
     slug = _preflight_slug(parts)
     name = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:40] or "change"
     root = _store_dir(PREFLIGHT_DIR_ENV, "isabi-preflight") / slug
@@ -11985,6 +12234,9 @@ def main(argv: list[str] | None = None) -> int:
     sh.add_argument("--max", type=int, default=None, dest="max_changes", metavar="N",
                     help=f"if you lead: at most N changes in the batch (default {MAX_BATCH}, or {MAX_BATCH_ENV}; 0 = no limit)")
     _add_main_checkout_arg(sh)
+    sh.add_argument("--no-lead", action="store_true",
+                    help="when you become leader, only take the lock and print the release steps (default: ship starts "
+                         f"lead on the batch itself, in the background, and says where it logs; {SHIP_LEAD_ENV}=off the same)")
     sh.add_argument("--no-keepalive", action="store_true",
                     help="legacy no-op (waiting entries stay eligible up to 7 days without heartbeats)")
     j = sub.add_parser("join", help="join the line without waiting (host driver ships; stays eligible up to 7 days)")
@@ -12001,7 +12253,8 @@ def main(argv: list[str] | None = None) -> int:
     pf.add_argument("--gate", action="append", default=[], metavar="CMD", help="a gate this change will name when it joins (repeatable)")
     pf.add_argument("--full", action="store_true",
                     help="also run sync_app.py with every release gate: a batch of this one change on the same main then "
-                         "reuses all of it and only deploys")
+                         "reuses all of it and only deploys. On by itself for a change of a branch left out of a batch "
+                         f"for a failed gate, which rejoins only on such a ticket ({REJOIN_FULL_ENV}=off: not)")
     pf.add_argument("--keep", action="store_true", help="leave the throwaway trees in place afterwards (to look at a failure)")
     pf.add_argument("--retries", type=int, default=1)
     pf.add_argument("--log-note", default="", metavar="TEXT",
@@ -12125,12 +12378,27 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _print_status(st)
         elif args.cmd == "ship":
-            state, msg, _batch = ship(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
-                                      site_branch=args.site_branch, gates=args.gate, version=args.version, wait_s=args.wait,
-                                      force=args.force, max_changes=args.max_changes, solo=args.solo,
-                                      no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
-                                      windowed=args.windowed, urgent=args.urgent, priority=args.priority,
-                                      tools_lane=not args.no_tools_lane)
+            _SHIP_WILL_LEAD[0] = not args.no_lead and _ship_lead_on()
+            try:
+                state, msg, _batch = ship(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
+                                          site_branch=args.site_branch, gates=args.gate, version=args.version,
+                                          wait_s=args.wait, force=args.force, max_changes=args.max_changes, solo=args.solo,
+                                          no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
+                                          windowed=args.windowed, urgent=args.urgent, priority=args.priority,
+                                          tools_lane=not args.no_tools_lane)
+            finally:
+                _SHIP_WILL_LEAD[0] = False
+            if state == "LEADER" and not _LAST_SHIP_TOOLS_LANE[0]:
+                # The lock taken is worked under at once: ship starts lead on the batch ("ship leads what it takes").
+                # Whatever goes wrong here, the session is still told it holds the lock (the RESULT line below).
+                try:
+                    lead_note = _ship_starts_lead(cwd, holder=args.holder, no_lead=args.no_lead, took=_LAST_SHIP_TOOK[0])
+                except Exception as exc:  # noqa: BLE001
+                    lead_note = (f"ship could not start lead by itself ({type(exc).__name__}: {str(exc)[:200]}). Run it "
+                                 "yourself now, in the background (the lock lasts 60 minutes): "
+                                 "python build/release_batch.py lead")
+                if lead_note:
+                    msg = f"{msg} {lead_note}"
             print(f"RESULT: {state}: {msg}")
             if _LAST_SHIP_TOOLS_LANE[0]:   # never in the line: no entry to keep alive, no batch to lead
                 if state == "WAITING":

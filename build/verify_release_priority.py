@@ -398,7 +398,10 @@ def main() -> int:  # noqa: PLR0915
         outcome = ["PASSED"]
         during: list = [None]   # what happens while the stand-in preflight runs (a push, a join, another PC)
 
-        def write_ticket(site: pathlib.Path, branch: str, gates_: list[str], holder: str, key: str = "test") -> None:
+        pf_level = ["full"]   # the level the stand-in preflight's ticket says it ran at
+
+        def write_ticket(site: pathlib.Path, branch: str, gates_: list[str], holder: str, key: str = "test",
+                         level: str = "full") -> None:
             """What a passing preflight leaves on this PC for these commits."""
             app = site.parent / "isabi-app"
             git(site, "fetch", "-q", "origin")
@@ -406,12 +409,12 @@ def main() -> int:  # noqa: PLR0915
             RB._write_json_atomic(RB._ticket_path({"app": {"branch": branch, "sha": sha}}), {
                 "v": RB.STORE_V, "app": sha, "site": "", "mainShell": "", "key": key, "trees": {}, "units": ["main"],
                 "main": {"app": git(app, "rev-parse", "origin/main"), "site": git(site, "rev-parse", "origin/main")},
-                "level": "full", "gates": list(gates_), "at": RL._iso(RL._now()), "by": holder, "pc": "test"})
+                "level": level, "gates": list(gates_), "at": RL._iso(RL._now()), "by": holder, "pc": "test"})
 
         def fake_preflight(cwd, *, holder, summary="", app_branch="", site_branch="", gates=(), change="",
-                           priority=False, quiet=False, **_k):  # noqa: ARG001
+                           priority=False, quiet=False, full=False, **_k):  # noqa: ARG001
             calls.append({"holder": holder, "app_branch": app_branch, "site_branch": site_branch, "gates": list(gates),
-                          "priority": priority, "summary": summary})
+                          "priority": priority, "summary": summary, "full": full})
             cur = next((x for x in RB.read_line(cwd) if (x.get("app") or {}).get("branch") == app_branch
                         and x.get("state") == "waiting"), {})
             run = RB._ticket_run(cur) or {}
@@ -419,7 +422,7 @@ def main() -> int:  # noqa: PLR0915
             if during[0] is not None:
                 during[0](cwd, app_branch)
             if outcome[0] == "PASSED":
-                write_ticket(cwd, app_branch, list(gates), holder)
+                write_ticket(cwd, app_branch, list(gates), holder, level=pf_level[0])
                 return "PASSED", "main plus this change passed 2 steps (full); the entry ticket is written."
             if outcome[0] == "FAILED":
                 return "FAILED", ("main:boot failed (exit 1) on main plus this change alone: the change does not get its "
@@ -431,7 +434,7 @@ def main() -> int:  # noqa: PLR0915
         RB.preflight = fake_preflight
         try:
             os.environ[RB.TICKETS_ENV] = "off"   # they join the way a session joined before its preflight: no ticket
-            t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11 = (join(5, f"t{i}") for i in range(1, 12))
+            t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13 = (join(5, f"t{i}") for i in range(1, 14))
             os.environ[RB.TICKETS_ENV] = "on"
             tick()
             quiet(RB.prioritize, S[5], t1["id"], by="owner (THEO app)")
@@ -516,6 +519,28 @@ def main() -> int:  # noqa: PLR0915
             e5 = V.entry(S[0], t5["id"])
             check(RB._has_ticket(e5) and not e5.get("ticketRun"),
                   "10 its session's own join with a ticket still works, and clears a finished run's mark")
+
+            # Rule 7 of the tickets (owner 2026-12-10): a change that came back after a failed gate (suspect) gets only a
+            # ticket whose preflight ran every release gate; the button asks for --full, and a ticket that says less does
+            # not go on it.
+            tick()
+            RB._set_fields(S[0], t12["id"], {"suspect": True})
+            RB._set_fields(S[0], t13["id"], {"suspect": True})
+            outcome[0], pf_level[0] = "PASSED", "full"
+            (st12, _m), _o = said(RB.ticket_entry, S[0], t12["id"], by="owner")
+            e12 = V.entry(S[0], t12["id"])
+            check(st12 == "PASSED" and calls[-1]["app_branch"] == "wt/t12" and calls[-1]["full"] is True
+                  and (e12.get("ticket") or {}).get("level") == "full" and calls[0]["full"] is False,
+                  "10 for a suspect change the button runs the preflight with --full and puts that ticket on it (a change "
+                  "that is not suspect gets the plain preflight, as before)")
+            pf_level[0] = "suites"
+            (st13, msg13), _o = said(RB.ticket_entry, S[0], t13["id"], by="owner")
+            e13 = V.entry(S[0], t13["id"])
+            r13 = RB._ticket_run(e13) or {}
+            pf_level[0] = "full"
+            check(st13 == "ERROR" and "every release gate" in msg13 and not RB._has_ticket(e13)
+                  and r13.get("state") == "ERROR" and "every release gate" in str(r13.get("why")),
+                  "10 a ticket that did not run every release gate never goes on a suspect change: ERROR, written on it")
 
             # ---- what happens while a run is out (red-team round 1): the run's result counts only for the commits
             # that still wait, its beat never writes over another run, and two taps never run twice.
