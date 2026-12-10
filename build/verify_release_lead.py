@@ -347,6 +347,48 @@ def main() -> int:  # noqa: PLR0915
             "lead --from deploy after a failed sync clears failed-sync telemetry and stale sync secs",
         )
 
+        # 4c. Release Lanes Phase 5 (owner D4, 2026-12-10): with Cosmetic live, lead narrows a Cosmetic batch's checks and
+        # records it (tierNarrowed); rerun to SHIPPED under another setting (shadow), the batch still owes its post-deploy
+        # sweep. The footprint is stood in for (this stand-in app has no real js/app.js to classify).
+        real_scope = RB._compute_batch_scope
+        cos_scope = {"tier": "full", "reason": "phase 5 stand-in", "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "",
+                     "footprint": {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_revenue"], "gates": [], "units": [], "why": "t"}}
+        tiers_saved = os.environ.get("ISABI_TIERS")
+        try:
+            RB._compute_batch_scope = lambda *_a, **_k: json.loads(json.dumps(cos_scope))
+            t5 = join(2, "t5_cosmetic")
+            os.environ["ISABI_TIERS"] = "cosmetic"
+            fail["sync"] = 1
+            n5 = len(calls)
+            tick()
+            (st_t1, _m), _o = said(RB.lead, D, holder="driver")
+            t5_run1 = keys(n5)
+            t5_lead = RB._local_json(D, RB.LEAD_FILE)
+            fail.pop("sync", None)
+            os.environ["ISABI_TIERS"] = "shadow"
+            n5b = len(calls)
+            (st_t2, _m), _o = said(RB.lead, D)
+            t5_run2 = keys(n5b)
+            t5_entry = RB._find(RB.read_line(D), t5["id"]) or {}
+        finally:
+            RB._compute_batch_scope = real_scope
+            fail.pop("sync", None)
+            if tiers_saved is None:
+                os.environ.pop("ISABI_TIERS", None)
+            else:
+                os.environ["ISABI_TIERS"] = tiers_saved
+        t5_ps = t5_entry.get("postDeploySweep") or {}
+        check(st_t1 == "FAILED" and "main:boot" in t5_run1 and "main:desktop" not in t5_run1 and "main:mobile" not in t5_run1
+              and t5_lead.get("tierNarrowed") == "cosmetic",
+              f"Phase 5: with Cosmetic live lead runs only the tier's checks (main:boot, no desktop or mobile walk) and its "
+              f"record says so (tierNarrowed) ({t5_run1}, {t5_lead.get('tierNarrowed')!r})")
+        check(st_t2 == "SHIPPED" and "main:desktop" in t5_run2 and t5_entry.get("state") == "shipped"
+              and t5_ps.get("state") == "pending" and t5_entry.get("releaseTier") == "cosmetic",
+              f"Phase 5: rerun under shadow to SHIPPED, the batch still owes its post-deploy sweep (tierNarrowed kept "
+              f"through the rerun) ({st_t2}, {t5_ps})")
+        if t5_entry.get("id"):   # the sweep owed here is a stand-in: settle it so no later case meets a debt
+            RB._set_fields(D, t5_entry["id"], {"postDeploySweep": {"state": "ok", "by": "test"}})
+
         # 5. the leader drops the change whose gate fails: every step runs again for the smaller batch
         x = join(1, "x1", gates=(ga,))
         y = join(2, "y1", gates=(gb,))

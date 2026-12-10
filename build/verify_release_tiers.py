@@ -37,8 +37,12 @@ import release_scope as RS  # noqa: E402
 RANK = {"cosmetic": 0, "propagation": 1, "local": 2, "shared": 3}   # the classifier's own order (release_scope._KIND_RANK)
 # The owner's yes, tier by tier (Release Lanes Phase 5, D4 2026-12-10): release_scope.TIERS_DEFAULT must equal this.
 # Switching a tier on edits both lines in one change and dates the owner's yes here; build/tier_shadow_report.py
-# says which tiers are ready. 2026-12-10: no tier switched on (the shadow log had no lead batch yet).
+# says which tiers are ready. 2026-12-10: no tier switched on (the shadow log had no narrow lead batch yet).
 OWNER_TIERS_DEFAULT = "shadow"
+# The phone notice drill comes before any tier goes on (owner 2026-12-10, "#2"): `release_batch.py sweep-drill`'s
+# receipt (when, how many THEO devices took it) and the owner's word that it arrived. Check 1c refuses a default with
+# a live tier while this is empty.
+OWNER_PHONE_DRILL = ""
 FAILS: list[str] = []
 PASSES = 0
 
@@ -264,6 +268,8 @@ def main() -> int:
     check(RS.TIERS_DEFAULT == OWNER_TIERS_DEFAULT and RS.tiers_setting() == RS.parse_tiers_setting(OWNER_TIERS_DEFAULT)
           and (OWNER_TIERS_DEFAULT == "shadow" or RS.parse_tiers_setting(OWNER_TIERS_DEFAULT)[1]),
           f"1c with ISABI_TIERS unset the setting is the owner's TIERS_DEFAULT ({RS.TIERS_DEFAULT!r}) and it reads as written")
+    check(not RS.parse_tiers_setting(OWNER_TIERS_DEFAULT)[1] or bool(OWNER_PHONE_DRILL.strip()),
+          "1c2 no tier is on by default before the phone notice drill is recorded (OWNER_PHONE_DRILL)")
     os.environ[RS.TIERS_ENV] = "on"
     check(RS.tiers_mode() == "on", "1d ISABI_TIERS=on reads as on (routes nothing in Phase 1)")
     os.environ.pop(RS.TIERS_ENV, None)
@@ -914,43 +920,75 @@ def main() -> int:
           "4c.7 a batch owes the sweep when its tier was live, or when lead narrowed this very batch (even if done() later "
           "sees a debt freeze or another setting); a tier still in shadow and Shared core owe nothing")
 
-    # tier_shadow_report: readiness per tier, live batches apart, the switch it would take (never made by itself).
+    # tier_shadow_report: readiness per tier from full runs that shipped only, live batches apart, the switch it would
+    # take after the phone notice drill (never made by itself).
     def _row(i: int, tier: str, mode: str = "shadow", **kw) -> dict:
-        return {"source": "lead", "lockId": f"lk{i}", "releaseTier": tier, "mode": mode, "tierMiss": False, **kw}
-    rows = [_row(i, "cosmetic") for i in range(10)] + [_row(10 + i, "local") for i in range(3)]
-    rows += [_row(20, "shared"), _row(21, "shared"), _row(21, "shared")]   # lk21 twice (a failed attempt, then the run)
-    rows += [_row(22, "propagation", tierMiss=True, tierMissGate="isabi-app/build/verify_table_craft.mjs")]
-    rows += [{"source": "preflight", "lockId": "pf-x", "releaseTier": "propagation", "mode": "shadow"}]
+        return {"source": "lead", "lockId": f"lk{i}", "releaseTier": tier, "mode": mode, "releaseScope": "full",
+                "failedGate": "", "tierMiss": False, **kw}
+    rows = [_row(i, "cosmetic") for i in range(9)] + [_row(10 + i, "local") for i in range(3)]
+    rows += [_row(20, "shared"), _row(21, "shared", failedGate="isabi-app/build/verify_a.mjs"), _row(21, "shared"),
+             _row(27, "shared"), _row(28, "shared")]   # lk21: a failed attempt, then the run that shipped
+    rows += [_row(22, "propagation", failedGate="isabi-app/build/verify_table_craft.mjs", tierMiss=True,
+                  tierMissGate="isabi-app/build/verify_table_craft.mjs")]
+    rows += [_row(23 + i, "cosmetic", releaseScope="scoped") for i in range(3)]   # scoped fast track: no evidence
+    rows += [_row(26, "cosmetic", failedGate="isabi-app/build/verify_form_craft.mjs")]   # failed, given up: no evidence
+    rows += [{"source": "preflight", "lockId": "pf-x", "releaseTier": "cosmetic", "mode": "shadow", "releaseScope": "full"}]
     rep_p = Path(_TMP_CACHE) / "shadow_phase5.jsonl"
     rep_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    drill_p = Path(_TMP_CACHE) / "drill-notice-receipt.json"
     tsr_saved = os.environ.get(RS.TIERS_ENV)
     try:
         os.environ.pop(RS.TIERS_ENV, None)
-        r_sh = TSR.summarize_shadow_log(rep_p)
+        r_nine = TSR.summarize_shadow_log(rep_p, drill_receipt=drill_p)
+        with rep_p.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(_row(9, "cosmetic")) + "\n")
+        r_wait = TSR.summarize_shadow_log(rep_p, drill_receipt=drill_p)   # no drill receipt yet
+        t_wait = TSR.format_report(r_wait)
+        drill_p.write_text(json.dumps({"v": 1, "key": "isabi-rel-sweep-drill-20261210T150000Z-abcdef", "sentAt": "2026-12-10T15:00:05Z",
+                                       "by": "Theo", "devices": 2, "ok": 0, "error": "Push HTTP 410"}), encoding="utf-8")
+        r_none = TSR.summarize_shadow_log(rep_p, drill_receipt=drill_p)   # a drill no device took
+        drill_p.write_text(json.dumps({"v": 1, "key": "isabi-rel-sweep-drill-20261210T150500Z-abcdef", "sentAt": "2026-12-10T15:05:05Z",
+                                       "by": "Theo", "devices": 2, "ok": 1}), encoding="utf-8")
+        r_sh = TSR.summarize_shadow_log(rep_p, drill_receipt=drill_p)
         t_sh = TSR.format_report(r_sh)
         os.environ[RS.TIERS_ENV] = "cosmetic"
         with rep_p.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(_row(30, "cosmetic", "on", lockSecs=600.0)) + "\n" + json.dumps(_row(31, "cosmetic", "on", lockSecs=420.0)) + "\n")
-        r_live = TSR.summarize_shadow_log(rep_p)
+            for extra_row in (_row(30, "cosmetic", "on", lockSecs=600.0), _row(31, "cosmetic", "on", lockSecs=420.0),
+                              _row(32, "cosmetic", "on", releaseScope="scoped", lockSecs=60.0),
+                              _row(33, "cosmetic", "on", failedGate="isabi-app/build/verify_x.mjs", lockSecs=30.0)):
+                fh.write(json.dumps(extra_row) + "\n")
+        r_live = TSR.summarize_shadow_log(rep_p, drill_receipt=drill_p)
         t_live = TSR.format_report(r_live)
     finally:
         if tsr_saved is None:
             os.environ.pop(RS.TIERS_ENV, None)
         else:
             os.environ[RS.TIERS_ENV] = tsr_saved
+    c9 = r_nine["tiers"]["cosmetic"]
+    check(c9["shadowBatches"] == 9 and not c9["ready"] and r_nine["evidenceBatches"] == 16 and r_nine["distinctBatches"] == 21,
+          "4c.8a scoped fast-track batches and attempts that failed and were given up are no evidence: 9 full Cosmetic runs "
+          f"(plus 3 scoped and 1 failed) are not 10 ({c9['shadowBatches']}, evidence {r_nine['evidenceBatches']})")
     c, lo, pr = r_sh["tiers"]["cosmetic"], r_sh["tiers"]["local"], r_sh["tiers"]["propagation"]
-    check(r_sh["distinctBatches"] == 16 and c["shadowBatches"] == 10 and c["ready"] and not c["live"]
+    check(r_wait["tiers"]["cosmetic"]["ready"] and r_wait["switchSetting"] == "" and r_wait["switchWaitsForDrill"]
+          and "Run the phone notice drill first" in t_wait and r_none["switchSetting"] == "" and r_none["switchWaitsForDrill"],
+          "4c.8b a tier ready on the evidence is not offered for the switch until the phone notice drill has a receipt a "
+          "device took")
+    check(c["shadowBatches"] == 10 and c["ready"] and not c["live"]
           and lo["shadowBatches"] == 3 and not lo["ready"] and pr["misses"] == 1 and not pr["ready"]
-          and r_sh["readyTiers"] == ["cosmetic"] and r_sh["switchSetting"] == "cosmetic" and not r_sh["readyForPhase5"]
-          and 'TIERS_DEFAULT = "cosmetic"' in t_sh and "Cosmetic" in t_sh and "One industry" in t_sh
-          and not re.search("[—→]", t_sh),
-          "4c.8 tier_shadow_report: a tier is ready at 15 batches in all, 10 of its own in shadow and 0 misses of its own; "
-          "it prints the setting with the owner's yes and changes nothing")
+          and r_sh["readyTiers"] == ["cosmetic"] and r_sh["switchSetting"] == "cosmetic" and not r_sh["switchWaitsForDrill"]
+          and not r_sh["readyForPhase5"] and 'TIERS_DEFAULT = "cosmetic"' in t_sh and "pushed to 1 of 2" in t_sh
+          and "One industry" in t_sh and not re.search("[—→]", t_sh + t_wait),
+          "4c.8c with the drill done, a tier is ready at 15 full runs in all, 10 of its own in shadow and 0 misses of its "
+          "own; the report prints the setting with the owner's yes and changes nothing")
     cl = r_live["tiers"]["cosmetic"]
     check(cl["live"] and cl["liveBatches"] == 2 and cl["shadowBatches"] == 10 and cl["liveLockSecsMedian"] == 510.0
           and r_live["liveTiers"] == ["cosmetic"] and r_live["switchSetting"] == "" and "Live" in t_live
+          and "Live by this checkout's setting: Cosmetic" in t_live
           and "No tier is ready to switch on yet." in t_live and not re.search("[—→]", t_live),
-          "4c.9 a live tier's batches count apart with their median lock time; nothing new to switch on")
+          "4c.9 a live tier's full shipped batches count apart with their median lock time (scoped and failed ones not); "
+          "nothing new to switch on")
+    check(TSR.POST_SWEEP_DIR_ENV == RB.POST_SWEEP_DIR_ENV and TSR.DRILL_RECEIPT_FILE == RB.SWEEP_DRILL_RECEIPT_FILE,
+          "4c.10 the report reads the drill receipt where release_batch.py sweep-drill waits for it")
 
     # ---------------------------------------------------------------------------- 5. the real js/app.js
     print("5. real isabi-app js/app.js and css/app.css")
