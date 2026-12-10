@@ -2,7 +2,8 @@
 
 Checks, offline:
   1. ISABI_TIERS=off gives today's classify_diff_blobs output byte for byte (no `footprint` key); shadow adds it and
-     never changes `tier`.
+     never changes `tier`. 1a2 holds that output to release_scope.py before Phase 1 with today's gate lists put into
+     its tables: a scope rule's gate list may grow or shrink (1a3) while the logic stays pinned (1a4).
   2. Ownership on a fixture shaped like js/app.js: view-labelled dispatch, fall-through, the Manufacturing slot,
      the shared spine, industry objects, window exports, string references, duplicates, unreferenced code.
   3. Seeded faults (plan Phase 1): small broken diffs. Each must classify at or above its true tier
@@ -192,6 +193,151 @@ def _load_pre_phase1_scope():
     return mod
 
 
+# 1a2 compares logic, not gate lists (2026-12-10: the hub badge fix could not add a gate to the Hospitality rule).
+# Before comparing, every gate list in the old module's tables is swapped for today's list at the same place. A place
+# is a dict key or a rule name; everything else stays the old module's: keys, rule names, patterns, window names, the
+# order and count of rules, and gates written inside function bodies. So a list may grow or shrink, while a new or
+# changed key, rule or pattern, or a change in how gates are put together, still fails 1a2 when a sample reaches it.
+_GATE_REPOS = ("isabi", "isabi-app")
+
+
+def _is_gate(v) -> bool:
+    """One gate: (repo, path, runner)."""
+    return isinstance(v, tuple) and len(v) == 3 and all(isinstance(x, str) for x in v) and v[0] in _GATE_REPOS
+
+
+def _is_gate_list(v) -> bool:
+    """A lone gate or a tuple of gates (an empty tuple counts: a rule with no gates yet may gain one)."""
+    return _is_gate(v) or (isinstance(v, tuple) and all(_is_gate(g) for g in v))
+
+
+def _holds_gate(v, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
+    if _is_gate(v):
+        return True
+    if isinstance(v, tuple):
+        return any(_holds_gate(x, depth + 1) for x in v)
+    if isinstance(v, dict):
+        return any(_holds_gate(x, depth + 1) for x in v.values())
+    return False
+
+
+def _rule_names(t: tuple) -> list[str] | None:
+    """A rule table's names (each rule a tuple whose first item is its unique name), else None."""
+    if not t or not all(isinstance(r, tuple) and len(r) >= 2 and isinstance(r[0], str) for r in t):
+        return None
+    names = [r[0] for r in t]
+    return names if len(set(names)) == len(names) else None
+
+
+def _graft_gates(old, new):
+    """`old` with each gate list swapped for `new`'s at the same place (see above); no other value is taken from `new`."""
+    if _is_gate_list(old) and _is_gate_list(new):
+        return new
+    if isinstance(old, dict) and isinstance(new, dict):
+        return {k: (_graft_gates(v, new[k]) if k in new else v) for k, v in old.items()}
+    if isinstance(old, tuple) and isinstance(new, tuple):
+        names_old, names_new = _rule_names(old), _rule_names(new)
+        if names_old is not None and names_new is not None:
+            by_name = dict(zip(names_new, new))
+            return tuple(_graft_gates(r, by_name[n]) if n in by_name else r for n, r in zip(names_old, old))
+        if len(old) == len(new):
+            return tuple(_graft_gates(a, b) for a, b in zip(old, new))
+    return old
+
+
+def _with_todays_gate_lists(pre, now=None) -> list[str]:
+    """Put `now`'s (default: today's release_scope) gate lists into the old module `pre`, in place. Returns the
+    tables that changed."""
+    now = RS if now is None else now
+    changed = []
+    for name, old in list(vars(pre).items()):
+        if not name.startswith("_") or not _holds_gate(old) or not hasattr(now, name):
+            continue
+        grafted = _graft_gates(old, getattr(now, name))
+        if grafted != old:
+            setattr(pre, name, grafted)
+            changed.append(name)
+    return changed
+
+
+def _off_parity(pre, cases: list[dict]) -> list[bool]:
+    """Per case: ISABI_TIERS=off output of today's classifier equals the old module's, byte for byte."""
+    os.environ[RS.TIERS_ENV] = "off"
+    try:
+        return [json.dumps(pre.classify_diff_blobs(**c), sort_keys=True) == json.dumps(RS.classify_diff_blobs(**c), sort_keys=True)
+                for c in cases]
+    finally:
+        os.environ.pop(RS.TIERS_ENV, None)
+
+
+def _off_gates(case: dict) -> list:
+    os.environ[RS.TIERS_ENV] = "off"
+    try:
+        return RS.classify_diff_blobs(**case)["gates"]
+    finally:
+        os.environ.pop(RS.TIERS_ENV, None)
+
+
+_PROBE_GATE = ("isabi-app", "build/verify_tiers_probe_1a3.mjs", "node")   # never on disk: only 1a3 puts it in a list
+
+
+def _with_rs_tables(edits: dict, fn):
+    """Run fn() with today's release_scope tables replaced as `edits` says ({name: new value}), then put them back."""
+    saved = {n: getattr(RS, n) for n in edits}
+    try:
+        for n, v in edits.items():
+            setattr(RS, n, v)
+        return fn()
+    finally:
+        for n, v in saved.items():
+            setattr(RS, n, v)
+
+
+def _gate_list_controls(cases: list[dict]) -> None:
+    """1a3 / 1a4 on the fixture cases of 1a2 (cases[2] edits css/form_craft.css, cases[4] the logic of a Hospitality
+    helper), each against a fresh old module, with today's tables edited for the moment."""
+    rules = RS._APP_SYMBOL_RULES
+    hsp_at = [i for i, r in enumerate(rules) if r[0] == "hospitality"]
+    if len(hsp_at) != 1 or len(RS._APP_SCOPED_GATES.get("css/form_craft.css", ())) < 2 or len(cases) < 5:
+        check(False, "1a3 the 1a2 controls find the Hospitality rule, the css/form_craft.css list and 5 fixture cases")
+        return
+    i = hsp_at[0]
+    name, pat, gates, wins = rules[i]
+    app_scoped = dict(RS._APP_SCOPED_GATES)
+    dropped = app_scoped["css/form_craft.css"][-1]
+    app_scoped["css/form_craft.css"] = app_scoped["css/form_craft.css"][:-1]
+    grown = {"_APP_SYMBOL_RULES": rules[:i] + ((name, pat, gates + (_PROBE_GATE,), wins),) + rules[i + 1:],
+             "_APP_SCOPED_GATES": app_scoped}
+
+    def parity_run(graft: bool = True):
+        pre = _load_pre_phase1_scope()
+        if graft:
+            _with_todays_gate_lists(pre)
+        return _off_parity(pre, cases)
+
+    def grow_run():
+        return parity_run(), parity_run(graft=False), _off_gates(cases[2]), _off_gates(cases[4])
+
+    same, same_ungrafted, g2, g4 = _with_rs_tables(grown, grow_run)
+    as_lists = lambda gs: [list(g) for g in gs]  # noqa: E731
+    reached = list(_PROBE_GATE) in as_lists(g4) and bool(g2) and list(dropped) not in as_lists(g2)
+    check(all(same) and reached and not same_ungrafted[2] and not same_ungrafted[4],
+          f"1a3 a gate added to the Hospitality rule and one taken off css/form_craft.css: 1a2 passes, while the "
+          f"old byte-for-byte compare fails on both (as on 2026-12-10) ({same}, old {same_ungrafted}, reached={reached})")
+
+    never = re.compile(r"^(?!)")
+    no_form_craft = {k: v for k, v in RS._APP_SCOPED_GATES.items() if k != "css/form_craft.css"}
+    caught = {
+        "Hospitality rule pattern": _with_rs_tables(
+            {"_APP_SYMBOL_RULES": rules[:i] + ((name, never, gates, wins),) + rules[i + 1:]}, parity_run),
+        "css/form_craft.css key gone": _with_rs_tables({"_APP_SCOPED_GATES": no_form_craft}, parity_run),
+    }
+    check(not caught["Hospitality rule pattern"][4] and not caught["css/form_craft.css key gone"][2],
+          f"1a4 NEGATIVE: a logic change in today's tables (a rule's pattern, a table's key) still fails 1a2 ({caught})")
+
+
 def _key(b: bytes) -> str:
     return hashlib.sha1(b).hexdigest()
 
@@ -252,16 +398,17 @@ def main() -> int:
                  dict(app_changes=[], site_changes=[("M", "functions/_lib/d1_store.js", b"export const A = 1;\n", b"export const A = 2;\n")], known_release_gates=set()),
                  dict(app_changes=[("M", "js/app.js", b, rep("a + Number(r.ttc_usd || 0)", "a - Number(r.ttc_usd || 0)").encode())], site_changes=[], known_release_gates=set()),
                  dict(app_changes=[("M", "sw.js", b"const SHELL_CACHE = 'isabi-mfg-v1.0.0';", b"const SHELL_CACHE = 'isabi-mfg-v1.0.1';")], site_changes=[], known_release_gates=set())]
+        fixture_cases = list(cases)
         real_js = Path(os.environ.get("ISABI_APP_SRC") or (BUILD.parent.parent / "isabi-app")) / "js" / "app.js"
         if real_js.is_file():
             src = real_js.read_bytes()
             cases.append(dict(app_changes=[("M", "js/app.js", src, src.replace(b"function esc(", b"function esc(__x, ", 1))], site_changes=[], known_release_gates=set()))
-        os.environ[RS.TIERS_ENV] = "off"
-        try:
-            same = [json.dumps(pre.classify_diff_blobs(**c), sort_keys=True) == json.dumps(RS.classify_diff_blobs(**c), sort_keys=True) for c in cases]
-        finally:
-            os.environ.pop(RS.TIERS_ENV, None)
-        check(all(same), f"1a2 ISABI_TIERS=off gives byte for byte the output of release_scope.py before Phase 1 ({PRE_PHASE1}) on {len(cases)} changes ({same})")
+        grafted = _with_todays_gate_lists(pre)
+        same = _off_parity(pre, cases)
+        check(all(same), f"1a2 ISABI_TIERS=off gives byte for byte the output of release_scope.py before Phase 1 ({PRE_PHASE1}) "
+                         f"on {len(cases)} changes, gate lists taken from today's tables "
+                         f"({', '.join(grafted) or 'none differ'}): the logic is the same ({same})")
+        _gate_list_controls(fixture_cases)
     r_sh_no_fp = {k: v for k, v in r_sh.items() if k != "footprint"}
     check("footprint" in r_sh and json.dumps(r_sh_no_fp, sort_keys=True) == json.dumps(r_tier, sort_keys=True),
           "1b shadow adds a footprint and leaves tier, reason, gates and scopeHash as they were")
