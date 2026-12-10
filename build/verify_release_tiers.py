@@ -225,9 +225,336 @@ def at_least(fp: dict, kind: str) -> bool:
     return RANK[fp["kind"]] >= RANK[kind]
 
 
+# ---------------------------------------------------------------------------- 0. the broad Cosmetic rule
+# The owner's yes (2026-12-11, "Build #1" of session 3e4d6a53): Cosmetic is any change, in any number of industries,
+# display logic included, unless it touches numbers, saved data, access or a save button (cosmetic_rule.py).
+# cosmetic_rule.RULE_DEFAULT must equal this; `strict` restores the Phase 1 rule exactly (check 0b).
+OWNER_COSMETIC_RULE = "broad"
+PRE_BROAD = "9cd11bb"   # isabi main just before the broad rule: the Phase 1 classifier, for the strict-parity check
+
+FIXTURE_BROAD = rep("  function unusedHelper() { return 1; }\n", """  function unusedHelper() { return 1; }
+  function appStoreSetRaw(k, v) { localStorage.setItem(k, v); }
+  function saveLocalAuthAndRecords() { appStoreSetRaw('recs', JSON.stringify(STATE.customRecords)); }
+  function saveHspRow(r) { STATE.customRecords.push(r); saveLocalAuthAndRecords(); }
+  function onHspSaveClick(e) { const r = { id: 'x' }; saveHspRow(r); }
+  function isOwner() { return STATE.role === 'owner'; }
+  function fmtLbp(n) { return Math.round(Number(n || 0)) + ' LBP'; }
+  function renderVenueNotes(note, seat) {
+    const tone = note ? 'tone-ok' : 'tone-bad';
+    const ownerBtn = isOwner() ? `<button type="button" class="btn venue-owner-tool">Tools</button>` : '';
+    return `<div class="venue-notes ${tone}" title="Notes">${esc(note)}${ownerBtn}
+      <button type="button" class="btn venue-save" onclick="onHspSaveClick(event)">Save</button>
+      <input type="text" name="venue_note" class="venue-input" value="${esc(note)}">
+      <span class="venue-fig">${fmtUSD(STATE.hspRows.length)}</span>
+      <i class="venue-mark" data-hsp-act="${note}"></i><textarea class="venue-ta">${esc(note)}</textarea>
+      <a class="venue-keep" onclick="onHspSaveClick('${note}')">keep</a><a class="venue-peek" onclick="statusPill('${note}')">peek</a>
+    </div>`;
+  }
+""")
+FIXTURE_BROAD = FIXTURE_BROAD.replace("function renderOverview() { return `<div class=\"panel-card ov-panel\">${kpiCard('Revenue', fmtUSD(0))}${statusPill(true)}</div>`; }",
+                                      "function renderOverview() { return `<div class=\"panel-card ov-panel\">${kpiCard('Revenue', fmtUSD(0))}${statusPill(true)}${renderVenueNotes('n', 'u1')}</div>`; }")
+FIXTURE_MODULE = """(function () {
+  'use strict';
+  function esc(s) { return String(s == null ? '' : s); }
+  function paletteRow(item) { return `<li class="cp-row ${item.hot ? 'is-hot' : ''}">${esc(item.label)}</li>`; }
+  function paletteHtml(items) { return `<ul class="cp-list">${items.map(paletteRow).join('')}</ul>`; }
+  function persistRecent(items) { fetch('./api/palette', { method: 'POST', body: JSON.stringify(items) }); }
+  function loadIcons(url) { return fetch(url); }
+  window.MFG_PALETTE = { html: paletteHtml, save: persistRecent };
+  document.addEventListener('keydown', () => {});
+})();
+"""
+
+
+def section_broad_rule() -> None:
+    """0. The broad Cosmetic rule (cosmetic_rule.py): owner pin, strict parity with the Phase 1 classifier, seeded faults
+    by what a mistake would cost, positive controls, modules and the translation engine, tier plans, real js/app.js."""
+    import cosmetic_rule as CR
+    print("0. the broad Cosmetic rule (cosmetic_rule.py)")
+    os.environ.pop(CR.RULE_ENV, None)
+    check(CR.RULE_DEFAULT == OWNER_COSMETIC_RULE and CR.rule_setting() == OWNER_COSMETIC_RULE,
+          f"0a with ISABI_COSMETIC_RULE unset the rule is the owner's ({CR.RULE_DEFAULT!r})")
+    for word, want in (("strict", "strict"), ("off", "strict"), ("weird", "strict"), ("broad", "broad"), (" BROAD ", "broad")):
+        os.environ[CR.RULE_ENV] = word
+        if CR.rule_setting() != want:
+            check(False, f"0a2 ISABI_COSMETIC_RULE={word!r} reads as {want} (got {CR.rule_setting()})")
+    os.environ.pop(CR.RULE_ENV, None)
+    check(True, "0a2 strict, off and any unknown word read as the Phase 1 rule (the narrower Cosmetic); broad reads as broad")
+
+    # 0b. strict is byte for byte the Phase 1 classifier (release_scope.py before the broad rule).
+    import importlib.util
+    r = subprocess.run(["git", "--no-optional-locks", "show", f"{PRE_BROAD}:build/release_scope.py"], cwd=str(BUILD.parent),
+                       capture_output=True, timeout=60, check=False)
+    strict_cases = [
+        ("markup", fp_inputs(rep("Venue Revenue</div>", "Venue Takings</div>"))),
+        ("logic", fp_inputs(rep("n > 1 ? 'Units' : 'Unit'", "n > 1 ? 'Pieces' : 'Piece'"))),
+        ("shared helper tag", fp_inputs(rep('<div class="kpi-lbl">${esc(label)}</div>', '<div class="kpi-lbl"><b>${esc(label)}</b></div>'))),
+        ("css all", ([("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("font-size: 14px", "font-size: 15px").encode())], [])),
+        ("index", ([("M", "index.html", b"<html><body><p class=\"x\">Hi</p></body></html>", b"<html><body><p class=\"x\">Hello</p></body></html>")], [])),
+        ("module", ([("M", "js/command_palette.js", FIXTURE_MODULE.encode(), FIXTURE_MODULE.replace("is-hot", "is-warm").encode())], [])),
+        ("engine", ([("M", "build/i18n_engine.js", b"function tr(s){ return s; }\n})();\n", b"function tr(s){ return s + ''; }\n})();\n")], [])),
+    ]
+    if r.returncode != 0 or not r.stdout:
+        print(f"  NOTE release_scope.py of {PRE_BROAD} not in this clone: 0b skipped")
+    else:
+        p = Path(_TMP_CACHE) / "release_scope_pre_broad.py"
+        p.write_bytes(r.stdout)
+        spec = importlib.util.spec_from_file_location("release_scope_pre_broad", p)
+        pre = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pre)  # type: ignore[union-attr]
+        os.environ[CR.RULE_ENV] = "strict"
+        try:
+            same = []
+            for label, (app, site) in strict_cases:
+                b_app = next((c[2] for c in app if c[1] == "js/app.js"), FIXTURE_APP.encode())
+                h_app = next((c[3] for c in app if c[1] == "js/app.js"), FIXTURE_APP.encode())
+                now = RS.compute_footprint(app, site, ctx=fixture_ctx(b_app, h_app), known_release_gates=set())
+                old = pre.compute_footprint(app, site, ctx=pre.FootprintContext(app_js=lambda w, b=b_app, h=h_app: b if w == "base" else h,
+                                                                                 hook_sources=fixture_ctx(b_app, h_app)._hook_sources,
+                                                                                 markup_sources=fixture_ctx(b_app, h_app)._markup_sources),
+                                            known_release_gates=set())
+                same.append((label, json.dumps(now, sort_keys=True) == json.dumps(old, sort_keys=True)))
+        finally:
+            os.environ.pop(CR.RULE_ENV, None)
+        check(all(ok for _l, ok in same), f"0b ISABI_COSMETIC_RULE=strict gives byte for byte the footprint of release_scope.py at {PRE_BROAD} ({same})")
+
+    # 0c. seeded faults by cost: each must stay at or above One industry (single owner) or Shared core.
+    print("0c. seeded faults (a mistake would cost money, data or access): never Cosmetic")
+    bfaults: list[tuple[str, dict, str, str]] = []
+
+    def bfault(label: str, fp: dict, true_kind: str, cat: str = "") -> None:
+        bfaults.append((label, fp, true_kind, cat))
+        ok = at_least(fp, true_kind) and (not cat or cat in fp.get("why", "") or any(cat in str(u.get("why", "")) for u in fp.get("units", [])))
+        check(ok, f"0c fault: {label}: {fp['kind']} (true {true_kind}{', ' + cat if cat else ''}) [{fp.get('why', '')[:100]}]")
+
+    B = FIXTURE_BROAD
+
+    def fb(old: str, new: str, extra_app=()) -> dict:
+        return fp_app(rep(old, new, B), base_text=B, extra_app=extra_app)
+
+    bfault("arithmetic in a shared display helper", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = note.length - 1 ? 'tone-ok' : 'tone-bad';"), "shared", "Numbers")
+    bfault("which figure a slot shows (fmtUSD argument)", fb("${fmtUSD(STATE.hspRows.length)}", "${fmtUSD(STATE.hspRows.length + 1)}"), "shared", "Numbers")
+    bfault("a figure slot moved to another place (the figure under another label)",
+           fp_app(rep('<span class="venue-fig">${fmtUSD(STATE.hspRows.length)}</span>', '<span class="venue-fig"></span>',
+                      rep('title="Notes">${esc(note)}', 'title="Notes">${fmtUSD(STATE.hspRows.length)}${esc(note)}', B)), base_text=B), "shared", "Numbers")
+    bfault("rounding changed (toFixed precision)", fp_app(rep("Number(n || 0).toFixed(2)", "Number(n || 0).toFixed(0)", B), base_text=B), "shared", "Numbers")
+    bfault("a formatter's own logic (fmtLbp)", fb("Math.round(Number(n || 0)) + ' LBP'", "Math.floor(Number(n || 0)) + ' LBP'"), "shared", "Numbers")
+    bfault("a money word in a changed condition", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = note && r.ttc_usd ? 'tone-ok' : 'tone-bad';"), "shared", "Numbers")
+    bfault("a number API added (reduce)", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = [note].reduce((a, b) => a || b, '') ? 'tone-ok' : 'tone-bad';"), "shared", "Numbers")
+    bfault("a regular expression that reads digits", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = /\\d+/.test(note) ? 'tone-ok' : 'tone-bad';"), "shared", "Numbers")
+    bfault("a sum in one industry (hspTotals)", fp_app(rep("a + Number(r.ttc_usd || 0)", "a - Number(r.ttc_usd || 0)", B), base_text=B), "local", "Numbers")
+    bfault("a storage write added to a display helper", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = note ? 'tone-ok' : 'tone-bad'; localStorage.setItem('n', note);"), "shared", "Saved data")
+    bfault("a call to the save path added", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = note ? 'tone-ok' : 'tone-bad'; if (seat) saveLocalAuthAndRecords();"), "shared", "Saved data")
+    bfault("a saved STATE field written", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = note ? 'tone-ok' : 'tone-bad'; STATE.customRecords.x = 1;"), "shared", "Saved data")
+    bfault("a POST added", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = note ? 'tone-ok' : 'tone-bad'; fetch('./x', { method: 'POST' });"), "shared", "Saved data")
+    bfault("an /api/ address", fb("title=\"Notes\"", "title=\"Notes\" data-src=\"${'./api/notes'}\""), "shared", "Saved data")
+    bfault("the save handler's own logic", fb("const r = { id: 'x' };", "const r = { id: 'y' };"), "shared", "Saved data")
+    bfault("a saver's own logic two calls from storage", fb("STATE.customRecords.push(r);", "STATE.customRecords.unshift(r);"), "shared", "Saved data")
+    bfault("another module's save-like call", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = note ? 'tone-ok' : 'tone-bad'; window.MFG_X.saveNote(note);"), "shared", "Saved data")
+    bfault("an access check removed", fb("const ownerBtn = isOwner() ? ", "const ownerBtn = true ? "), "shared", "Access")
+    bfault("an access word in a changed condition (seat)", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = seat ? 'tone-ok' : 'tone-bad';"), "shared", "Access")
+    bfault("an access check's own logic", fb("return STATE.role === 'owner';", "return STATE.role !== 'guest';"), "shared", "Access")
+    bfault("a form field added", fb('<input type="text" name="venue_note"', '<input type="hidden" name="venue_id" value="x"><input type="text" name="venue_note"'), "shared", "Save button")
+    bfault("a form field's name changed", fb('name="venue_note"', 'name="venue_memo"'), "shared", "Save button")
+    bfault("a button becomes submit", fb('<button type="button" class="btn venue-save"', '<button type="submit" class="btn venue-save"'), "shared", "Save button")
+    bfault("the save button's handler removed", fb(' onclick="onHspSaveClick(event)">Save', '>Save'), "shared", "Save button")
+    bfault("an inline handler calling the save path added", fb('class="btn venue-owner-tool">Tools', 'class="btn venue-owner-tool" onclick="saveHspRow({})">Tools'), "shared", "Save button")
+    bfault("an inline handler calling code this file does not declare", fb('class="btn venue-owner-tool">Tools', 'class="btn venue-owner-tool" onclick="mysteryFn()">Tools'), "shared", "Save button")
+    bfault("a class a gate reads removed (kpi-val)", fp_app(rep('<div class="kpi-val">', '<div class="kpi-value">', B), base_text=B), "shared", "Save button")
+    bfault("a data-* value a gate reads", fp_app(rep('data-hsp-act="open"', 'data-hsp-act="show"', B), base_text=B), "local", "Save button")
+    bfault("a form field's value built from another expression", fb('value="${esc(note)}"', 'value="${esc(String(note))}"'), "shared", "Save button")
+    bfault("a textarea's text built from another expression", fb('venue-ta">${esc(note)}</textarea>', 'venue-ta">${esc(String(note))}</textarea>'), "shared", "Save button")
+    bfault("a data-* value a gate reads, built at run time", fb('data-hsp-act="${note}"', 'data-hsp-act="${String(note)}"'), "shared", "Save button")
+    bfault("the argument an inline save handler gets", fb("onHspSaveClick('${note}')", "onHspSaveClick('${String(note)}')"), "shared", "Save button")
+    bfault("a <form> added to markup", fb('<span class="venue-fig">', '<form class="venue-f"></form><span class="venue-fig">'), "shared", "Unknown")
+    bfault("a <script> added to markup", fb('<span class="venue-fig">', '<script>window.__v = 1;</script><span class="venue-fig">'), "shared", "Unknown")
+    bfault("start-up code (plumbing) under the broad rule", fp_app(rep("  renderApp();\n})();", "  renderApp();\n  renderApp();\n})();", B), base_text=B), "shared")
+    bfault("a core declaration (dispatcher) under the broad rule", fp_app(rep("renderHospitalityRevenue('main'); break;", "renderHospitalityRevenue('pos'); break;", B), base_text=B), "shared")
+    bfault("eval under the broad rule", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = eval('1') ? 'tone-ok' : 'tone-bad';"), "shared")
+    bfault("a new value computed at start-up under the broad rule", fp_app(rep("  const HSP_LABELS = {", "  const HSP_W = computeHspRate();\n  const HSP_LABELS = {", B), base_text=B), "shared")
+    bfault("a declaration removed under the broad rule", fp_app(B.replace("  function unusedHelper() { return 1; }\n", ""), base_text=B), "shared")
+    bfault("a new helper that computes a total", fb("  function isOwner() {", "  function rowsTotal(rows) { return rows.reduce((a, r) => a + r.n, 0); }\n  function isOwner() {"), "shared", "Numbers")
+    bfault("an Edge function", fp_files(site=[("M", "functions/_lib/d1_store.js", b"export const A = 1;\n", b"export const A = 2;\n")], base_app=B), "shared")
+    bfault("a seed file", fp_files(app=[("M", "js/seed_manifest.js", b"a", b"b")], base_app=B), "shared")
+    bfault("sw.js beyond its stamp", fp_files(app=[("M", "sw.js", b"const SHELL_CACHE = 'isabi-mfg-v1.0.0';\n", b"const SHELL_CACHE = 'isabi-mfg-v1.0.0';\nself.skipWaiting();\n")], base_app=B), "shared")
+    bfault("server.py", fp_files(app=[("M", "server.py", b"a = 1\n", b"a = 2\n")], base_app=B), "shared")
+    bfault("release tooling (cosmetic_rule.py itself)", fp_files(site=[("M", "build/cosmetic_rule.py", b"a = 1\n", b"a = 2\n")], base_app=B), "shared")
+    bfault("a sign-in module", fp_files(app=[("M", "js/totp_auth.js", b"(function () { function a() { return 1; } })();", b"(function () { function a() { return 2; } })();")], base_app=B), "shared", "Access")
+    bfault("the client portal module", fp_files(app=[("M", "js/client_portal.js", b"(function () { function a() { return 1; } })();", b"(function () { function a() { return 2; } })();")], base_app=B), "shared", "Access")
+    bfault("a module that is not one IIFE", fp_files(app=[("M", "js/daily_ops.js", b"var a=1;", b"var a=2;")], base_app=B), "shared")
+    bfault("a module's saver", fp_files(app=[("M", "js/command_palette.js", FIXTURE_MODULE.encode(), FIXTURE_MODULE.replace("body: JSON.stringify(items)", "body: JSON.stringify(items.slice(0))").encode())], base_app=B), "shared", "Saved data")
+    bfault("a module's start-up statement", fp_files(app=[("M", "js/command_palette.js", FIXTURE_MODULE.encode(), FIXTURE_MODULE.replace("'keydown', () => {}", "'keyup', () => {}").encode())], base_app=B), "shared")
+    bfault("a module's read-only fetch made a POST", fp_files(app=[("M", "js/command_palette.js", FIXTURE_MODULE.encode(), FIXTURE_MODULE.replace("return fetch(url);", "return fetch(url, { method: 'PUT' });").encode())], base_app=B), "shared", "Saved data")
+    bfault("the translation engine's language switch", fp_files(app=[("M", "build/i18n_engine.js", b"function setLang(l){ localStorage.setItem('lang', l); }\nfunction tr(s){ return s; }\n})();\n",
+                                                                     b"function setLang(l){ localStorage.setItem('lang', l + ''); }\nfunction tr(s){ return s; }\n})();\n")], base_app=B), "shared", "Saved data")
+    check(len(bfaults) >= 40, f"0c at least 40 broad seeded faults ({len(bfaults)})")
+
+    # 0d. positive controls: display logic and the same looks in many industries are Cosmetic now.
+    print("0d. positive controls (display only): Cosmetic, with the click-through when logic changed")
+
+    def bpos(label: str, fp: dict, industries, click: bool) -> None:
+        check(fp["kind"] == "cosmetic" and fp["industries"] == industries and bool(fp.get("clickThrough")) == click,
+              f"0d control: {label}: {fp['kind']} {fp['industries']} click={fp.get('clickThrough')} (want cosmetic {industries} click={click}) [{fp.get('why', '')[:90]}]")
+
+    bpos("a tone ternary in a shared helper (statusPill)", fp_app(rep("${ok ? 'tone-ok' : 'tone-bad'}", "${ok ? 'tone-ok' : 'tone-warn'}", B), base_text=B), "all", True)
+    bpos("label logic in a Trading helper", fp_app(rep("n > 1 ? 'Units' : 'Unit'", "n > 1 ? 'Pieces' : 'Piece'", B), base_text=B), "all", True)
+    bpos("a wrapper tag in a shared helper (kpiCard)", fp_app(rep('<div class="kpi-lbl">${esc(label)}</div>', '<div class="kpi-lbl"><b>${esc(label)}</b></div>', B), base_text=B), "all", True)
+    bpos("a new display helper used by the overview", fp_app(rep("  function renderOverview() { return `<div class=\"panel-card ov-panel\">",
+                                                                 "  function ovNote() { return `<p class=\"ov-note\">Hi</p>`; }\n  function renderOverview() { return `<div class=\"panel-card ov-panel\">${ovNote()}", B), base_text=B), "all", True)
+    bpos("a display condition in a shared screen piece", fb("const tone = note ? 'tone-ok' : 'tone-bad';", "const tone = note && note.trim() ? 'tone-ok' : 'tone-bad';"), "all", True)
+    bpos("a button whose inline handler only displays", fb('class="btn venue-owner-tool">Tools', 'class="btn venue-owner-tool" onclick="statusPill(true)">Tools'), "all", True)
+    bpos("a slot of text (not a figure) changed", fb("${esc(note)}${ownerBtn}", "${esc(String(note))}${ownerBtn}"), "all", True)
+    bpos("the argument a display-only inline handler gets", fb("statusPill('${note}')", "statusPill('${String(note)}')"), "all", True)
+    hsp_disp = ("const lbl = HSP_LABELS.venue;", "const lbl = mode === 'pos' ? 'POS' : HSP_LABELS.venue;")
+    bpos("one industry's display logic (hsp)", fp_app(rep(*hsp_disp, B), base_text=B), ["hsp"], True)
+    bfault("a cash till word in one industry's condition", fp_app(rep("const lbl = HSP_LABELS.venue;", "const lbl = HSP_LABELS.till;", B), base_text=B), "local", "Numbers")
+    bpos("CSS every industry runs", fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("font-size: 14px", "font-size: 15px").encode())], base_app=B), "all", True)
+    bpos("index.html copy", fp_files(app=[("M", "index.html", b"<html><body><p class=\"x\">Hi</p></body></html>", b"<html><body><p class=\"x\">Hello</p></body></html>")], base_app=B), "all", True)
+    bpos("copy in one industry stays as before (no click-through)", fp_app(rep("Venue Revenue</div>", "Venue Takings</div>", B), base_text=B), ["hsp"], False)
+    bpos("new translations stay as before", fp_files(app=[("M", "build/i18n_dict.json", b'{"ar": {}}', b'{"ar": {"Save": "x"}}')], base_app=B), "all", False)
+    mod_disp = fp_files(app=[("M", "js/command_palette.js", FIXTURE_MODULE.encode(), FIXTURE_MODULE.replace("item.hot ? 'is-hot' : ''", "item.hot ? 'is-hot' : 'is-cold'").encode())], base_app=B)
+    bpos("a module's display logic", mod_disp, "all", True)
+    check("isabi-app/build/verify_command_palette.mjs" in (mod_disp.get("gates") or []) or any(g.endswith("command_palette.mjs") for g in mod_disp.get("gates") or []),
+          f"0d a module's display change carries the module's own gates ({mod_disp.get('gates')})")
+    eng = fp_files(app=[("M", "build/i18n_engine.js", b"function setLang(l){ localStorage.setItem('lang', l); }\nfunction tr(s){ return s; }\n})();\n",
+                        b"function setLang(l){ localStorage.setItem('lang', l); }\nfunction tr(s){ return s.trim(); }\n})();\n")], base_app=B)
+    bpos("translation engine display logic", eng, "all", True)
+    check(any(g.endswith("verify_i18n_templates.mjs") for g in eng.get("gates") or []), f"0d the engine change runs the i18n template gate ({eng.get('gates')})")
+    combo = fp_app(rep("a + Number(r.ttc_usd || 0)", "a - Number(r.ttc_usd || 0)", rep("${ok ? 'tone-ok' : 'tone-bad'}", "${ok ? 'tone-ok' : 'tone-warn'}", B)), base_text=B)
+    check(combo["kind"] == "shared", f"0d hsp numbers beside display logic every industry runs is Shared core ({combo['kind']}: {combo['why'][:80]})")
+    os.environ[CR.RULE_ENV] = "strict"
+    try:
+        st_logic = fp_app(rep("${ok ? 'tone-ok' : 'tone-bad'}", "${ok ? 'tone-ok' : 'tone-warn'}", B), base_text=B)
+    finally:
+        os.environ.pop(CR.RULE_ENV, None)
+    check(st_logic["kind"] == "shared" and "clickThrough" not in st_logic and "rule" not in st_logic,
+          f"0d the same display logic under ISABI_COSMETIC_RULE=strict is Shared core, as in Phase 1 ({st_logic['kind']})")
+
+    # 0e. the network reader: reads are not writes; anything it cannot pin to GET writes.
+    tk = RS._tokenize_js_ast
+    check(not CR.direct_write(tk("function a(u) { return fetch(u); }"))
+          and not CR.direct_write(tk("function a(u) { return fetch(u, { cache: 'no-store' }); }"))
+          and not CR.direct_write(tk("function a(u) { return fetch(u, { method: 'GET' }); }"))
+          and not CR.direct_write(tk("function a(u) { const x = new XMLHttpRequest(); x.open('GET', u); x.send(); }"))
+          and CR.direct_write(tk("function a(u) { return fetch(u, { method: 'POST' }); }")) == "fetch"
+          and CR.direct_write(tk("function a(u, o) { return fetch(u, o); }")) == "fetch"
+          and CR.direct_write(tk("function a(u, o) { return fetch(u, { ...o }); }")) == "fetch"
+          and CR.direct_write(tk("function a(u, m) { return fetch(u, { method: m }); }")) == "fetch"
+          and CR.direct_write(tk("function a(u) { const x = new XMLHttpRequest(); x.open('POST', u); }")) == "XMLHttpRequest"
+          and CR.direct_write(tk("function a() { localStorage.setItem('k', 1); }")) == "localStorage.setItem"
+          and CR.direct_write(tk("function a() { const s = localStorage; }")) == "localStorage handed on"
+          and not CR.direct_write(tk("function a() { return localStorage.getItem('k'); }")),
+          "0e storage and network: reads (GET, getItem) are no writes; POST, options in a variable, a spread, setItem and a handed-on storage object write")
+    check(CR.money_word("hspTotalsUSD") == "totals" and CR.access_word("canEditShifts") and CR.access_word("signOutNow")
+          and not CR.access_word("renderSpinner") and not CR.money_word("summaryRow") and CR.numbers_name("fmtDateDMY")
+          and not CR.numbers_name("renderExpenses") and CR.numbers_name("hspTotals") and not CR.access_name("ORIGIN_PIN_SVG"),
+          "0e words: camelCase parts, sign-in bigrams, screen pieces judged by their change, formatters and money helpers as a whole")
+
+    # 0f. tier plans: Cosmetic with the click-through runs verify_mfg desktop filtered to its industries and views.
+    import gate_manifest as GM
+    import release_tiers as RT
+    import sync_app as SA
+    m_doc = GM.load_gate_manifest()
+    p_click = RT.compute_tier_plan({"footprint": fp_app(rep("const lbl = HSP_LABELS.venue;", "const lbl = mode === 'pos' ? 'POS' : HSP_LABELS.venue;", B), base_text=B)},
+                                   manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on")
+    p_copy = RT.compute_tier_plan({"footprint": fp_app(rep("Venue Revenue</div>", "Venue Takings</div>", B), base_text=B)},
+                                  manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on")
+    p_all = RT.compute_tier_plan({"footprint": fp_app(rep("${ok ? 'tone-ok' : 'tone-bad'}", "${ok ? 'tone-ok' : 'tone-warn'}", B), base_text=B)},
+                                 manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on")
+    check(p_click["releaseTier"] == "cosmetic" and p_click["mainSuites"] == ["main:desktop", "main:boot"]
+          and p_click["mainFilterEnv"].get("ISABI_GATE_INDUSTRIES") == "hsp" and p_click["owesPostSweep"] is True
+          and p_copy["mainSuites"] == ["main:boot"] and p_all["mainSuites"] == ["main:desktop", "main:boot"]
+          and "ISABI_GATE_INDUSTRIES" not in p_all["mainFilterEnv"] and not p_all["runAll"],
+          f"0f Cosmetic display logic clicks through its screens (hsp filtered {p_click['mainSuites']}; every industry {p_all['mainSuites']}); copy stays boot only {p_copy['mainSuites']}")
+    p_tool = RT.compute_tier_plan({"footprint": fp_app(rep("Venue Revenue</div>", "Venue Takings</div>", B), base_text=B)}, manifest=m_doc,
+                                  release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on",
+                                  changed_paths=["isabi/build/cosmetic_rule.py"])
+    check(p_tool["releaseTier"] == "shared" and p_tool["runAll"], "0f a change to cosmetic_rule.py itself is a forbidden narrow path (Shared core)")
+
+    # 0g. the real js/app.js: statements injected into real declarations judged by the real index.
+    app_dir = Path(os.environ.get("ISABI_APP_SRC") or (BUILD.parent.parent / "isabi-app"))
+    real_js = app_dir / "js" / "app.js"
+    if not real_js.is_file():
+        print(f"  NOTE real checkout not found at {app_dir}: 0g skipped (0 real cases)")
+        return
+    src = real_js.read_bytes()
+    t0 = time.time()
+    ridx = CR.app_index(src)
+    check(ridx is not None and len(ridx.savers) >= 100 and len(ridx.access) >= 50 and len(ridx.numbers) >= 100
+          and ridx.persisted is not None and "customRecords" in ridx.persisted and "users" in ridx.persisted,
+          f"0g the real index reads ({ridx.doc['counts'] if ridx else None}, {time.time() - t0:.1f}s; saved STATE fields include customRecords and users)")
+    if ridx is None:
+        return
+    ctx = RS.git_footprint_context(BUILD.parent, app_dir, base_site="HEAD", head_site="HEAD", base_app="HEAD", head_app="HEAD")
+
+    def body_at(name: str) -> int:
+        """Offset just inside the body brace of `function name(...)` (after its parameter list), or -1."""
+        start = src.find(f"function {name}(".encode())
+        if start < 0:
+            return -1
+        i, depth = src.find(b"(", start), 0
+        while 0 <= i < len(src):
+            c = src[i:i + 1]
+            if c == b"(":
+                depth += 1
+            elif c == b")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        brace = src.find(b"{", i)
+        return brace + 1 if brace > 0 and src[i + 1:brace].strip() == b"" else -1
+
+    def picks(pred, k: int) -> list[str]:
+        out: list[str] = []
+        for n in sorted(ridx.names):
+            if len(out) >= k:
+                break
+            if n.startswith("window.") or RS._APP_CORE_DENY_RE.match(n) or not pred(n) or body_at(n) < 0:
+                continue
+            out.append(n)
+        return out
+
+    saver = picks(lambda n: n in ridx.savers and n.startswith(("save", "apply", "commit")), 1)
+    fmt = picks(lambda n: n.startswith("fmt") and n in ridx.numbers, 1)
+    acc = picks(lambda n: n in ridx.access and n.startswith(("can", "is")), 1)
+    disp = picks(lambda n: n.startswith("render") and not ridx.kind_of(n) and n not in ridx.access, 3)
+    plan = [(n, b" void 0;", "Saved data") for n in saver] + [(n, b" void 0;", "Numbers") for n in fmt] + \
+           [(n, b" void 0;", "Access") for n in acc]
+    if len(disp) == 3:
+        plan += [(disp[0], b" const __cr = 'a' === 'b' ? 'c' : 'd';", ""), (disp[1], b" const __cr = 2 * 3;", "Numbers"),
+                 (disp[2], b" saveLocalAuthAndRecords();", "Saved data")]
+    # One head with every injection: one classification (about 40 s on js/app.js), one unit per declaration.
+    head = src
+    for name, stmt, _cat in sorted(plan, key=lambda x: -body_at(x[0])):
+        at = body_at(name)
+        head = head[:at] + stmt + head[at:]
+    t1 = time.time()
+    fp = RS.compute_footprint([("M", "js/app.js", src, head)], [], ctx=ctx, known_release_gates=set())
+    by_path = {u["path"]: u for u in fp.get("units", [])}
+    for name, _stmt, cat in plan:
+        u = by_path.get(f"js/app.js#{name}") or {}
+        if cat:
+            check(u.get("kind") in ("local", "shared") and cat in str(u.get("why", "")),
+                  f"0g real: a statement added to {name} is {cat} ({u.get('kind')}) [{str(u.get('why', ''))[:90]}]")
+        else:
+            check(u.get("kind") == "cosmetic" and u.get("clickThrough"),
+                  f"0g real: display logic added to {name} is Cosmetic with the click-through ({u.get('kind')}) [{str(u.get('why', ''))[:90]}]")
+    check(len(plan) >= 6, f"0g real cases run: {len(plan)} in one classification of {time.time() - t1:.1f}s (saver {saver}, formatter {fmt}, access {acc}, display {disp})")
+
+
+def fp_inputs(head_text: str, base_text: str = FIXTURE_APP) -> tuple[list, list]:
+    """The `(app_changes, site_changes)` of one js/app.js edit (for the strict-parity check)."""
+    return [("M", "js/app.js", base_text.encode(), head_text.encode())], []
+
+
 def main() -> int:
     t_start = time.time()
     os.environ.pop(RS.TIERS_ENV, None)
+    section_broad_rule()
+    # Sections 1-5 below pin the Phase 1 rule they were written for; section 0 above covers the broad rule.
+    import cosmetic_rule as _CR
+    os.environ[_CR.RULE_ENV] = "strict"
 
     # ---------------------------------------------------------------------------- 1. off / shadow parity
     print("1. ISABI_TIERS off / shadow")

@@ -1754,7 +1754,8 @@ def _footprint_worker(args: tuple[str, str, str, dict[str, Any], set[tuple[str, 
     beyond release_scope's own two, so a worker holds at most two js/app.js token lists)."""
     import time as _time
     RS._tokenize_js_ast = _ORIG_TOKENIZE_JS_AST
-    app_repo_s, site_repo_s, ref, unit, known_gates = args
+    app_repo_s, site_repo_s, ref, unit, known_gates = args[:5]
+    both_rules = len(args) > 5 and bool(args[5])
     app_repo, site_repo = pathlib.Path(app_repo_s), pathlib.Path(site_repo_s)
 
     def _base(repo: pathlib.Path, part: dict[str, Any] | None) -> tuple[str, str]:
@@ -1776,12 +1777,35 @@ def _footprint_worker(args: tuple[str, str, str, dict[str, Any], set[tuple[str, 
 
     ctx = RS.git_footprint_context(site_repo, app_repo, base_site=b_site, head_site=h_site, base_app=b_app, head_app=h_app)
     t0 = _time.time()
-    # Every unit, even after one is already Shared core; the footprint on whatever ISABI_TIERS says.
-    with _env({RS.TIERS_ENV: None, RS.FOOTPRINT_EXHAUSTIVE_ENV: "1"}):
-        res = RS.classify_diff_blobs(app_changes=_changes(app_entries, app_blobs), site_changes=_changes(site_entries, site_blobs),
-                                     entry_gates=(), known_release_gates=set(known_gates), footprint_ctx=ctx)
-    fp = res.get("footprint") or {}
+    extra: dict[str, Any] = {}
+    if both_rules:
+        # Broad Cosmetic replay (cosmetic_rule.py): the same merge under the Phase 1 rule and the broad rule, sharing one
+        # tokenized js/app.js (classify_diff_blobs would clear it between the two).
+        import cosmetic_rule as CR
+        ach, sch = _changes(app_entries, app_blobs), _changes(site_entries, site_blobs)
+        try:
+            with _env({RS.TIERS_ENV: None, RS.FOOTPRINT_EXHAUSTIVE_ENV: "1", CR.RULE_ENV: "strict"}):
+                tier = RS._classify_tier_blobs(app_changes=ach, site_changes=sch, entry_gates=(), known_release_gates=set(known_gates))
+                fp_strict = RS.compute_footprint(ach, sch, ctx=ctx, entry_gates=(), known_release_gates=set(known_gates))
+            t1 = _time.time()
+            with _env({RS.TIERS_ENV: None, RS.FOOTPRINT_EXHAUSTIVE_ENV: "1", CR.RULE_ENV: "broad"}):
+                fp = RS.compute_footprint(ach, sch, ctx=ctx, entry_gates=(), known_release_gates=set(known_gates))
+            extra = {"footprintStrict": fp_strict, "broadSecs": round(_time.time() - t1, 1)}
+            res = tier
+        finally:
+            RS.clear_token_cache()
+            import sys as _sys
+            for _m in ("app_symbol_owners", "cosmetic_rule"):
+                if _sys.modules.get(_m) is not None:
+                    _sys.modules[_m].clear_memory()
+    else:
+        # Every unit, even after one is already Shared core; the footprint on whatever ISABI_TIERS says.
+        with _env({RS.TIERS_ENV: None, RS.FOOTPRINT_EXHAUSTIVE_ENV: "1"}):
+            res = RS.classify_diff_blobs(app_changes=_changes(app_entries, app_blobs), site_changes=_changes(site_entries, site_blobs),
+                                         entry_gates=(), known_release_gates=set(known_gates), footprint_ctx=ctx)
+        fp = res.get("footprint") or {}
     return {
+        **extra,
         "ci": unit["ci"], "title": unit["title"], "holder": unit["holder"], "kind": unit["kind"],
         "appSha": unit["app"]["sha"][:10] if unit["app"] else None,
         "siteSha": unit["site"]["sha"][:10] if unit["site"] else None,
@@ -1793,11 +1817,11 @@ def _footprint_worker(args: tuple[str, str, str, dict[str, Any], set[tuple[str, 
 
 
 def run_footprint_replay(app_repo: pathlib.Path, site_repo: pathlib.Path, ref: str, limit: int, workers: int,
-                         phase0_json: pathlib.Path | None) -> dict[str, Any]:
+                         phase0_json: pathlib.Path | None, both_rules: bool = False) -> dict[str, Any]:
     sync_src = (site_repo / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
     known_gates = RS.parse_release_gates_from_sync_src(sync_src)
     units, pair_counts = walk_and_pair_batch_merges(app_repo, site_repo, ref, limit)
-    tasks = [(str(app_repo), str(site_repo), ref, u, known_gates) for u in units]
+    tasks = [(str(app_repo), str(site_repo), ref, u, known_gates, both_rules) for u in units]
     results: list[dict[str, Any]] = []
     if workers > 1 and len(tasks) > 1:
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
@@ -1805,16 +1829,23 @@ def run_footprint_replay(app_repo: pathlib.Path, site_repo: pathlib.Path, ref: s
     else:
         results = [_footprint_worker(t) for t in tasks]
     phase0: dict[tuple[Any, Any], dict[str, Any]] = {}
+    phase0_releases: dict[str, Any] = {}
     if phase0_json and phase0_json.is_file():
-        for u in json.loads(phase0_json.read_text(encoding="utf-8")).get("replay", {}).get("units", []):
+        p0doc = json.loads(phase0_json.read_text(encoding="utf-8"))
+        phase0_releases = p0doc.get("releases") or {}
+        for u in p0doc.get("replay", {}).get("units", []):
             phase0[(u.get("appSha"), u.get("siteSha"))] = u
     for r in results:
         p0 = phase0.get((r["appSha"], r["siteSha"])) or {}
         r["phase0Bucket"] = p0.get("bucket", "")
         r["phase0StrictBucket"] = p0.get("strictRev2Bucket", "")
         r["after"] = _FOOTPRINT_NAMES.get(str(r["footprint"].get("kind")), BUCKET_SHARED_CORE)
+        if both_rules:
+            r["afterStrict"] = _FOOTPRINT_NAMES.get(str((r.get("footprintStrict") or {}).get("kind")), BUCKET_SHARED_CORE)
     secs = [r["secs"] for r in results]
     return {
+        "bothRules": both_rules,
+        "phase0Releases": {k: phase0_releases.get(k) for k in ("meanPerDay", "medianPerDay", "projectedLockHoursPerDay")} if phase0_releases else {},
         "generatedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "generatedDate": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
         "ref": ref,
@@ -1824,6 +1855,133 @@ def run_footprint_replay(app_repo: pathlib.Path, site_repo: pathlib.Path, ref: s
         "classifySecs": {"median": statistics.median(secs) if secs else 0.0, "max": max(secs) if secs else 0.0},
         "units": results,
     }
+
+
+_HOLD_CATEGORIES = (
+    ("Numbers", ("Numbers:",)),
+    ("Saved data", ("Saved data:",)),
+    ("Access", ("Access:",)),
+    ("Save button", ("Save button:",)),
+    ("Unknown (cannot read it)", ("Unknown:", "does not read", "not readable", "unreadable", "too large", "not UTF-8")),
+    ("Start-up code or order", ("start-up", "when the app starts", "when the module loads", "moved")),
+    ("Core plumbing declaration", ("core declaration", "declared more than once", "eval, dynamic import")),
+    ("Declaration removed", ("removed",)),
+)
+
+
+def _hold_category(u: dict[str, Any]) -> str:
+    """The plain-language reason a Shared core unit holds its merge (broad Cosmetic replay)."""
+    path = str(u.get("path") or "")
+    why = str(u.get("why") or "")
+    if why.startswith("not read:"):
+        return ""
+    bare = path.split("#", 1)[0]
+    if bare.startswith("isabi/functions/") or bare.startswith("functions/") or bare == "server.py" or "/migrations/" in bare or bare.startswith("isabi/migrations"):
+        return "Edge function, server or schema"
+    if "seed" in bare or bare in ("sw.js", "manifest.json"):
+        return "Seeds, Service Worker or manifest"
+    for name, keys in _HOLD_CATEGORIES:
+        if any(k in why for k in keys):
+            return name
+    if "renamed" in why or "deleted" in why or "copied" in why:
+        return "File renamed or deleted"
+    if "gate" in why or "core suite" in why:
+        return "Check script (gate) change"
+    if bare.startswith("isabi/build/") or bare.startswith("build/") or "tooling" in why or "sync_app" in why:
+        return "Release or build tooling"
+    if "no footprint model" in why:
+        return "File with no footprint model"
+    return "Other"
+
+
+def render_cosmetic_report(summary: dict[str, Any]) -> str:
+    """Broad Cosmetic replay (owner 2026-12-11): the same merges under the Phase 1 rule and the broad rule."""
+    buckets = (BUCKET_COSMETIC, BUCKET_ONE_INDUSTRY, BUCKET_CROSS_VISUAL, BUCKET_SHARED_CORE)
+    units = summary["units"]
+    total = max(1, summary["total"])
+    before = collections.Counter(u.get("afterStrict", BUCKET_SHARED_CORE) for u in units)
+    after = collections.Counter(u["after"] for u in units)
+    click = sum(1 for u in units if u["after"] == BUCKET_COSMETIC and u["footprint"].get("clickThrough"))
+    lines = [
+        f"# ISABI Broad Cosmetic Replay ({summary['generatedDate']})",
+        "",
+        f"The **{summary['total']}** newest `batch:` merges on `{summary['ref']}` (pairing as in Phase 0), each diffed against its "
+        "merge base and judged twice by `release_scope.compute_footprint`: under the Phase 1 rule (`ISABI_COSMETIC_RULE=strict`) "
+        "and under the broad rule (`build/cosmetic_rule.py`, the default). One merge took "
+        f"{summary['classifySecs']['median']:.1f} s (median, both rules), {summary['classifySecs']['max']:.1f} s at most.",
+        "",
+        "## 1. Share per tier",
+        "",
+        "| Tier | Phase 1 rule | Broad rule |",
+        "|---|---:|---:|",
+    ]
+    for b in buckets:
+        lines.append(f"| **{b}** | {before.get(b, 0)} ({100.0 * before.get(b, 0) / total:.1f}%) | {after.get(b, 0)} ({100.0 * after.get(b, 0) / total:.1f}%) |")
+    fast_b = total - before.get(BUCKET_SHARED_CORE, 0)
+    fast_a = total - after.get(BUCKET_SHARED_CORE, 0)
+    lines += ["", f"Fast share (any tier below Shared core): **{100.0 * fast_b / total:.1f}%** before, **{100.0 * fast_a / total:.1f}%** "
+              f"after. {click} of the broad Cosmetic merges carry display logic or the same looks in several industries, so their "
+              "plan adds the click-through (`verify_mfg.mjs` desktop on the touched screens and industries).", ""]
+    lines += ["## 2. Before and after (rows: Phase 1 rule; columns: broad rule)", "",
+              "| Phase 1 rule | " + " | ".join(buckets) + " |", "|---|" + "---:|" * len(buckets)]
+    for rb in buckets:
+        row = [sum(1 for u in units if u.get("afterStrict") == rb and u["after"] == cb) for cb in buckets]
+        lines.append(f"| {rb} | " + " | ".join(str(x) for x in row) + " |")
+    narrower = [u for u in units if u["after"] != BUCKET_SHARED_CORE]
+    lines += ["", f"## 3. Every merge the broad rule puts below Shared core ({len(narrower)}), for the hand check", "",
+              "| Merge (app / site) | Title | Tier | Industries | Click-through | Parts (file or declaration: why) |", "|---|---|---|---|---|---|"]
+    for u in narrower:
+        fp = u["footprint"]
+        parts = [x for x in fp.get("units", []) if x.get("kind") != "neutral"]
+        ptxt = "; ".join(f"`{x['path']}` {x['kind']} ({str(x.get('why', ''))[:70]})" for x in parts[:6])
+        if len(parts) > 6:
+            ptxt += f"; and {len(parts) - 6} more"
+        inds = fp.get("industries")
+        lines.append(f"| `{u['appSha'] or '-'}` / `{u['siteSha'] or '-'}` | {str(u['title'])[:80].replace('|', '/')} | {u['after']} | "
+                     f"{'all' if inds == 'all' else ', '.join(inds or []) or 'none'} | {'yes' if fp.get('clickThrough') else 'no'} | {ptxt.replace('|', '/')} |")
+    held = [u for u in units if u["after"] == BUCKET_SHARED_CORE]
+    per_merge: list[set[str]] = []
+    for u in held:
+        cats = {c for c in (_hold_category(x) for x in u["footprint"].get("units", []) if x.get("kind") == "shared") if c}
+        per_merge.append(cats or {"Other"})
+    cat_c = collections.Counter(c for s in per_merge for c in s)
+    alone = collections.Counter(next(iter(s)) for s in per_merge if len(s) == 1)
+    lines += ["", f"## 4. What still holds the other {len(held)} merges in Shared core", "",
+              "Counted per merge (a merge counts once per reason it has). \"Alone\" = the only reason that merge is held.", "",
+              "| Reason | Merges | Alone |", "|---|---:|---:|"]
+    for c, n in cat_c.most_common():
+        lines.append(f"| {c} | {n} | {alone.get(c, 0)} |")
+    p0 = summary.get("phase0Releases") or {}
+    proj = p0.get("projectedLockHoursPerDay") or {}
+    mean_day = p0.get("meanPerDay")
+    core_min = proj.get("histCoreMin")
+    if mean_day and core_min:
+        def _hours(per_day: float, shares: dict[str, float], targets: dict[str, float]) -> float:
+            mins = sum(shares[k] * targets[k] for k in shares) + (1.0 - sum(shares.values())) * core_min
+            return round(per_day * mins / 60.0, 2)
+
+        def _shares(counter: collections.Counter, click_n: int) -> dict[str, float]:
+            return {"cos": (counter.get(BUCKET_COSMETIC, 0) - click_n) / total, "cosClick": click_n / total,
+                    "local": counter.get(BUCKET_ONE_INDUSTRY, 0) / total, "prop": counter.get(BUCKET_CROSS_VISUAL, 0) / total}
+
+        click_b = sum(1 for u in units if u.get("afterStrict") == BUCKET_COSMETIC and (u.get("footprintStrict") or {}).get("clickThrough"))
+        p5 = {"cos": 10.0, "cosClick": 20.0, "local": 15.0, "prop": 20.0}
+        p6 = {"cos": 10.0, "cosClick": 10.0, "local": 10.0, "prop": 10.0}
+        sb, sa = _shares(before, click_b), _shares(after, click)
+        busy = proj.get("busyDayReleases") or 11
+        lines += ["", "## 5. Projected lock hours per day", "",
+                  f"Same method as the Phase 0 report: mean **{mean_day}** releases a day, busy day **{busy}**, a Shared core release "
+                  f"at its historical **{core_min}** min median; plan 4.2 targets per tier (Cosmetic 10 min, with the click-through "
+                  "20 min like Cross-industry visual, One industry 15 min in Phase 5; 10 min for every fast tier after Phase 6).", "",
+                  "| Scenario | Mean day | Busy day |", "|---|---:|---:|",
+                  f"| Phase 5, Phase 1 rule | {_hours(mean_day, sb, p5)} h | {_hours(busy, sb, p5)} h |",
+                  f"| Phase 5, broad rule | {_hours(mean_day, sa, p5)} h | {_hours(busy, sa, p5)} h |",
+                  f"| Phase 6, Phase 1 rule | {_hours(mean_day, sb, p6)} h | {_hours(busy, sb, p6)} h |",
+                  f"| Phase 6, broad rule | {_hours(mean_day, sa, p6)} h | {_hours(busy, sa, p6)} h |",
+                  f"| Today (every release Shared core) | {round(mean_day * core_min / 60.0, 2)} h | {round(busy * core_min / 60.0, 2)} h |"]
+    md = "\n".join(lines)
+    _check_clean_markdown(md)
+    return md
 
 
 def render_footprint_report(summary: dict[str, Any]) -> str:
@@ -1997,12 +2155,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--dry", action="store_true", help="Run replay and print JSON summary to stdout without writing files")
     ap.add_argument("--footprint", action="store_true", help="Phase 1: replay the merges through the footprint classifier instead")
     ap.add_argument("--phase0-json", default="", help="With --footprint: the Phase 0 JSON whose buckets each merge is joined to")
+    ap.add_argument("--cosmetic", action="store_true",
+                    help="With --footprint: judge each merge under the Phase 1 rule and the broad Cosmetic rule (cosmetic_rule.py)")
     args = ap.parse_args(argv)
 
     if args.footprint:
         fsum = run_footprint_replay(pathlib.Path(args.app_repo), pathlib.Path(args.site_repo), args.ref, max(1, args.limit),
-                                    max(1, args.workers), pathlib.Path(args.phase0_json) if args.phase0_json else None)
-        fmd = render_footprint_report(fsum)
+                                    max(1, args.workers), pathlib.Path(args.phase0_json) if args.phase0_json else None,
+                                    both_rules=bool(args.cosmetic))
+        fmd = render_cosmetic_report(fsum) if args.cosmetic else render_footprint_report(fsum)
         if not args.dry:
             if args.json_out:
                 jp = pathlib.Path(args.json_out)

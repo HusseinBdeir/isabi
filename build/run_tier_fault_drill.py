@@ -208,6 +208,9 @@ def _fault_caught(
     expect_view: str | None,
     expect_tier: str | None = None,
 ) -> tuple[bool, str]:
+    import cosmetic_rule as CR
+    if expect_tier == "propagation" and CR.broad():
+        expect_tier = "cosmetic"   # the broad Cosmetic rule (owner 2026-12-11) names the same looks in many industries Cosmetic
     if expect_tier and plan.get("releaseTier") != expect_tier:
         return False, f"expected tier={expect_tier!r} but got {plan.get('releaseTier')!r} (why={plan.get('why')})"
     if expect_tier in ("cosmetic", "local", "propagation") and plan.get("runAll"):
@@ -393,6 +396,12 @@ def build_fault_cases() -> list[dict[str, Any]]:
     return cases
 
 
+def _drill_tiers() -> tuple[str, ...]:
+    """The tiers that must each carry at least 8 faults: Cross-industry visual is folded into Cosmetic by the broad rule."""
+    import cosmetic_rule as CR
+    return ("cosmetic", "local", "shared") if CR.broad() else ("cosmetic", "local", "propagation", "shared")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run offline Phase 3 >=60 fault-injection drill across all 4 release tiers.")
     ap.add_argument("--json", action="store_true", help="Print JSON summary.")
@@ -448,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
         "caught": len(cases) - uncaught,
         "uncaught": uncaught,
         "byTier": by_tier,
-        "passed": len(cases) >= 60 and uncaught == 0 and all(by_tier.get(t, 0) >= 8 for t in ("cosmetic", "local", "propagation", "shared")),
+        "passed": len(cases) >= 60 and uncaught == 0 and all(by_tier.get(t, 0) >= 8 for t in _drill_tiers()),
     }
     if args.json:
         print(json.dumps({**payload, "results": results}, indent=2))

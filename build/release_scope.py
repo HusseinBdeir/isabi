@@ -2265,6 +2265,29 @@ class FootprintContext:
         src = self._get("markup_src", self._markup_sources)
         return self._get("words", (lambda: ASO.markup_words_for_blobs(src)) if src is not None else None)  # type: ignore[return-value]
 
+    def other_hooks(self, *exclude: bytes | None) -> list:
+        """Broad Cosmetic rule (cosmetic_rule.py): [hooks of the runtime files other than `exclude`, hooks of the gate
+        scripts]. `[None]` (every token a hook) when the sources are unknown."""
+        import app_symbol_owners as ASO
+
+        def _parts():
+            src = self._get("hook_src", self._hook_sources)
+            if not src:
+                return [None]
+            ex = {hashlib.sha256(b).hexdigest() for b in exclude if b}
+            rt: dict = {}
+            gt: dict = {}
+            for k, v in src.items():
+                is_gate, data = ASO._source_parts(v)
+                if is_gate:
+                    gt[k] = v
+                elif hashlib.sha256(data).hexdigest() not in ex:
+                    rt[k] = v
+            return [ASO.hooks_for_blobs(rt) if rt else ASO.union_hooks([]), ASO.hooks_for_blobs(gt) if gt else ASO.union_hooks([])]
+
+        key = "other_hooks:" + ",".join(hashlib.sha256(b).hexdigest()[:16] for b in exclude if b)
+        return self._get(key, _parts) or [None]  # type: ignore[return-value]
+
 
 def _fp_unit(path: str, kind: str, industries, views, why: str, **extra) -> dict:
     u = {"path": path, "kind": kind,
@@ -2276,6 +2299,15 @@ def _fp_unit(path: str, kind: str, industries, views, why: str, **extra) -> dict
 
 def _fp_shared(path: str, why: str) -> dict:
     return _fp_unit(path, "shared", _FP_ALL, _FP_ALL, why)
+
+
+def _symbol_rule_gates(name: str) -> dict:
+    """`{"gates": [...]}` of the first name-prefix rule a js/app.js declaration matches: a narrow tier runs every gate
+    in footprint.gates, so the checks written for that code run with its display-logic change (broad Cosmetic)."""
+    for _key, rx, gates, _wins in _APP_SYMBOL_RULES:
+        if rx.match(name):
+            return {"gates": [f"{r}/{p}" for r, p, _i in gates]}
+    return {}
 
 
 def _fp_union(a, b):
@@ -2320,6 +2352,10 @@ def _fp_combine(units: list[dict]) -> dict:
         vv = _FP_ALL if views == _FP_ALL else sorted(views)  # type: ignore[arg-type]
         out["views"] = vv if vv == _FP_ALL or len(vv) <= 60 else _FP_ALL
         out["why"] = why[:200]
+        if out["kind"] == "cosmetic" and any(u.get("clickThrough") for u in live):
+            # Broad Cosmetic: display logic, or the same looks in several industries. The tier plan then clicks
+            # through the touched screens (verify_mfg.mjs desktop, filtered; any page error fails it).
+            out["clickThrough"] = True
     if gates:
         out["gates"] = gates
     out["units"] = [{k: (v[:12] if isinstance(v, list) else v) for k, v in u.items()} for u in units[:30]]
@@ -2404,6 +2440,25 @@ def _fp_app_js_units(base_b: bytes | None, head_b: bytes | None, ctx: FootprintC
         return [_fp_shared(path, "top-level statements moved (start-up order changed)")]
     hooks = ctx.hooks()
     units: list[dict] = []
+    # The broader Cosmetic rule (owner 2026-12-11, cosmetic_rule.py): display logic in any number of industries is
+    # Cosmetic unless it touches numbers, saved data, access or a save button. ISABI_COSMETIC_RULE=strict: Phase 1.
+    import cosmetic_rule as CR
+    rule_broad = CR.broad()
+    if rule_broad:
+        lazy: dict = {}   # the index and the other readers' hooks cost seconds: read only when a declaration needs them
+
+        def _judged(upath: str, name: str, b_st, h_st, inds, views, single: bool, lead: str) -> dict:
+            if not lazy:
+                lazy["idx"] = CR.merged(CR.app_index(base_b, st_b), CR.app_index(head_b, st_h))
+                lazy["hooks"] = ctx.other_hooks(base_b, head_b)
+            ok_d, cat, why_d = CR.judge(b_st, h_st, name=name, idx=lazy["idx"], hook_sets=lazy["hooks"])
+            if ok_d:
+                return _fp_unit(upath, "cosmetic", inds, views, f"{lead}{why_d}", logic=True, clickThrough=True,
+                                **_symbol_rule_gates(name))
+            why_c = f"{lead}{CR.CATEGORY_NAMES.get(cat, cat)}: {why_d}"
+            if single:
+                return _fp_unit(upath, "local", inds, views, why_c)
+            return _fp_shared(upath, f"{why_c}; reached by more than one industry")
     for name, h_list in dec_h.items():
         b_list = dec_b.get(name)
         if b_list is not None and [_stmt_sig(s) for s in b_list] == [_stmt_sig(s) for s in h_list]:
@@ -2431,15 +2486,22 @@ def _fp_app_js_units(base_b: bytes | None, head_b: bytes | None, ctx: FootprintC
         if b_list is None:
             if at_start:
                 units.append(_fp_shared(upath, "new value computed when the app starts (every industry)"))
+            elif rule_broad:
+                units.append(_judged(upath, name, None, h_st, inds, views, single, "new declaration, "))
             else:
                 units.append(_fp_unit(upath, "local", inds, views, "new declaration") if single
                              else _fp_unit(upath, "shared", _FP_ALL, _FP_ALL, "new declaration, not one industry's"))
             continue
         ok, why = ASO.markup_only_diff(b_list[0], h_st, hooks)
         if ok:
-            units.append(_fp_unit(upath, "cosmetic" if single else "propagation", inds, views, why))
+            if single or not rule_broad:
+                units.append(_fp_unit(upath, "cosmetic" if single else "propagation", inds, views, why))
+            else:   # the same looks in several industries: Cosmetic, with the click-through Cross-industry visual ran
+                units.append(_fp_unit(upath, "cosmetic", inds, views, why, clickThrough=True))
         elif at_start:
             units.append(_fp_shared(upath, f"{why}; its value is computed when the app starts (every industry)"))
+        elif rule_broad:
+            units.append(_judged(upath, name, b_list[0], h_st, inds, views, single, ""))
         elif single:
             units.append(_fp_unit(upath, "local", inds, views, why))
         else:
@@ -2507,7 +2569,14 @@ def _fp_css_unit(path: str, base_b: bytes | None, head_b: bytes | None, ctx: Foo
     if inds != _FP_ALL and not inds:
         inds, views = _FP_ALL, _FP_ALL
     single = inds != _FP_ALL and len(inds) == 1
+    if not single and _cosmetic_broad():
+        return _fp_unit(path, "cosmetic", inds, views, why, clickThrough=True)
     return _fp_unit(path, "cosmetic" if single else "propagation", inds, views, why)
+
+
+def _cosmetic_broad() -> bool:
+    import cosmetic_rule as CR
+    return CR.broad()
 
 
 def _fp_index_html_unit(base_b: bytes | None, head_b: bytes | None, ctx: FootprintContext) -> dict:
@@ -2524,6 +2593,8 @@ def _fp_index_html_unit(base_b: bytes | None, head_b: bytes | None, ctx: Footpri
     ok, why = ASO._markup_pair_ok(tb, th, ctx.hooks())
     if not ok:
         return _fp_shared(path, why)
+    if _cosmetic_broad():
+        return _fp_unit(path, "cosmetic", _FP_ALL, _FP_ALL, "shell markup only (every screen)", clickThrough=True)
     return _fp_unit(path, "propagation", _FP_ALL, _FP_ALL, "shell markup only (every screen)")
 
 
@@ -2547,6 +2618,8 @@ def compute_footprint(
 
 def _compute_footprint(app_changes, site_changes, *, ctx, entry_gates, known_release_gates) -> dict:
     import app_symbol_owners as ASO
+    import cosmetic_rule as CR
+    broad_rule = CR.broad()
     known = set(known_release_gates)
     entry_pairs = _canonical_entry_gate_pairs(entry_gates)
     units: list[dict] = []
@@ -2595,7 +2668,19 @@ def _compute_footprint(app_changes, site_changes, *, ctx, entry_gates, known_rel
             kind, why = _classify_i18n_js(base_b, head_b)
             if kind == "stamp":
                 continue
-            if kind != "scoped":
+            if kind != "scoped" and broad_rule:
+                # Broad Cosmetic: the translation runtime is display logic, judged declaration by declaration (DICT
+                # left out, judged as translations); anything it cannot read stays Shared core.
+                eb, eh = _i18n_js_engine_text(_fp_text(base_b) or ""), _i18n_js_engine_text(_fp_text(head_b) or "")
+                db, dh = _i18n_js_dicts(base_b), _i18n_js_dicts(head_b)
+                if eb is None or eh is None or db is None or dh is None:
+                    units.append(_fp_shared(p, why))
+                else:
+                    if db != dh:
+                        units.append(_fp_dict_unit(p, db, dh))
+                    if eb != eh:
+                        deferred.append(("M", p, eb.encode("utf-8"), eh.encode("utf-8")))
+            elif kind != "scoped":
                 units.append(_fp_shared(p, why))
             elif _i18n_js_engine_text(_fp_text(base_b) or "") != _i18n_js_engine_text(_fp_text(head_b) or ""):
                 units.append(_fp_unit(p, "cosmetic", _FP_ALL, _FP_ALL, why))   # added rules can answer existing strings
@@ -2606,6 +2691,9 @@ def _compute_footprint(app_changes, site_changes, *, ctx, entry_gates, known_rel
             eb, eh = _fp_text(base_b), _fp_text(head_b)
             kind, why = ("full", "added, deleted or not UTF-8") if (eb is None or eh is None) else _classify_i18n_engine_rules(eb, eh, p, wrap=_I18N_ENGINE_WRAP)
             if kind == "stamp":
+                continue
+            if kind != "scoped" and broad_rule and eb is not None and eh is not None:
+                deferred.append((status, p, base_b, head_b))   # broad Cosmetic: judged declaration by declaration
                 continue
             units.append(_fp_unit(p, "cosmetic", _FP_ALL, _FP_ALL, why) if kind == "scoped" else _fp_shared(p, why))
             continue
@@ -2634,6 +2722,14 @@ def _compute_footprint(app_changes, site_changes, *, ctx, entry_gates, known_rel
         if p.endswith(".md"):
             units.append(_fp_unit(p, "neutral", set(), set(), "notes"))
             continue
+        if broad_rule and CR.module_path_ok(p):
+            if p in CR.ACCESS_MODULES:
+                units.append(_fp_shared(p, "Access: a sign-in, session or client isolation module"))
+            elif p in CR.NUMBERS_MODULES:
+                units.append(_fp_shared(p, "Numbers: a billing module"))
+            else:
+                deferred.append((status, p, base_b, head_b))   # broad Cosmetic: judged declaration by declaration
+            continue
         units.append(_fp_shared(p, "no footprint model for this file (shared by default)"))
     # js/app.js and CSS cost seconds (tokens, ownership): when a cheaper part already makes the change Shared core,
     # they are not read (most batches; this runs under the release lock). ISABI_FOOTPRINT_EXHAUSTIVE=1 reads them
@@ -2645,11 +2741,92 @@ def _compute_footprint(app_changes, site_changes, *, ctx, entry_gates, known_rel
             units.append(_fp_shared(p, "not read: another part of the change is already Shared core"))
         elif p == "js/app.js":
             units.extend(_fp_app_js_units(base_b, head_b, ctx))
-        else:
+        elif _RE_CSS_PATH.match(p):
             units.append(_fp_css_unit(p, base_b, head_b, ctx))
+        else:
+            units.extend(_fp_module_units(p, base_b, head_b, ctx))
     out = _fp_combine(units)
     out["builder"] = ASO.BUILDER_VERSION
+    if broad_rule:
+        out["rule"] = "broad"
     return out
+
+
+def _fp_module_units(path: str, base_b: bytes | None, head_b: bytes | None, ctx: FootprintContext) -> list[dict]:
+    """Broad Cosmetic (cosmetic_rule.py) for a JS module other than js/app.js that reads as one IIFE of declarations:
+    the same structure rules as js/app.js, every industry and view (no ownership model), the module's own scoped
+    gates attached. Anything it cannot read is Shared core."""
+    import app_symbol_owners as ASO
+    import cosmetic_rule as CR
+    if base_b is None or head_b is None:
+        return [_fp_shared(path, "added or deleted")]
+    tb, th = _fp_text(base_b), _fp_text(head_b)
+    if tb is None or th is None:
+        return [_fp_shared(path, "not UTF-8")]
+    st_b, st_h = CR.split_module(path, tb), CR.split_module(path, th)
+    if st_b is None or st_h is None:
+        return [_fp_shared(path, "does not read as one IIFE of declarations (no footprint model)")]
+    sig_b = [(n, _stmt_sig(s)) for n, s in st_b]
+    sig_h = [(n, _stmt_sig(s)) for n, s in st_h]
+    if sig_b == sig_h:
+        return [_fp_unit(path, "neutral", set(), set(), "comments or whitespace only")]
+    own = _APP_SCOPED_GATES.get(path) or ((_I18N_TEMPLATES_GATE,) if path in ("js/i18n.js", _I18N_ENGINE_REL) else ())
+    gates_kw = {"gates": [f"{r}/{p}" for r, p, _i in own]} if own else {}
+    dec_b: dict[str, list] = {}
+    dec_h: dict[str, list] = {}
+    oth_b = [s for n, s in sig_b if not n]
+    oth_h = [s for n, s in sig_h if not n]
+    for n, s in st_b:
+        if n:
+            dec_b.setdefault(n, []).append(s)
+    for n, s in st_h:
+        if n:
+            dec_h.setdefault(n, []).append(s)
+    if oth_b != oth_h:
+        return [_fp_shared(path, "start-up code (a top-level statement that is not a declaration) changed")]
+    gone = sorted(set(dec_b) - set(dec_h))
+    if gone:
+        return [_fp_shared(path, f"declaration {gone[0]} removed")]
+    new_names = set(dec_h) - set(dec_b)
+    order_b = [n if n else ("@", s) for n, s in sig_b]
+    order_h = [n if n else ("@", s) for n, s in sig_h if not (n and n in new_names)]
+    if order_b != order_h:
+        return [_fp_shared(path, "top-level statements moved (start-up order changed)")]
+    app_head = ctx.app_js("head")
+    idx = CR.merged(CR.module_index(path, tb, st_b, CR.app_index(app_head)), CR.module_index(path, th, st_h, CR.app_index(app_head)))
+    hook_sets = ctx.other_hooks(base_b, head_b)
+    hooks = ctx.hooks()
+    units: list[dict] = []
+    for name, h_list in dec_h.items():
+        b_list = dec_b.get(name)
+        if b_list is not None and [_stmt_sig(s) for s in b_list] == [_stmt_sig(s) for s in h_list]:
+            continue
+        upath = f"{path}#{name}"
+        if len(h_list) != 1 or (b_list is not None and len(b_list) != 1):
+            units.append(_fp_shared(upath, "declared more than once"))
+            continue
+        h_st = h_list[0]
+        allowed = frozenset({name}) if name.startswith("window.") else frozenset()
+        if _has_unsafe_dynamic_tokens(h_st, allowed_window_names=allowed):
+            units.append(_fp_shared(upath, "eval, dynamic import, string timer or a window global written"))
+            continue
+        if not ASO.load_time_safe(h_st) or (b_list is not None and not ASO.load_time_safe(b_list[0])):
+            units.append(_fp_shared(upath, "its value is computed when the module loads (every industry)"))
+            continue
+        if b_list is not None:
+            ok, why = ASO.markup_only_diff(b_list[0], h_st, hooks)
+            if ok:
+                units.append(_fp_unit(upath, "cosmetic", _FP_ALL, _FP_ALL, why, clickThrough=True, **gates_kw))
+                continue
+        ok_d, cat, why_d = CR.judge(b_list[0] if b_list is not None else None, h_st, name=name, idx=idx, hook_sets=hook_sets)
+        lead = "new declaration, " if b_list is None else ""
+        if ok_d:
+            units.append(_fp_unit(upath, "cosmetic", _FP_ALL, _FP_ALL, f"{lead}{why_d}", logic=True, clickThrough=True, **gates_kw))
+        else:
+            units.append(_fp_shared(upath, f"{lead}{CR.CATEGORY_NAMES.get(cat, cat)}: {why_d}"))
+    if not units:
+        units.append(_fp_shared(path, "the file changed but no declaration did (unreadable difference)"))
+    return units
 
 
 _I18N_SHOWN_LANGS = ("ar", "fr")
@@ -2714,6 +2891,9 @@ def classify_diff_blobs(
         _aso = _sys.modules.get("app_symbol_owners")
         if _aso is not None:
             _aso.clear_memory()   # analyses and hook sets stay on disk, not in a long-lived lead process
+        _cr = _sys.modules.get("cosmetic_rule")
+        if _cr is not None:
+            _cr.clear_memory()
 
 
 def _classify_tier_blobs(

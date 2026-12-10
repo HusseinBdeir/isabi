@@ -90,7 +90,7 @@ _FORBIDDEN_NARROW_PATH_RE = re.compile(
     r"(?:^|/)(?:"
     r"server\.py$|data/|migrations/|functions/|sw\.js$|manifest\.json$|"
     r"(?:js/)?seed_[^/]+\.(?:json|js)$|"
-    r"build/(?:sync_app|release_batch|release_lock|release_scope|release_tiers|gate_manifest|app_symbol_owners|shell_versions|stage_pages_bundle|release_data_only|pack_seed_parts|seed_parts_[^/]+|deploy_cloudflare|seed_from_[^/]+)\.(?:py|mjs|js|json)$|"
+    r"build/(?:sync_app|release_batch|release_lock|release_scope|release_tiers|gate_manifest|app_symbol_owners|cosmetic_rule|shell_versions|stage_pages_bundle|release_data_only|pack_seed_parts|seed_parts_[^/]+|deploy_cloudflare|seed_from_[^/]+)\.(?:py|mjs|js|json)$|"
     r"build/_gate_scope\.mjs$|build/verify_(?:mfg|speed_budget|boot_saved_scope|live_parity)\.(?:mjs|py)$|"
     r"schema[^/]*\.(?:sql|py|json)$"
     r")",
@@ -403,6 +403,10 @@ def compute_tier_plan(
                 # Sibling T1: filtered verify_mfg desktop acts as the sibling smoke walk + main:boot.
                 main_suites = ["main:desktop", "main:boot"]
         elif kind == "propagation":
+            main_suites = ["main:desktop", "main:boot"]
+        elif isinstance(fp, dict) and fp.get("clickThrough"):
+            # Broad Cosmetic (cosmetic_rule.py): display logic, or the same looks in several industries, clicks through
+            # the touched screens in the touched industries (the gate filters below); any page error fails it.
             main_suites = ["main:desktop", "main:boot"]
         else:  # cosmetic
             main_suites = ["main:boot"]
