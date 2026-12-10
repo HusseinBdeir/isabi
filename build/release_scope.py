@@ -2166,7 +2166,7 @@ _RE_GATE_DATA_PATH = re.compile(r"^build/[A-Za-z0-9_]+_(?:known|allow)\.json$")
 
 
 # Release Lanes Phase 5 (owner D4, 2026-12-10: tiers go on one at a time). ISABI_TIERS is `off`, `shadow`, `on` (all
-# three narrow tiers) or the list of narrow tiers that are live, e.g. `cosmetic` or `cosmetic,propagation`. A narrow
+# three narrow tiers) or the list of narrow tiers that are live, e.g. `cosmetic` or `on:cosmetic,propagation`. A narrow
 # tier left out of the list stays in shadow: its batches run every check and log what the tier would have run.
 # TIERS_DEFAULT is the setting with ISABI_TIERS unset. It changes only on the owner's yes for a tier
 # (`python build/tier_shadow_report.py` says which tiers are ready), and verify_release_tiers.py pins it.
@@ -2191,6 +2191,8 @@ def parse_tiers_setting(raw: str | None) -> tuple[str, frozenset[str]]:
         return "on", frozenset(NARROW_TIERS)
     if s in ("", "shadow"):
         return "shadow", frozenset()
+    if s.startswith("on:"):   # `on:cosmetic,propagation` reads as the bare list
+        s = s[3:]
     live: set[str] = set()
     for word in re.split(r"[\s,;+|]+", s):
         if not word:

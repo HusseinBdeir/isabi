@@ -820,6 +820,7 @@ def main() -> int:
           and P(" Cosmetic, cross-industry ") == ("on", frozenset({"cosmetic", "propagation"}))
           and P("one-industry") == ("on", frozenset({"local"})) and P("t0+t2") == ("on", frozenset({"cosmetic", "propagation"}))
           and P("cosmetic,local,propagation") == ("on", every)
+          and P("on:cosmetic,propagation") == ("on", frozenset({"cosmetic", "propagation"})) and P("on:") == ("shadow", frozenset())
           and P("cosmetic,bogus") == ("shadow", frozenset()) and P("cosmetik") == ("shadow", frozenset())
           and P("shared") == ("shadow", frozenset()) and P("cosmetic,shared") == ("on", frozenset({"cosmetic"})),
           "4c.1 ISABI_TIERS reads off, shadow, on and lists of tiers by their names; one unknown word fails closed to shadow")
