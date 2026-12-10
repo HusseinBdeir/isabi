@@ -2026,8 +2026,9 @@ async function mirrorPosFolioCharges(db, siteKey, folioIds, nowIso) {
 // HSP-DEPL-POS-<SITE>-<yyyymmdd>-<6 hex of the outlet>), re-totalled from what the till sold that day
 // (kiosk_pos_sales, voided sales left out) and what it recorded as waste, staff meals or wasted voids
 // (kiosk_pos_stock_events). Quantities stay at menu level (menu sku x qty) plus the stock items its
-// modifiers name; the Command Center explodes them through the recipes. A day whose outlet loses all its
-// lines keeps a zero row, never a tombstone (same rule as the till close rows).
+// modifiers name; the Command Center explodes them through the recipe each item had when it first reached
+// the row (recipe_units / mod_units, below), or today's recipe for an item never frozen. A day whose outlet
+// loses all its lines keeps a zero row, never a tombstone (same rule as the till close rows).
 function depletionRowPrefix(siteKey, day) {
   return `HSP-DEPL-POS-${siteKey.toUpperCase()}-${String(day || '').replace(/-/g, '')}-`;
 }
@@ -2046,11 +2047,174 @@ function posStockMods(mods, lineQty) {
   return out;
 }
 
+// ---- Recipe frozen at sale time (Phase 5 idea #1) ----
+// The first time a menu item, or a modifier's stock item, reaches a day's depletion row, the server works out
+// what one unit of it takes from stock through the recipe, batch sub-recipes and units as they stand at that
+// moment, and keeps it on the row: recipe_units / mod_units = [[sku, [[stock sku, stock units per unit], ...]], ...].
+// Later re-totals of the day keep what the row already holds and only add items it has not seen, so editing a
+// recipe, a batch or a stock item's units afterwards never restates a past day's usage or an old count variance.
+// The arithmetic is the Command Center's explosion step for step (computeHospitalityInventory: explodeMenu,
+// explodeSku, normalizeHspMenuRow, normalizeHspInvItem); server.py does the same. An item whose recipe cannot
+// be worked out in full (not on the menu, no stock link, a stock item missing) is not frozen and keeps
+// reading today's setup, as before, until a later re-total of that day finds it complete.
+const POS_FROZEN_MAX_UNITS = 400;
+const POS_FROZEN_MAX_PARTS = 60;
+
+// Same key as hspInvSkuKey in the Command Center.
+function posStockSkuKey(v) {
+  return String(v === null || v === undefined ? '' : v).trim().toUpperCase().replace(/\s+/g, '-').slice(0, 40);
+}
+
+function round9(n) {
+  return Math.round((Number(n) || 0) * 1e9) / 1e9;
+}
+
+// The stock fields of a stock item, defaulted as normalizeHspInvItem does.
+function posNormStockItem(raw, key) {
+  const kind = raw.kind === 'batch' ? 'batch' : 'raw';
+  const stockUom = String(raw.stock_uom || (kind === 'batch' ? 'Kg' : 'Each')).trim().slice(0, 16) || 'Each';
+  const recipeUom = String(raw.recipe_uom || stockUom).trim().slice(0, 16) || stockUom;
+  const rps = Number(raw.recipe_per_stock);
+  return {
+    sku: key,
+    kind,
+    stockUom,
+    recipeUom,
+    rps: rps > 0 ? rps : 1,
+    batchYield: Math.max(0, Number(raw.batch_yield || 0) || 0),
+    produceToStock: kind === 'batch' && Boolean(raw.produce_to_stock),
+    batchLines: (kind === 'batch' && Array.isArray(raw.batch_lines) ? raw.batch_lines : [])
+      .map(b => ((b && typeof b === 'object') ? { sku: posStockSkuKey(b.sku || b.stock_sku), qty: Math.max(0, Number(b.qty || 0) || 0) } : null))
+      .filter(b => b && b.sku && b.qty > 0 && b.sku !== key)
+  };
+}
+
+// The stock fields of a menu item, defaulted as normalizeHspMenuRow does.
+function posNormMenuStock(raw) {
+  const cat = String(raw.category || 'Restaurant F&B').trim() || 'Restaurant F&B';
+  const bom = (Array.isArray(raw.bom_lines) ? raw.bom_lines : [])
+    .map(b => ((b && typeof b === 'object') ? {
+      stockSku: String(b.stock_sku || '').trim(),
+      ingredient: String(b.ingredient || b.name || '').trim(),
+      qty: Math.max(0, Number(b.qty || 0) || 0),
+      uom: String(b.uom || 'unit').trim() || 'unit'
+    } : null))
+    .filter(b => b && (b.ingredient || b.stockSku));
+  const mode = (raw.stock_mode === 'recipe_bom' || raw.stock_mode === 'direct_sku' || raw.stock_mode === 'non_stock')
+    ? raw.stock_mode
+    : (/entrance|admission|gate|chair|valet|service\s*fee|tip|gratuity/i.test(cat)
+        ? 'non_stock'
+        : (bom.length || Number(raw.recipe_cost || 0) > 0 ? 'recipe_bom' : 'direct_sku'));
+  return { mode, stockSku: String(raw.stock_sku || '').trim(), bom };
+}
+
+// The menu items and stock items of one resort, keyed the way the Command Center looks them up.
+async function loadPosRecipeSources(db, company) {
+  if (!company) return null;
+  let res;
+  try {
+    res = await db.prepare(
+      `SELECT bucket, row_id, payload_json FROM industry_custom_rows
+       WHERE bucket IN ('hsp_menu', 'hsp_inv_items') AND LOWER(TRIM(company)) = LOWER(TRIM(?1)) AND COALESCE(voided, 0) = 0
+       ORDER BY bucket ASC, row_id ASC`
+    ).bind(company).all();
+  } catch (_) {
+    return null;
+  }
+  const menuBySku = new Map();
+  const menuById = new Map();
+  const items = new Map();
+  for (const r of (res.results || [])) {
+    const obj = safeParseJson(r.payload_json, null);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj.voided) continue;
+    const rowId = String(r.row_id || '');
+    if (r.bucket === 'hsp_menu') {
+      const skuK = posStockSkuKey(obj.sku || obj.id || rowId);
+      const idK = posStockSkuKey(obj.id || rowId);
+      if (skuK && !menuBySku.has(skuK)) menuBySku.set(skuK, obj);
+      if (idK && !menuById.has(idK)) menuById.set(idK, obj);
+    } else if (r.bucket === 'hsp_inv_items') {
+      if (obj.active === false) continue;
+      const k = posStockSkuKey(obj.sku || obj.code || '') || posStockSkuKey(String(obj.id || rowId).replace(/^INV-[A-Z]{3}-/i, ''));
+      if (k) items.set(k, posNormStockItem(obj, k));
+    }
+  }
+  return { menuBySku, menuById, items };
+}
+
+// Recipe-unit quantity of a stock item -> stock units of raw SKUs (explodeSku). False when a stock item is missing.
+function posExplodeSku(src, sku, recipeQty, out, depth, seen) {
+  const it = src.items.get(posStockSkuKey(sku));
+  if (!it) return false;
+  if (it.kind === 'batch' && !it.produceToStock && it.batchLines.length && depth < 4 && !seen.has(it.sku)) {
+    const yieldQ = it.batchYield > 0 ? it.batchYield : it.rps;
+    const nextSeen = new Set(seen);
+    nextSeen.add(it.sku);
+    let ok = true;
+    for (const bl of it.batchLines) {
+      if (!posExplodeSku(src, bl.sku, (bl.qty * recipeQty) / (yieldQ || 1), out, depth + 1, nextSeen)) ok = false;
+    }
+    return ok;
+  }
+  out.set(it.sku, (out.get(it.sku) || 0) + recipeQty / (it.rps || 1));
+  return true;
+}
+
+// One unit of a menu item -> stock units (explodeMenu). Null when it cannot be worked out in full.
+function posExplodeMenuUnit(src, menuSku) {
+  const raw = src.menuBySku.get(menuSku) || src.menuById.get(menuSku);
+  if (!raw) return null;
+  const m = posNormMenuStock(raw);
+  const out = new Map();
+  if (m.mode === 'non_stock') return out;
+  if (m.mode === 'direct_sku') {
+    if (!m.stockSku) return null;
+    const it = src.items.get(posStockSkuKey(m.stockSku));
+    if (!it) return null;
+    return posExplodeSku(src, m.stockSku, it.rps, out, 1, new Set()) ? out : null;
+  }
+  const linked = m.bom.filter(b => b.stockSku);
+  if (!linked.length) return null;
+  for (const b of linked) {
+    const it = src.items.get(posStockSkuKey(b.stockSku));
+    if (!it) return null;
+    const uomL = b.uom.toLowerCase();
+    let rq = b.qty;
+    if (uomL && uomL === it.stockUom.toLowerCase() && uomL !== it.recipeUom.toLowerCase()) rq *= it.rps;
+    if (!posExplodeSku(src, b.stockSku, rq, out, 1, new Set())) return null;
+  }
+  return out;
+}
+
+// One recipe unit of a modifier's stock item -> stock units. Null when a stock item is missing.
+function posExplodeModUnit(src, stockSku) {
+  const out = new Map();
+  return posExplodeSku(src, stockSku, 1, out, 1, new Set()) ? out : null;
+}
+
+// What the row already froze, plus the items it has not seen yet that can be worked out now (sorted by SKU).
+function freezePosUnits(prev, skus, explode) {
+  const bySku = (a, c) => (a[0] < c[0] ? -1 : (a[0] > c[0] ? 1 : 0));
+  const map = new Map();
+  for (const e of (Array.isArray(prev) ? prev : [])) {
+    if (!Array.isArray(e) || typeof e[0] !== 'string' || !e[0] || !Array.isArray(e[1]) || map.has(e[0]) || map.size >= POS_FROZEN_MAX_UNITS) continue;
+    map.set(e[0], e);
+  }
+  for (const k of skus) {
+    if (!k || map.has(k) || map.size >= POS_FROZEN_MAX_UNITS) continue;
+    const out = explode(k);
+    if (!out || out.size > POS_FROZEN_MAX_PARTS) continue;
+    map.set(k, [k, Array.from(out.entries()).sort(bySku).map(([s, q]) => [s, round9(q)])]);
+  }
+  return Array.from(map.values()).sort(bySku);
+}
+
 // Two tills can re-total the same day at once: one could read the day's sales, the other insert and re-total,
 // and the first then overwrite the rows with its older total. Same guard as recomputeVenueRevenue: re-total
 // until the day's sales and stock events did not change underneath, and fail (the till resends) if they never settle.
 async function mirrorPosStockDepletion(db, siteKey, day, nowIso) {
   if (!posCompanyOf(siteKey) || !/^\d{4}-\d{2}-\d{2}$/.test(String(day || ''))) return 0;
+  const src = await loadPosRecipeSources(db, posCompanyOf(siteKey));
   const fingerprint = async () => {
     const a = await db.prepare(
       `SELECT COUNT(*) AS n, COALESCE(SUM(voided), 0) AS v, COALESCE(SUM(rev), 0) AS r, COALESCE(MAX(updated_at), '') AS u
@@ -2065,13 +2229,13 @@ async function mirrorPosStockDepletion(db, siteKey, day, nowIso) {
   let changed = 0;
   for (let pass = 0; pass < 4; pass++) {
     const before = await fingerprint();
-    changed += await mirrorPosStockDepletionOnce(db, siteKey, day, nowIso);
+    changed += await mirrorPosStockDepletionOnce(db, siteKey, day, nowIso, src);
     if ((await fingerprint()) === before) return changed;
   }
   throw new Error('outlet stock depletion did not settle');
 }
 
-async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso) {
+async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso, src = null) {
   const company = posCompanyOf(siteKey);
   if (!company || !/^\d{4}-\d{2}-\d{2}$/.test(String(day || ''))) return 0;
   const byOutlet = new Map();
@@ -2145,6 +2309,8 @@ async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso) {
     const lines = b ? Array.from(b.lines.values()).sort(sortK) : [];
     const modLines = b ? Array.from(b.mods.values()).sort((a, c) => (a.kind < c.kind ? -1 : (a.kind > c.kind ? 1 : 0)) || (a.stock_sku < c.stock_sku ? -1 : (a.stock_sku > c.stock_sku ? 1 : 0))) : [];
     const outlet = b ? b.outlet : (asciiPosText(exObj.outlet, 60) || 'Gate Desk');
+    const recipeUnits = freezePosUnits(exObj.recipe_units, lines.map(l => posStockSkuKey(l.sku)), k => (src ? posExplodeMenuUnit(src, k) : null));
+    const modUnits = freezePosUnits(exObj.mod_units, modLines.map(m => posStockSkuKey(m.stock_sku)), k => (src ? posExplodeModUnit(src, k) : null));
     const body = {
       id: rowId,
       date: day,
@@ -2155,9 +2321,11 @@ async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso) {
       events_count: b ? b.eventsCount : 0,
       lines,
       mod_lines: modLines,
+      recipe_units: recipeUnits,
+      mod_units: modUnits,
       source: 'pos_till'
     };
-    const sig = o => JSON.stringify([o.outlet, o.sales_count, o.events_count, o.lines || [], o.mod_lines || []]);
+    const sig = o => JSON.stringify([o.outlet, o.sales_count, o.events_count, o.lines || [], o.mod_lines || [], o.recipe_units || [], o.mod_units || []]);
     if (ex && Number(ex.voided) === 0 && sig(exObj) === sig(body)) continue;
     const rev = (ex ? Number(ex.rev || 1) : 0) + 1;
     const payload = Object.assign({}, body, {
