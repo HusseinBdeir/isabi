@@ -57,9 +57,12 @@ import {
   MAX_STATEMENTS_PER_TENANT,
   MAX_STATEMENT_JSON_BYTES,
   MAX_STATEMENT_RAW_BYTES,
+  aggregatorStatementClaimAmount,
+  nextAggregatorClaimHistory,
   normPlatformKey,
   parseAndReconcileAggregatorStatement,
-  sanitizeSpreadsheetLabel
+  sanitizeSpreadsheetLabel,
+  validateAggregatorClaimUpdate
 } from './client_aggregators.js';
 import { proxyBillingUpstream } from './owner_billing.js';
 
@@ -918,6 +921,25 @@ async function ensureClientAuthSchema(db) {
   await db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_client_agg_stmts_scope ON client_aggregator_statements (tenant_slug, entity_key, period DESC)'
   ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_aggregator_claims (
+       tenant_slug TEXT NOT NULL,
+       statement_id TEXT NOT NULL,
+       entity_key TEXT NOT NULL,
+       status TEXT NOT NULL DEFAULT 'open_claim',
+       currency TEXT NOT NULL DEFAULT '',
+       settled_amount REAL NOT NULL DEFAULT 0,
+       credit_note_ref TEXT NOT NULL DEFAULT '',
+       note TEXT NOT NULL DEFAULT '',
+       history_json TEXT NOT NULL DEFAULT '[]',
+       updated_by TEXT NOT NULL DEFAULT '',
+       updated_at TEXT NOT NULL DEFAULT '',
+       PRIMARY KEY (tenant_slug, statement_id)
+     )`
+  ).run();
+  await db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_client_agg_claims_scope ON client_aggregator_claims (tenant_slug, entity_key, status)'
+  ).run();
   _clientAuthSchemaDbs.add(db);
 }
 
@@ -1672,6 +1694,10 @@ async function listTenantAggregatorStatements(env, tenantSlug, allowedEntities =
   const res = await env.DB.prepare(
     'SELECT id, entity_key, period, platform_key, platform_name, currency, file_name, sha256, rows_json, summary_json, uploaded_by, uploaded_at FROM client_aggregator_statements WHERE tenant_slug = ?1 ORDER BY period DESC, platform_name ASC LIMIT 240'
   ).bind(tenantSlug).all().catch(() => ({ results: [] }));
+  const claimRes = await env.DB.prepare(
+    'SELECT statement_id, entity_key, status, currency, settled_amount, credit_note_ref, note, history_json, updated_by, updated_at FROM client_aggregator_claims WHERE tenant_slug = ?1 LIMIT 500'
+  ).bind(tenantSlug).all().catch(() => ({ results: [] }));
+  const claimById = new Map((claimRes.results || []).map(c => [String(c.statement_id || ''), c]));
   return (res.results || [])
     .filter(r => allowAll || allowedSet.has(String(r.entity_key || '').trim()))
     .map(r => {
@@ -1679,8 +1705,9 @@ async function listTenantAggregatorStatements(env, tenantSlug, allowedEntities =
       let summary = {};
       try { rows = JSON.parse(String(r.rows_json || '[]')); } catch (_) { rows = []; }
       try { summary = JSON.parse(String(r.summary_json || '{}')); } catch (_) { summary = {}; }
+      const id = String(r.id || '');
       return {
-        id: String(r.id || ''),
+        id,
         entity_key: String(r.entity_key || ''),
         period: String(r.period || ''),
         platform_key: String(r.platform_key || ''),
@@ -1691,9 +1718,163 @@ async function listTenantAggregatorStatements(env, tenantSlug, allowedEntities =
         rows: Array.isArray(rows) ? rows : [],
         summary: (summary && typeof summary === 'object' && !Array.isArray(summary)) ? summary : {},
         uploadedBy: String(r.uploaded_by || ''),
-        uploadedAt: String(r.uploaded_at || '')
+        uploadedAt: String(r.uploaded_at || ''),
+        claim: publicAggregatorClaim(claimById.get(id) || null)
       };
     });
+}
+
+// Stored claim row in the JSON shape shared with server.py (null when the batch is still an Open Claim by default).
+function publicAggregatorClaim(c) {
+  if (!c) return null;
+  let history = [];
+  try { history = JSON.parse(String(c.history_json || '[]')); } catch (_) { history = []; }
+  const settled = Number(c.settled_amount || 0);
+  return {
+    statementId: String(c.statement_id || ''),
+    entityKey: String(c.entity_key || ''),
+    status: String(c.status || 'open_claim'),
+    currency: String(c.currency || ''),
+    settledAmount: Number.isFinite(settled) ? settled : 0,
+    creditNoteRef: String(c.credit_note_ref || ''),
+    note: String(c.note || ''),
+    history: Array.isArray(history) ? history : [],
+    updatedBy: String(c.updated_by || ''),
+    updatedAt: String(c.updated_at || '')
+  };
+}
+
+async function handleClientAggregatorClaim(request, env, tenantSlug, access, body, parseError, doc) {
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
+  }
+  const hasAnyScope = Array.isArray(access.allowedEntities) && access.allowedEntities.length > 0;
+  const allowAll = Array.isArray(access.allowedEntities) && access.allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(access.allowedEntities) ? access.allowedEntities : []);
+  if (!access.canWritePresets || !hasAnyScope) {
+    return jsonResponse({ ok: false, error: 'Read-only client seat cannot change aggregator claims.' }, 403);
+  }
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  const statementId = String(body.statementId || '').trim().slice(0, 200);
+  if (!statementId) {
+    return jsonResponse({ ok: false, code: 'statement_required', error: 'Statement id is required.' }, 400);
+  }
+  const target = await env.DB.prepare(
+    'SELECT id, entity_key, currency, rows_json, summary_json, sha256 FROM client_aggregator_statements WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1'
+  ).bind(statementId, tenantSlug).first();
+  if (!target) {
+    return jsonResponse({ ok: false, error: 'Aggregator statement not found.' }, 404);
+  }
+  const targetEntity = String(target.entity_key || '').trim();
+  if (!allowAll && (!targetEntity || !allowedSet.has(targetEntity))) {
+    return jsonResponse({ ok: false, error: 'Statement belongs to a restricted entity.' }, 403);
+  }
+  const currency = String(target.currency || '');
+  const currMeta = (doc && doc.currencyMeta && typeof doc.currencyMeta === 'object') ? doc.currencyMeta : {};
+  const cm = currMeta[currency] || {};
+  const decimals = (cm.decimals !== undefined && cm.decimals !== null && Number.isInteger(Number(cm.decimals))) ? Number(cm.decimals) : 2;
+  let rows = [];
+  let summary = {};
+  try { rows = JSON.parse(String(target.rows_json || '[]')); } catch (_) { rows = []; }
+  try { summary = JSON.parse(String(target.summary_json || '{}')); } catch (_) { summary = {}; }
+  const claimAmount = aggregatorStatementClaimAmount(summary, rows, decimals);
+  const valid = validateAggregatorClaimUpdate(body, { claimAmount, decimals });
+  if (!valid.ok) {
+    return jsonResponse({ ok: false, code: valid.code, error: valid.error }, valid.status || 422);
+  }
+  const v = valid.value;
+  const prev = await env.DB.prepare(
+    'SELECT status, history_json, updated_at FROM client_aggregator_claims WHERE tenant_slug = ?1 AND statement_id = ?2 LIMIT 1'
+  ).bind(tenantSlug, statementId).first().catch(() => null);
+  const prevUpdatedAt = prev ? String(prev.updated_at || '') : '';
+  const claimConflict = async () => {
+    const [statements, mappings] = await Promise.all([
+      listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
+      listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
+    ]);
+    return jsonResponse({
+      ok: false,
+      code: 'claim_conflict',
+      error: 'This claim changed since it was opened. Review the latest status and try again.',
+      statements,
+      mappings
+    }, 409);
+  };
+  // Optimistic concurrency: a caller that read the claim sends the updatedAt it saw ('' when no row existed yet)
+  if (Object.prototype.hasOwnProperty.call(body, 'expectedUpdatedAt')
+    && String(body.expectedUpdatedAt == null ? '' : body.expectedUpdatedAt) !== prevUpdatedAt) {
+    return claimConflict();
+  }
+  const nowIso = new Date().toISOString();
+  const actor = String(access.email || access.userId || '');
+  const history = nextAggregatorClaimHistory(prev ? prev.history_json : '[]', {
+    at: nowIso,
+    by: actor,
+    from: prev ? String(prev.status || 'open_claim') : 'open_claim',
+    to: v.status,
+    settledAmount: v.settledAmount,
+    creditNoteRef: v.creditNoteRef
+  });
+  // Written only while the statement version that was validated still exists (same sha256), a claim row read earlier
+  // still exists, and that row is unchanged since it was read: no orphan or resurrected row after a concurrent DELETE
+  // or replace, no lost update and no lost history entry from a concurrent claim write
+  const writeRes = await env.DB.prepare(
+    `INSERT INTO client_aggregator_claims (
+       tenant_slug, statement_id, entity_key, status, currency, settled_amount, credit_note_ref, note, history_json, updated_by, updated_at
+     )
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+     WHERE EXISTS (SELECT 1 FROM client_aggregator_statements WHERE tenant_slug = ?1 AND id = ?2 AND sha256 = ?13 AND summary_json = ?14)
+       AND (?12 = '' OR EXISTS (SELECT 1 FROM client_aggregator_claims WHERE tenant_slug = ?1 AND statement_id = ?2))
+     ON CONFLICT(tenant_slug, statement_id) DO UPDATE SET
+       entity_key = excluded.entity_key,
+       status = excluded.status,
+       currency = excluded.currency,
+       settled_amount = excluded.settled_amount,
+       credit_note_ref = excluded.credit_note_ref,
+       note = excluded.note,
+       history_json = excluded.history_json,
+       updated_by = excluded.updated_by,
+       updated_at = excluded.updated_at
+     WHERE client_aggregator_claims.updated_at = ?12`
+  ).bind(
+    tenantSlug,
+    statementId,
+    targetEntity,
+    v.status,
+    currency,
+    v.settledAmount,
+    v.creditNoteRef,
+    v.note,
+    JSON.stringify(history),
+    actor,
+    nowIso,
+    prevUpdatedAt,
+    String(target.sha256 || ''),
+    String(target.summary_json || '{}')
+  ).run();
+  if (!writeRes || !writeRes.meta || Number(writeRes.meta.changes || 0) !== 1) {
+    const still = await env.DB.prepare('SELECT 1 AS ok FROM client_aggregator_statements WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1')
+      .bind(statementId, tenantSlug).first().catch(() => null);
+    if (!still) {
+      return jsonResponse({ ok: false, error: 'Aggregator statement not found.' }, 404);
+    }
+    return claimConflict();
+  }
+  const [statements, mappings] = await Promise.all([
+    listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
+    listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
+  ]);
+  const own = statements.find(s => s.id === statementId);
+  return jsonResponse({
+    ok: true,
+    tenantSlug,
+    claimAmount,
+    claim: own ? own.claim : null,
+    statements,
+    mappings
+  });
 }
 
 async function handleClientSnapshotGet(request, env, tenantSlug, access) {
@@ -1713,7 +1894,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     ? pinVals.map(p => `${p.siteId}:${p.lat}:${p.lng}:${p.note}:${p.updatedAt}`).join(',')
     : '0';
   const aggStamp = aggregatorStatements.length
-    ? aggregatorStatements.map(s => `${s.id}:${s.sha256}:${s.uploadedAt}`).join(',')
+    ? aggregatorStatements.map(s => `${s.id}:${s.sha256}:${s.uploadedAt}:${s.claim ? `${s.claim.status}@${s.claim.updatedAt}` : ''}`).join(',')
     : '0';
   const mapStamp = aggregatorMappings.length
     ? aggregatorMappings.map(m => `${m.entityKey}:${m.mappingKey}:${m.updatedAt}`).join(',')
@@ -2219,12 +2400,15 @@ function decodeStatementBase64(rawStr) {
   }
 }
 
-async function handleClientAggregators(request, env, tenantSlug, access, rawBytes, body, parseError, url) {
+async function handleClientAggregators(request, env, tenantSlug, access, rawBytes, body, parseError, url, subAction = '') {
   const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
   if (!loaded) {
     return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
   }
   await ensureClientAuthSchema(env.DB);
+  if (subAction === 'claims') {
+    return handleClientAggregatorClaim(request, env, tenantSlug, access, body, parseError, loaded.doc);
+  }
   const hasAnyScope = Array.isArray(access.allowedEntities) && access.allowedEntities.length > 0;
   const allowAll = Array.isArray(access.allowedEntities) && access.allowedEntities.includes('*');
   const allowedSet = new Set(Array.isArray(access.allowedEntities) ? access.allowedEntities : []);
@@ -2286,7 +2470,7 @@ async function handleClientAggregators(request, env, tenantSlug, access, rawByte
       ? hashParts[0]
       : await sha256BytesHex(new TextEncoder().encode(hashParts.join('|')));
     const existingRes = await env.DB.prepare(
-      'SELECT id, file_name, sha256, uploaded_at FROM client_aggregator_statements WHERE tenant_slug = ?1'
+      'SELECT id, file_name, sha256, uploaded_at, summary_json FROM client_aggregator_statements WHERE tenant_slug = ?1'
     ).bind(tenantSlug).all().catch(() => ({ results: [] }));
     const existingById = new Map((existingRes.results || []).map(r => [String(r.id || ''), r]));
     const conflicts = (Array.isArray(parsed.batches) ? parsed.batches : [])
@@ -2363,6 +2547,23 @@ async function handleClientAggregators(request, env, tenantSlug, access, rawByte
       actor,
       nowIso
     ));
+    // A batch whose recoverable claim (minor units of its own currency) changes is a new audit: its claim restarts as
+    // Open Claim. Batches of the same upload whose claim is unchanged keep their status, settlement and history.
+    const uploadCurrMeta = (loaded.doc && loaded.doc.currencyMeta && typeof loaded.doc.currencyMeta === 'object') ? loaded.doc.currencyMeta : {};
+    parsed.batches.forEach(b => {
+      const prevRow = existingById.get(b.id);
+      if (!prevRow) return;
+      const cmB = uploadCurrMeta[b.currency] || {};
+      const decB = (cmB.decimals !== undefined && cmB.decimals !== null && Number.isInteger(Number(cmB.decimals))) ? Number(cmB.decimals) : 2;
+      let prevSummary = {};
+      try { prevSummary = JSON.parse(String(prevRow.summary_json || '{}')); } catch (_) { prevSummary = {}; }
+      const factorB = Math.pow(10, decB);
+      const prevMinor = Math.round(aggregatorStatementClaimAmount(prevSummary, [], decB) * factorB);
+      const nextMinor = Math.round(aggregatorStatementClaimAmount(b.summary, b.rows, decB) * factorB);
+      if (prevMinor !== nextMinor) {
+        stmts.push(env.DB.prepare('DELETE FROM client_aggregator_claims WHERE tenant_slug = ?1 AND statement_id = ?2').bind(tenantSlug, b.id));
+      }
+    });
     if (stmts.length) {
       await env.DB.batch(stmts);
     }
@@ -2419,7 +2620,10 @@ async function handleClientAggregators(request, env, tenantSlug, access, rawByte
       if (!allowAll) {
         return jsonResponse({ ok: false, error: 'Clearing all aggregator statements requires full workspace scope.' }, 403);
       }
-      await env.DB.prepare('DELETE FROM client_aggregator_statements WHERE tenant_slug = ?1').bind(tenantSlug).run();
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM client_aggregator_statements WHERE tenant_slug = ?1').bind(tenantSlug),
+        env.DB.prepare('DELETE FROM client_aggregator_claims WHERE tenant_slug = ?1').bind(tenantSlug)
+      ]);
       const [statements, mappings] = await Promise.all([
         listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
         listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
@@ -2439,7 +2643,10 @@ async function handleClientAggregators(request, env, tenantSlug, access, rawByte
     if (!allowAll && (!targetEntity || !allowedSet.has(targetEntity))) {
       return jsonResponse({ ok: false, error: 'Statement belongs to a restricted entity.' }, 403);
     }
-    await env.DB.prepare('DELETE FROM client_aggregator_statements WHERE id = ?1 AND tenant_slug = ?2').bind(id, tenantSlug).run();
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM client_aggregator_statements WHERE id = ?1 AND tenant_slug = ?2').bind(id, tenantSlug),
+      env.DB.prepare('DELETE FROM client_aggregator_claims WHERE statement_id = ?1 AND tenant_slug = ?2').bind(id, tenantSlug)
+    ]);
     const [statements, mappings] = await Promise.all([
       listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
       listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
@@ -3316,6 +3523,9 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
   }
   if (action === 'aggregators') {
     return handleClientAggregators(request, env, tenantSlug, access, rawBytes, body, parseError, url);
+  }
+  if (action === 'aggregators/claims') {
+    return handleClientAggregators(request, env, tenantSlug, access, rawBytes, body, parseError, url, 'claims');
   }
   if (action === 'auth/step-up') {
     return handleClientStepUp(request, env, tenantSlug, access, body, parseError);

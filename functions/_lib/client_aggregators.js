@@ -12,6 +12,12 @@ export const MAX_STATEMENT_ROWS = 5000;
 export const MAX_STATEMENTS_PER_TENANT = 240;
 export const MAX_MAPPINGS_PER_TENANT = 60;
 
+// Claims lifecycle of one statement batch, in fixed lifecycle order. No stored row means 'open_claim'.
+export const AGG_CLAIM_STATUSES = ['open_claim', 'submitted', 'credit_note_received', 'written_off'];
+export const MAX_CLAIM_HISTORY = 10;
+const MAX_CLAIM_REF_LEN = 64;
+const MAX_CLAIM_NOTE_LEN = 280;
+
 const FORMULA_ERROR_RE = /^#(REF!|DIV\/0!|VALUE!|NAME\?|N\/A|NUM!|NULL!|GETTING_DATA|SPILL!|CALC!)/i;
 
 const MONTH_MAP = {
@@ -167,6 +173,82 @@ function roundTo(val, dec) {
   const sign = n < 0 ? -1 : 1;
   const rounded = sign * Math.round((Math.abs(n) + 1e-12) * factor) / factor;
   return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+/**
+ * Recoverable claim of one stored statement batch, in the statement currency: the audited
+ * summary figure (cap overcharge + unexplained payout shortfall), else the sum of its store rows.
+ */
+export function aggregatorStatementClaimAmount(summary, rows, decimals) {
+  const dec = Number.isInteger(decimals) ? decimals : 2;
+  const s = summary && typeof summary === 'object' ? summary : {};
+  const fromSummary = Number(s.recoverableClaim);
+  if (s.recoverableClaim !== undefined && s.recoverableClaim !== null && Number.isFinite(fromSummary)) {
+    return roundTo(Math.max(0, fromSummary), dec);
+  }
+  let over = 0;
+  let short = 0;
+  (Array.isArray(rows) ? rows : []).forEach((r) => {
+    over += Number((r && r.commission_overcharge) || 0) || 0;
+    short += Number((r && r.unexplained_shortfall) || 0) || 0;
+  });
+  return roundTo(Math.max(0, roundTo(over, dec) + roundTo(short, dec)), dec);
+}
+
+/**
+ * Validates a claim status change against the batch's claim amount (statement currency).
+ * Credit Note Received needs a credit-note reference and a settled amount above zero and at most the
+ * claim plus one minor unit (partial settlement allowed). Amounts are compared in integer minor units.
+ */
+export function validateAggregatorClaimUpdate(body, { claimAmount, decimals }) {
+  const dec = Number.isInteger(decimals) ? decimals : 2;
+  const factor = Math.pow(10, dec);
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const status = typeof b.status === 'string' ? b.status.trim().toLowerCase() : '';
+  if (!AGG_CLAIM_STATUSES.includes(status)) {
+    return makeAggError(400, 'invalid_status', 'Claim status must be one of open_claim, submitted, credit_note_received or written_off.');
+  }
+  const claimMinor = Math.round(Math.max(0, Number(claimAmount) || 0) * factor);
+  if (!(claimMinor > 0)) {
+    return makeAggError(422, 'no_recoverable_claim', 'This statement carries no recoverable claim.');
+  }
+  const note = typeof b.note === 'string' ? sanitizeSpreadsheetLabel(b.note, MAX_CLAIM_NOTE_LEN) : '';
+  if (status !== 'credit_note_received') {
+    return { ok: true, value: { status, settledAmount: 0, creditNoteRef: '', note } };
+  }
+  const ref = typeof b.creditNoteRef === 'string' ? sanitizeSpreadsheetLabel(b.creditNoteRef, MAX_CLAIM_REF_LEN) : '';
+  if (!ref) {
+    return makeAggError(422, 'credit_note_ref_required', 'A credit-note reference is required when the credit note is received.');
+  }
+  const raw = b.settledAmount;
+  let n = NaN;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string' && /^[ \t\n\r\f\v]*[0-9]+(?:\.[0-9]+)?[ \t\n\r\f\v]*$/.test(raw)) {
+    n = Number(raw.trim());
+  }
+  if (!Number.isFinite(n) || n <= 0) {
+    return makeAggError(422, 'invalid_settled_amount', 'Settled amount must be a positive number.');
+  }
+  const settledMinor = Math.round(n * factor);
+  if (settledMinor <= 0) {
+    return makeAggError(422, 'invalid_settled_amount', 'Settled amount must be a positive number.');
+  }
+  if (settledMinor > claimMinor + 1) {
+    return makeAggError(422, 'settled_exceeds_claim', 'Settled amount cannot exceed the recoverable claim.');
+  }
+  // One minor unit of input tolerance (statement rounding), but the stored and logged settlement never exceeds the claim
+  const storedMinor = Math.min(settledMinor, claimMinor);
+  return { ok: true, value: { status, settledAmount: storedMinor / factor, creditNoteRef: ref, note } };
+}
+
+/** Appends one transition to a claim history, keeping the most recent MAX_CLAIM_HISTORY entries. */
+export function nextAggregatorClaimHistory(prevHistoryJson, entry) {
+  let hist = [];
+  try { hist = JSON.parse(String(prevHistoryJson || '[]')); } catch (_) { hist = []; }
+  if (!Array.isArray(hist)) hist = [];
+  hist.push(entry);
+  return hist.slice(-MAX_CLAIM_HISTORY);
 }
 
 function parseDelimitedText(text) {
