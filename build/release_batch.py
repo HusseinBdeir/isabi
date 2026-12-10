@@ -10271,6 +10271,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             release_scope=str(eff_scope.get("tier") or "full"),
             lock_secs=lock_secs,
             source="lead",
+            tier_narrowed=bool(st.get("tierNarrowed")),
         )
     lvl = SV.LEVEL_OF.get(str(batch.get("level") or ""), "")
     return end("SHIPPED", f"batch {name}{(' (' + lvl + ' release)') if lvl and shell else ''} with {len(ids)} "
@@ -11394,9 +11395,10 @@ def sweep_drill(*, wait_s: int = 0, version: str = "", say=print, sleep=time.sle
             return "NOT_SENT", (f"the THEO host service took the drill at {rec.get('sentAt')} but no device accepted the "
                                 f"push (0 of {dev_n}; {rec.get('error') or 'no detail'}).")
         if _mono() >= deadline:
-            return "WAITING", (f"no receipt from the THEO host service within {wait_s}s; the request stays for "
-                               f"{SWEEP_DRILL_MAX_AGE_S // 60} min ({req_p}). Is the service running a theo-hub that "
-                               "knows drills?")
+            return "WAITING", (f"no receipt from the THEO host service within {wait_s}s. Either the service runs a "
+                               "theo-hub that does not know drills yet, or the push went out and its receipt could not "
+                               f"be written: check the phone. The request stays for {SWEEP_DRILL_MAX_AGE_S // 60} min "
+                               f"({req_p}) and is never pushed twice.")
         sleep(2)
 
 

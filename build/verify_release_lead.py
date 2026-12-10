@@ -370,6 +370,9 @@ def main() -> int:  # noqa: PLR0915
             (st_t2, _m), _o = said(RB.lead, D)
             t5_run2 = keys(n5b)
             t5_entry = RB._find(RB.read_line(D), t5["id"]) or {}
+            sh_log = batch_log.parent / "isabi-tier-shadow.jsonl"   # beside ISABI_RELEASE_BATCH_LOG (release_tiers)
+            t5_rows = [json.loads(ln) for ln in sh_log.read_text(encoding="utf-8").splitlines() if ln.strip()] if sh_log.is_file() else []
+            t5_last = t5_rows[-1] if t5_rows else {}
         finally:
             RB._compute_batch_scope = real_scope
             fail.pop("sync", None)
@@ -386,6 +389,9 @@ def main() -> int:  # noqa: PLR0915
               and t5_ps.get("state") == "pending" and t5_entry.get("releaseTier") == "cosmetic",
               f"Phase 5: rerun under shadow to SHIPPED, the batch still owes its post-deploy sweep (tierNarrowed kept "
               f"through the rerun) ({st_t2}, {t5_ps})")
+        check(t5_last.get("source") == "lead" and t5_last.get("mode") == "shadow" and t5_last.get("tierNarrowed") is True
+              and not t5_last.get("failedGate"),
+              f"Phase 5: its shipped shadow row says it was narrowed, so the report never counts it as shadow evidence ({t5_last})")
         if t5_entry.get("id"):   # the sweep owed here is a stand-in: settle it so no later case meets a debt
             RB._set_fields(D, t5_entry["id"], {"postDeploySweep": {"state": "ok", "by": "test"}})
 

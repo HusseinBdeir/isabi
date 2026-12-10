@@ -537,6 +537,7 @@ def append_shadow_record(
     lock_secs: float | None = None,
     source: str = "lead",
     log_path: str | pathlib.Path | None = None,
+    tier_narrowed: bool = False,
 ) -> dict[str, Any]:
     """Append one shadow telemetry record to `~/.theo/isabi-tier-shadow.jsonl` and return it."""
     miss, miss_gate = evaluate_shadow_miss(plan, failed_gate=failed_gate, retry_passed=retry_passed)
@@ -564,6 +565,8 @@ def append_shadow_record(
     }
     if lock_secs is not None:
         row["lockSecs"] = round(float(lock_secs), 1)
+    if tier_narrowed:   # some step of this batch ran narrowed to its tier (lead's tierNarrowed): never shadow evidence
+        row["tierNarrowed"] = True
     try:   # telemetry only: a bad log path never stops a preflight or a lead
         p = shadow_log_path(log_path)
         p.parent.mkdir(parents=True, exist_ok=True)

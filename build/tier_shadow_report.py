@@ -97,7 +97,8 @@ def summarize_shadow_log(path: str | pathlib.Path | None = None, *, drill_receip
     tiers: dict[str, dict] = {}
     for t in RS.NARROW_TIERS:
         mine = [b for b in evidence if str(b.get("releaseTier") or "shared") == t]
-        shadow_n = sum(1 for b in mine if str(b.get("mode") or "shadow") != "on")
+        # A run lead narrowed at some step (then finished under shadow) did not run every check: no shadow evidence.
+        shadow_n = sum(1 for b in mine if str(b.get("mode") or "shadow") != "on" and not b.get("tierNarrowed"))
         live_rows = [b for b in mine if str(b.get("mode") or "") == "on"]
         lock_secs = [float(b["lockSecs"]) for b in live_rows if isinstance(b.get("lockSecs"), (int, float))]
         t_misses = sum(1 for m in misses if str(m.get("releaseTier") or "") == t)

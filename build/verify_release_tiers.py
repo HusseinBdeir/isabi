@@ -955,7 +955,8 @@ def main() -> int:
         with rep_p.open("a", encoding="utf-8") as fh:
             for extra_row in (_row(30, "cosmetic", "on", lockSecs=600.0), _row(31, "cosmetic", "on", lockSecs=420.0),
                               _row(32, "cosmetic", "on", releaseScope="scoped", lockSecs=60.0),
-                              _row(33, "cosmetic", "on", failedGate="isabi-app/build/verify_x.mjs", lockSecs=30.0)):
+                              _row(33, "cosmetic", "on", failedGate="isabi-app/build/verify_x.mjs", lockSecs=30.0),
+                              _row(34, "cosmetic", "shadow", tierNarrowed=True)):   # narrowed, then rerun under shadow
                 fh.write(json.dumps(extra_row) + "\n")
         r_live = TSR.summarize_shadow_log(rep_p, drill_receipt=drill_p)
         t_live = TSR.format_report(r_live)
@@ -986,7 +987,7 @@ def main() -> int:
           and "Live by this checkout's setting: Cosmetic" in t_live
           and "No tier is ready to switch on yet." in t_live and not re.search("[—→]", t_live),
           "4c.9 a live tier's full shipped batches count apart with their median lock time (scoped and failed ones not); "
-          "nothing new to switch on")
+          "a batch narrowed at some step and finished under shadow is no shadow evidence; nothing new to switch on")
     check(TSR.POST_SWEEP_DIR_ENV == RB.POST_SWEEP_DIR_ENV and TSR.DRILL_RECEIPT_FILE == RB.SWEEP_DRILL_RECEIPT_FILE,
           "4c.10 the report reads the drill receipt where release_batch.py sweep-drill waits for it")
 
