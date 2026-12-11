@@ -2965,15 +2965,21 @@ def main() -> int:  # noqa: PLR0915
         git(seed, "push", "-q", "origin", "HEAD:main")
         bf_seen: dict[str, dict] = {}
         bf_clean = {"v": True}
+        BF_GATE, SYNC_GATE = "isabi-app/build/verify_typo_hygiene_unit.mjs", "isabi/build/verify_y.py"
 
         def bf_spy(unit, log, env, cwd):
             k = unit["key"]
             if k in (RB.BROWSER_FREE_KEY, "sync"):
-                bf_seen[k] = {"out": env.get(RB.GATE_PASSES_OUT_ENV), "in": env.get(RB.GATE_PASSES_IN_ENV),
+                in_p = env.get(RB.GATE_PASSES_IN_ENV)
+                in_doc = json.loads(pathlib.Path(in_p).read_text(encoding="utf-8")) if in_p and pathlib.Path(in_p).is_file() else {}
+                bf_seen[k] = {"out": env.get(RB.GATE_PASSES_OUT_ENV), "in": in_p, "in_gates": sorted((in_doc.get("gates") or {}).keys()),
                               "src": (unit.get("env") or {}).get("ISABI_APP_SRC"), "cwd": str(unit.get("cwd"))}
-            if k == RB.BROWSER_FREE_KEY and env.get(RB.GATE_PASSES_OUT_ENV):
+            if env.get(RB.GATE_PASSES_OUT_ENV) and k in (RB.BROWSER_FREE_KEY, "sync"):
+                # as sync_app.py: each gate this run passed, at the time it passed (the browser-free run: one unit gate;
+                # the sync: one gate it ran itself)
                 pathlib.Path(env[RB.GATE_PASSES_OUT_ENV]).write_text(json.dumps(
-                    {"v": 1, "clean": bf_clean["v"], "gates": {"isabi-app/build/verify_typo_hygiene_unit.mjs": {"at": "2026-12-08T00:00:00Z", "secs": 2.1}}}),
+                    {"v": 1, "clean": bf_clean["v"] if k == RB.BROWSER_FREE_KEY else True,
+                     "gates": {(BF_GATE if k == RB.BROWSER_FREE_KEY else SYNC_GATE): {"at": RL._iso(RL._now()), "secs": 2.1}}}),
                     encoding="utf-8")
             return fake_exec(unit, log, env, cwd)
 
@@ -3014,12 +3020,102 @@ def main() -> int:  # noqa: PLR0915
             out_f = (bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out")
             in_f = (bf_seen.get("sync") or {}).get("in")
             check(st_bff == "PASSED" and keys(n_bff)[2] == RB.BROWSER_FREE_KEY and keys(n_bff)[-1] == "sync"
-                  and bool(out_f) and in_f == out_f,
-                  f"14f at the full level the sync step is told the browser-free gates already passed on these same trees [{keys(n_bff)} out={out_f} in={in_f}]")
+                  and bool(out_f) and bool(in_f) and (bf_seen.get("sync") or {}).get("in_gates") == [BF_GATE],
+                  f"14f at the full level the sync step is told the browser-free gates already passed on these same trees [{keys(n_bff)} out={out_f} in={in_f} {bf_seen.get('sync')}]")
             kept_bff = kept_steps(sha_bff)
             check(RB.BROWSER_FREE_KEY in kept_bff and "sync" not in kept_bff,
                   f"14f a sync that was told of those passes is not kept as a whole-step pass (dated now it would stretch their age) [{sorted(kept_bff)}]")
+            # 14g. the full preflight's release-gate passes are kept (owner 2026-12-11, "keep the full preflight's
+            # release-check pass"): until then a sync told of the browser-free passes was kept neither whole nor gate by
+            # gate, so lead ran every release gate again for a batch of that one change on the very trees the preflight
+            # had checked (10 of 46 shipped batches, 30 to 70 min each under the lock).
+            tk_bff = json.loads(RB._ticket_path({"app": {"sha": sha_bff}}).read_text(encoding="utf-8")).get("key") or ""
+            kept_g = RB._fresh_gate_passes(RB._read_json_file(RB._gate_passes_path(tk_bff))) if tk_bff else {}
+            check(sorted(kept_g) == sorted([BF_GATE, SYNC_GATE]) and not pathlib.Path(in_f or "x").exists()
+                  and not pathlib.Path(out_f or "x").exists(),
+                  f"14g a full preflight keeps each gate that passed, the browser-free ones and the sync's own, in the store "
+                  f"lead reads for these trees; its hand-off files are gone [{sorted(kept_g)}]")
             bf_seen.clear()
+            bf_keep = quiet(RB.join, S[0], holder="session 1", summary="bf_full change", app_branch="wt/bf_full")
+            n_bfk, l_bfk = len(calls), log_len()
+            tick()
+            (st_bfk, _m), _o = said(RB.lead, D, holder="driver")
+            bfk_keys = keys(n_bfk)
+            bfk_row = next((json.loads(ln) for ln in reversed(log_lines()[l_bfk:]) if ln.strip() and not json.loads(ln).get("event")), {})
+            check(st_bfk == "SHIPPED" and V.entry(S[0], bf_keep["id"]).get("state") == "shipped"
+                  and not [k for k in bfk_keys if k.startswith("main:")] and bfk_keys.count("sync") == 1
+                  and (bf_seen.get("sync") or {}).get("in") == str(RB._gate_passes_path(tk_bff))
+                  and (bf_seen.get("sync") or {}).get("in_gates") == sorted([BF_GATE, SYNC_GATE])
+                  and bfk_row.get("keptGates") == 2,
+                  f"14g lead of a batch of that one change on that same main tells its sync every gate the preflight passed "
+                  f"(not run again), and runs no main suite [{st_bfk} {bfk_keys} {bf_seen.get('sync')} kept={bfk_row.get('keptGates')}]")
+            bf_seen.clear()
+            # a gate pass older than a failed preflight of these same commits (ticketVoid) is not offered to the next
+            # preflight's sync, as load_have does for whole steps
+            fake_key = "f" * 40
+            t_old, t_new = RL._now() - dt.timedelta(minutes=30), RL._now() - dt.timedelta(minutes=5)
+            RB._write_json_atomic(RB._gate_passes_path(fake_key), {"v": 1, "key": fake_key, "gates": {
+                BF_GATE: {"at": RL._iso(t_old), "secs": 1.0}, SYNC_GATE: {"at": RL._iso(t_new), "secs": 1.0}}})
+            offer = tmp / "offer-in.json"
+            n_all = RB._offer_gate_passes(fake_key, offer)
+            all_g = sorted((json.loads(offer.read_text(encoding="utf-8")).get("gates") or {}).keys()) if offer.is_file() else []
+            n_cut = RB._offer_gate_passes(fake_key, offer, after=RL._now() - dt.timedelta(minutes=10))
+            cut_g = sorted((json.loads(offer.read_text(encoding="utf-8")).get("gates") or {}).keys()) if offer.is_file() else []
+            store_after_cut = sorted(RB._fresh_gate_passes(RB._read_json_file(RB._gate_passes_path(fake_key))))
+            n_none = RB._offer_gate_passes(fake_key, offer, after=RL._now())
+            n_nokey = RB._offer_gate_passes("", offer)
+            check(n_all == 2 and all_g == sorted([BF_GATE, SYNC_GATE]) and n_cut == 1 and cut_g == [SYNC_GATE]
+                  and n_none == 0 and n_nokey == 0 and not offer.exists(),
+                  f"14g a preflight's sync is offered only gate passes newer than a failed preflight of these commits; none "
+                  f"left, no file [{n_all} {all_g} {n_cut} {cut_g} {n_none} {n_nokey}]")
+            check(store_after_cut == [SYNC_GATE],
+                  f"14g and those older passes leave the store, which lead reads with no such cut [{store_after_cut}]")
+            RB._gate_passes_path(fake_key).unlink(missing_ok=True)
+            # ...through preflight itself: P1 passes, the change joins with its ticket, P2 fails its sync (ticketVoid on
+            # the entry), P3's sync is offered only what passed after that: its own browser-free gate, not P1's sync gate
+            saved_tk_v = os.environ.get(RB.TICKETS_ENV)
+            os.environ[RB.TICKETS_ENV] = "on"
+            try:
+                V.feature(apps[0], "wt/bf_void", {"js/bf_void.js": "bf_void\n"})
+                tick()
+                st_v1, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_void change", app_branch="wt/bf_void", full=True)
+                e_void = quiet(RB.join, S[0], holder="session 1", summary="bf_void change", app_branch="wt/bf_void")
+                tick()
+
+                def sync_fails(unit, log, env, cwd):
+                    if unit["key"] == "sync":
+                        log.write_text("ERROR: release gate isabi/build/verify_y.py failed (exit 1) in sync_app.py!\n", encoding="utf-8")
+                        return 1
+                    return bf_spy(unit, log, env, cwd)
+
+                RB._lead_exec = sync_fails
+                st_v2, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_void change", app_branch="wt/bf_void", full=True)
+                RB._lead_exec = bf_spy
+                void_mark = V.entry(S[0], e_void["id"]).get("ticketVoid") or {}
+                tick()
+                bf_seen.clear()
+                st_v3, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_void change", app_branch="wt/bf_void", full=True)
+                v3_in = (bf_seen.get("sync") or {}).get("in_gates")
+                check(st_v1 == "PASSED" and st_v2 == "FAILED" and bool(void_mark) and st_v3 == "PASSED" and v3_in == [BF_GATE],
+                      f"14g a preflight after a failed one of the same commits offers its sync no gate pass from before that "
+                      f"failure [{st_v1} {st_v2} void={bool(void_mark)} {st_v3} in={v3_in}]")
+                quiet(RB.leave, S[0], e_void["id"])
+            finally:
+                RB._lead_exec = bf_spy
+                if saved_tk_v is None:
+                    os.environ.pop(RB.TICKETS_ENV, None)
+                else:
+                    os.environ[RB.TICKETS_ENV] = saved_tk_v
+                bf_seen.clear()
+            # need_clean: a run that ended but did not vouch for its trees at every pass adds nothing
+            nc_file = tmp / "nc-out.json"
+            tk_now, trees_now = RB._trees_key(S[0], apps[0])
+            nc_file.write_text(json.dumps({"v": 1, "clean": False, "gates": {BF_GATE: {"at": RL._iso(RL._now()), "secs": 1.0}}}), encoding="utf-8")
+            n_nc = RB._merge_gate_passes(S[0], apps[0], tk_now, trees_now, nc_file, need_clean=True)
+            nc_file.write_text(json.dumps({"v": 1, "clean": True, "gates": {BF_GATE: {"at": RL._iso(RL._now()), "secs": 1.0}}}), encoding="utf-8")
+            n_c = RB._merge_gate_passes(S[0], apps[0], tk_now, trees_now, nc_file, need_clean=True)
+            check(n_nc == 0 and n_c == 1 and not nc_file.exists(),
+                  f"14g need_clean: passes a run did not vouch for are not kept; vouched for, they are [{n_nc} {n_c} key={bool(tk_now)}]")
             bf_clean["v"] = False
             sha_bfd = V.feature(apps[0], "wt/bf_dirty", {"js/bf_dirty.js": "bf_dirty\n"})
             tick()

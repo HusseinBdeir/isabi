@@ -5823,6 +5823,11 @@ def _keep_pass(cwd: Path, app: Path, key: str, trees: dict, unit_key: str, *, se
 # sync run again on the same trees (after a gate failed, after a PC stop, after a lock ran out) then runs only what
 # has not passed there yet. sync_app.py writes this run's passes to a file of its own; they are added to the store
 # here only once the trees have been read again and are still the same.
+# A full preflight keeps them in the same store (owner 2026-12-11, "keep the full preflight's release-check pass"):
+# its browser-free gates and its sync step's gates, each as it passed. Until then it kept no gate, and its sync was not
+# kept as a whole-step pass either once the browser-free gates were handed to it, so lead ran every release gate again
+# for a batch of that one change on the very trees the preflight had checked (10 of 46 shipped batches, 2026-12-04 to
+# 12-10, 30 to 70 min each under the lock).
 GATE_PASSES_IN_ENV = "ISABI_SYNC_GATE_PASSES_IN"
 GATE_PASSES_OUT_ENV = "ISABI_SYNC_GATE_PASSES_OUT"
 GATE_PASSES_V = 1
@@ -5851,16 +5856,18 @@ def _fresh_gate_passes(doc: dict) -> dict[str, dict]:
     return out
 
 
-def _merge_gate_passes(cwd: Path, app: Path, key: str, trees: dict, new_file: Path, *, left_over: bool = False) -> int:
+def _merge_gate_passes(cwd: Path, app: Path, key: str, trees: dict, new_file: Path, *, left_over: bool = False,
+                       need_clean: bool = False) -> int:
     """Add the gate passes a sync_app.py run wrote in `new_file` to what is kept for these trees; `new_file` is
     removed either way. Nothing is added when the trees are no longer the ones the key names (a gate wrote into them,
     or they hold changes): what ran after that ran on other contents. `left_over`: the file is from a sync that was
     killed, so nobody read the trees when it ended; it is taken only if sync_app.py itself found both trees
-    untouched at every pass it wrote ("clean": true). Returns how many were added. Never raises."""
+    untouched at every pass it wrote ("clean": true). `need_clean`: that same test for a run that ended (a preflight's
+    browser-free gates, as before they were kept). Returns how many were added. Never raises."""
     try:
         try:
             doc = _read_json_file(new_file)
-            new = _fresh_gate_passes(doc) if (not left_over or doc.get("clean") is True) else {}
+            new = _fresh_gate_passes(doc) if (not (left_over or need_clean) or doc.get("clean") is True) else {}
         except (TypeError, ValueError, OverflowError):
             new = {}
     finally:
@@ -5888,6 +5895,40 @@ def _kept_gate_count(key: str) -> int:
         return len(_fresh_gate_passes(_read_json_file(_gate_passes_path(key)))) if key else 0
     except (OSError, TypeError, ValueError, OverflowError):
         return 0
+
+
+def _offer_gate_passes(key: str, out: Path, *, after: dt.datetime | None = None) -> int:
+    """For a preflight's sync step: write to `out`, in the shape sync_app.py reads (GATE_PASSES_IN_ENV), the gate
+    passes kept for these trees that are still fresh and, with `after` (a failed preflight of these same commits,
+    _void_at), newer than it: as load_have does for whole steps, passes from before that failure do not answer it.
+    Those leave the store too: lead reads it with no such cut, and a gate this preflight does not run itself (set
+    aside here for now) would otherwise still be skipped for a batch on one of them. Returns how many; `out` is
+    removed when there are none. Never raises."""
+    try:
+        out.unlink(missing_ok=True)
+        path = _gate_passes_path(key) if key else None
+        doc = _read_json_file(path) if path is not None else {}
+        have = _fresh_gate_passes(doc)
+        if after is not None and have:
+            cut = after if after.tzinfo is not None else after.replace(tzinfo=dt.timezone.utc)
+            kept: dict[str, dict] = {}
+            for k, v in have.items():
+                at = RL._parse_iso(str(v.get("at") or ""))
+                if at is None:
+                    continue
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=dt.timezone.utc)
+                if at > cut:
+                    kept[k] = v
+            if len(kept) < len(have) and path is not None:
+                _write_json_atomic(path, {"v": GATE_PASSES_V, "key": key, "trees": doc.get("trees") or {}, "gates": kept})
+            have = kept
+        if not have:
+            return 0
+        _write_json_atomic(out, {"v": GATE_PASSES_V, "key": key, "gates": have})
+    except (OSError, TypeError, ValueError, OverflowError):
+        return 0
+    return len(have)
 
 
 def _read_sync_kept(path: Path) -> int:
@@ -6872,7 +6913,6 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         bf_unit = _browser_free_unit(wt_site, wt_app)
         if bf_unit is not None:   # the last static check: seconds-fast ones answer first
             units.insert(max((n + 1 for n, u in enumerate(units) if u["step"] == "static"), default=0), bf_unit)
-        bf_passes: Path | None = None   # its gate passes, handed to the sync step when the trees are still the same
         tkey, trees = _trees_key(wt_site, wt_app)
 
         def load_have() -> dict[str, dict]:
@@ -7040,11 +7080,13 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 return "FAILED", f"{label}: {exc}"
             unit_env, notes_file = env, None
             bf_out: Path | None = None
-            sync_handed = False   # the sync was told of the browser-free gates' passes
-            # Only when they can be handed on (full level, passes on, the sync not already kept): each pass written
-            # costs sync_app.py two git reads of both trees.
-            if (key == BROWSER_FREE_KEY and level == "full" and _passes_on() and "sync" not in have
-                    and any(u["key"] == "sync" for u in units)):
+            sync_gates_out: Path | None = None   # the sync's own gate passes, kept for these trees once it ends
+            sync_gates_in: Path | None = None    # the gate passes it was told of (a copy, removed once it ends)
+            sync_handed = 0   # how many kept gate passes the sync was told of
+            # Kept gate by gate only at the full level, with passes on and trees that have a key (each pass written costs
+            # sync_app.py two git reads of both trees): the store lead reads for a batch of this one change.
+            keep_gates = level == "full" and _passes_on() and bool(tkey) and any(u["key"] == "sync" for u in units)
+            if key == BROWSER_FREE_KEY and keep_gates and "sync" not in have:
                 bf_out = logs / f"{tag}-{i:02d}-browser-free-passes.json"
                 bf_out.unlink(missing_ok=True)
                 unit_env = {**env, GATE_PASSES_OUT_ENV: str(bf_out)}
@@ -7058,13 +7100,23 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                     tp_file = logs / f"{tag}-{i:02d}-tier-plan.json"
                     _write_json_atomic(tp_file, unit["tier_plan"])
                     run_unit = {**unit, "argv": [*unit["argv"], "--tier-plan", str(tp_file)]}
-                # The browser-free gates passed on these same trees: not run again. The trees are read once more here,
-                # as lead does: a suite since then may have written into them.
-                # Full level only (the scoped sync runs its own short list and keeps its scoped pass).
-                if (bf_passes is not None and level == "full" and _passes_on() and tkey
-                        and _trees_key(wt_site, wt_app)[0] == tkey):
-                    unit_env[GATE_PASSES_IN_ENV] = str(bf_passes)
-                    sync_handed = True
+                # The trees are read once more here, as lead does: a suite since then may have written into them, and
+                # then nothing is kept or offered (what ran after that ran on other contents).
+                if keep_gates and _trees_key(wt_site, wt_app)[0] == tkey:
+                    # Named after these commits and the trees, as lead's after the trees: a file left by a sync of this
+                    # preflight that was killed (a PC stop) is then known to be theirs, and is taken in first, only if
+                    # sync_app.py found the trees clean at every pass. The commits too: two preflights from one worktree
+                    # (an amended message) can merge to the same trees, and each takes in only its own file.
+                    sync_gates_out = logs / f"sync-gate-passes-{slug}-{tkey[:16]}.json"
+                    _merge_gate_passes(wt_site, wt_app, tkey, trees, sync_gates_out, left_over=True)
+                    unit_env[GATE_PASSES_OUT_ENV] = str(sync_gates_out)
+                    # Gates that passed on these same trees (the browser-free gates just now, or a sync run again after
+                    # battery) are not run again.
+                    sync_gates_in = logs / f"{tag}-{i:02d}-sync-gate-passes-in.json"
+                    void_cut = _void_at(cwd, parts) if _kept_gate_count(tkey) else None
+                    sync_handed = _offer_gate_passes(tkey, sync_gates_in, after=void_cut)
+                    if sync_handed:
+                        unit_env[GATE_PASSES_IN_ENV] = str(sync_gates_in)
             t0, tries, rc = time.monotonic(), 1, 0
             on_bat = False
             try:
@@ -7080,9 +7132,16 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 if tp_file is not None:
                     tp_file.unlink(missing_ok=True)
             secs = round(time.monotonic() - t0, 1)
-            if key == "sync" and bf_passes is not None:
-                bf_passes.unlink(missing_ok=True)
-                bf_passes = None   # a sync run again (after battery) is told of nothing: the file is gone
+            s_kept = _read_sync_kept(notes_file) if notes_file is not None else 0
+            if sync_gates_out is not None:
+                # As lead: whether the step passed or stopped, what did pass is kept, if the trees are still the same.
+                # A sync run again (after battery, or a later preflight of these commits) then skips those gates.
+                _merge_gate_passes(wt_site, wt_app, tkey, trees, sync_gates_out)
+            if sync_gates_in is not None:
+                try:   # a copy only; one still held open (a scanner) is left behind, never a reason to stop here
+                    sync_gates_in.unlink(missing_ok=True)
+                except OSError:
+                    pass
             uq = round(float(unit.get("_queued_secs") or 0.0), 1)
             if uq >= 1.0:
                 ug = _unit_failed_gate(unit)[0] or key
@@ -7109,9 +7168,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             say(f"[preflight] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''})")
             ran.append(key)
             if bf_out is not None:
-                # Handed on only when sync_app.py found both trees untouched at every pass and they still read the same.
-                if _read_json_file(bf_out).get("clean") is True and tkey and _trees_key(wt_site, wt_app)[0] == tkey:
-                    bf_passes = bf_out
+                # Kept for these trees (the sync step below is told of them, and so is lead's for a batch of this one
+                # change) only when sync_app.py found both trees untouched at every pass and they still read the same.
+                _merge_gate_passes(wt_site, wt_app, tkey, trees, bf_out, need_clean=True)
             s_notes = _read_sync_notes(notes_file) if notes_file is not None else {}
             s_extra = _read_sync_extra(notes_file) if notes_file is not None else {}
             left_out = s_notes.get("setAsideGates") or []
@@ -7123,11 +7182,14 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             if left_out:
                 say(f"[preflight] not run, set aside while they fail on main: {', '.join(left_out)} (so this pass of "
                     "sync_app.py is not kept for a batch to reuse)")
-            elif sync_handed:
+            elif sync_handed or s_kept:
                 # As lead: a sync that left kept gates out is not a pass of the whole step (a pass dated now would
-                # stretch the age of gates that passed earlier in this preflight). The ticket is not affected.
-                say("[preflight] note: this pass of sync_app.py is not kept for a batch to reuse: the browser-free gates "
-                    "in it passed earlier in this preflight")
+                # stretch the age of gates that passed earlier). Its gates are kept one by one instead, each dated when
+                # it passed, for a batch of this one change to reuse. The ticket is not affected.
+                n_kept = _kept_gate_count(tkey)
+                say(f"[preflight] {n_kept} gate pass{'es' if n_kept != 1 else ''} of sync_app.py kept for these trees, "
+                    "each as it passed, for a batch of this one change to reuse (not the whole step: "
+                    f"{s_kept or sync_handed} of its gates passed earlier on these same trees)")
             elif _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, pass_key, secs=secs, by=holder):
                 say(f"[preflight] note: {label} passed, but this pass is not kept for a batch to reuse (the trees are not "
                     "as they were when it started: a check wrote into them; or a gate is set aside on this PC)")
