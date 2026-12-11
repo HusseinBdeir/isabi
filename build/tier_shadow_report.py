@@ -104,7 +104,10 @@ def drill_row(receipt: dict | None, *, pc: str) -> dict | None:
 
 
 def _is_drill(r: dict) -> bool:
-    return str(r.get("source") or "") == DRILL_SOURCE
+    """A drill row as drill_row writes it: never one that carries a miss, and only with a drill's key (red-team round 1:
+    any other row marked drill stays a row, so a miss on it still counts)."""
+    return (str(r.get("source") or "") == DRILL_SOURCE and not r.get("tierMiss")
+            and bool(DRILL_KEY_RE.match(str(r.get("drillKey") or ""))))
 
 
 def fleet_drills(drill_rows: list[dict], me: str) -> tuple[dict | None, list[dict]]:
@@ -118,7 +121,9 @@ def fleet_drills(drill_rows: list[dict], me: str) -> tuple[dict | None, list[dic
         cur = newest.get(pc)
         if cur is None or k > (str(cur.get("at") or ""), str(cur.get("drillKey") or "")):
             newest[pc] = r
-    per_pc = sorted(({"pc": pc, "ok": max(0, _as_int(r.get("ok"))), "devices": max(0, _as_int(r.get("devices"))),
+    # A phone count above the devices pushed to is no more than those devices.
+    per_pc = sorted(({"pc": pc, "ok": min(max(0, _as_int(r.get("ok"))), max(0, _as_int(r.get("devices")))),
+                      "devices": max(0, _as_int(r.get("devices"))),
                       "sentAt": str(r.get("at") or ""), "key": str(r.get("drillKey") or ""), "own": pc == me,
                       "id": str(r.get("id") or "")} for pc, r in newest.items()),
                     key=lambda d: (d["sentAt"], d["key"]), reverse=True)
@@ -303,8 +308,8 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
         raise ValueError(f"the release room holds more than {FLEET_MAX_PAGES} pages of rows")
 
     mine_all = [RT.fleet_row(row, pc=pc, n=n, line=line) for n, line, row in local if RT.fleet_wanted(row)]
-    if drill:   # this PC's drill receipt: its newest row, so the word's "newest" names it once it is the last thing new
-        mine_all.append(drill)
+    if drill:   # this PC's drill receipt, sent with its rows; ahead of them, so the word's "newest" stays its log's last
+        mine_all.insert(0, drill)   # row (a drill sent once, then trimmed by the room, never reads as a missing newest)
     problems: list[str] = []
     try:
         pull()
@@ -373,10 +378,11 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
                 held.append(_held("newer", ppc, newest_at.get(ppc, "")))
             elif state == "unsent":
                 problems.append(f"{ppc} has {_as_int(p.get('unsent'))} rows not in the release room yet")
-                held.append(_held("unsent", ppc, said_at, _as_int(p.get("unsent"))))
+                # No time: that PC's word moves on with each of its runs, and the card must not change with it.
+                held.append(_held("unsent", ppc, n=_as_int(p.get("unsent"))))
             elif state == "behind":
                 problems.append(f"{ppc}'s newest row is not in the release room")
-                held.append(_held("behind", ppc, said_at))
+                held.append(_held("behind", ppc))
         # A PC whose rows are here but which never said a word (it has no THEO service running the report): its rows may
         # not all be here. One whose newest row is 14 days old counts as retired.
         for rp, at in sorted((k, v) for k, v in newest_at.items() if k not in said):
@@ -439,8 +445,11 @@ def summarize_shadow_log(
 
     fleet_info: dict = {"mode": fleet_mode, "checked": fleet_mode != "room", "unsent": 0, "error": "", "thisPc": me,
                         "reports": [], "held": []}
-    # This PC's drill receipt, as the row the room holds for it (every PC counts the newest one a phone took).
+    # This PC's drill receipt, as the row the room holds for it (every PC counts the newest one a phone took). Only the
+    # receipt release_batch.py sweep-drill waits for goes to the room (red-team round 1, High: a file named with
+    # --drill-receipt on the live log would count on every PC); a named one counts in this run's answer only, as before.
     my_drill = drill_row(phone_drill_receipt(drill_receipt), pc=me)
+    send_drill = my_drill if (drill_receipt is None or (fleet is not None and fleet is not False)) else None
     # Every row once, keyed by its id: the room's copies, then this log's own (the same rows of this PC, and the rows
     # the room is not sent), less any the owner withdrew in the room.
     by_id: dict[str, dict] = {}
@@ -457,7 +466,7 @@ def summarize_shadow_log(
                                              key=lambda w: str(w.get("at") or ""), reverse=True)[:10]
         else:
             fleet_rows, withdrawn, got = sync_fleet(local, room=room, pc=me, cache_path=fleet_cache_path(fleet_cache),
-                                                    drill=my_drill)
+                                                    drill=send_drill)
             fleet_info.update(got)
             by_id.update({r["id"]: r for r in fleet_rows})
     elif live_log:   # --local or ISABI_TIER_FLEET=off on the live log: one PC's count, offered nowhere
@@ -596,10 +605,13 @@ def format_report(rep: dict) -> str:
     def on_pc(x: dict) -> str:
         return f" on {x['pc']}" if x.get("pc") and (many or not x.get("own", True)) else ""
 
+    def row_id(x: dict) -> str:   # for --withdraw, on the owner's word that a drill did not reach the phone
+        return f" [{x['id']}]" if x.get("id") else ""
+
     if d and d["ok"] > 0:
-        lines.append(f"  Phone notice drill: pushed to {d['ok']} of {d['devices']} THEO device(s) at {d['sentAt']}{on_pc(d)}")
+        lines.append(f"  Phone notice drill: pushed to {d['ok']} of {d['devices']} THEO device(s) at {d['sentAt']}{on_pc(d)}{row_id(d)}")
     elif d:
-        lines.append(f"  Phone notice drill: no device took it ({d['sentAt']}{on_pc(d)}); run it again: python build/release_batch.py sweep-drill")
+        lines.append(f"  Phone notice drill: no device took it ({d['sentAt']}{on_pc(d)}); run it again: python build/release_batch.py sweep-drill{row_id(d)}")
     elif fleet_room:
         lines.append("  Phone notice drill: not run on any PC yet (python build/release_batch.py sweep-drill)")
     else:
@@ -609,7 +621,7 @@ def format_report(rep: dict) -> str:
         if d and x.get("id") and x.get("id") == d.get("id"):
             continue
         if x["ok"] == 0:
-            lines.append(f"    {x['pc']}'s newest drill reached no device ({x['sentAt']}); run it again there")
+            lines.append(f"    {x['pc']}'s newest drill reached no device ({x['sentAt']}); run it again there{row_id(x)}")
     names = ", ".join(rep["tiers"][t]["name"] for t in rep["readyTiers"] if not rep["tiers"][t]["live"])
     if rep["switchSetting"]:
         lines.append(f"  Ready to switch on with the owner's yes: {names} "

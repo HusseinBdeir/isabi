@@ -1586,9 +1586,10 @@ def main() -> int:
         check(e_b1["distinctBatches"] == 16 and e_b1["totalRows"] == 16 and e_b1["missCount"] == 0
               and e_b1["evidenceBatches"] == 16 and e_b1["fleet"]["newestAt"] == "2026-12-11T04:00:00Z"
               and [(d["pc"], d["batches"]) for d in e_b1["fleet"]["pcs"]] == [("PcA", 15), ("PcB", 1)]
-              and room_e.pcs["PcA"]["newest"] == d_e1[0]["id"] and e_b1["fleet"]["checked"],
-              "4e.2 a drill row is no batch, no row of the log and no miss, and dates nothing; it is the newest row its PC's "
-              "word names, so another PC checks the room holds it")
+              and room_e.pcs["PcA"]["newest"] == TSR.RT.fleet_row_id(log_ea.read_text(encoding="utf-8").splitlines()[-1])
+              and room_e.pcs["PcA"]["unsent"] == 0 and e_b1["fleet"]["checked"],
+              "4e.2 a drill row is no batch, no row of the log and no miss, and dates nothing; it goes with its PC's rows "
+              "(counted in its word's unsent), while the word's newest stays its log's last row")
         _receipt(rec_b, "20261211T100000Z-bbbbbb", "2026-12-11T10:00:05Z", 0, devices=1)
         e_b2 = rep_e(log_eb, cache_eb, "PcB", rec_b)
         e_a2e = rep_e(log_ea, cache_ea, "PcA", rec_a)
@@ -1626,6 +1627,69 @@ def main() -> int:
               and TSR.drill_row({"key": "isabi-rel-sweep-0123456789ab", "ok": 1}, pc="PcA") is None
               and TSR.drill_row(None, pc="PcA") is None and len(json.dumps(dr1).encode("utf-8")) < 4096,
               "4e.6 a drill row's id is its receipt's (key and send time, never the PC's name); only a drill key makes one")
+
+        # Red-team round 1 (High): only the receipt sweep-drill waits for reaches the room. A file named with
+        # --drill-receipt on the live log counts in that run's answer only, never on another PC.
+        room_n = FakeRoom(room_id="room-n")
+        live_n = e_dir / "live-n.jsonl"
+        _write_log(live_n, [_frow(240, "shared", "2026-12-11T05:00:00Z")])
+        sweep_dir = e_dir / "sweep"
+        sweep_dir.mkdir(parents=True, exist_ok=True)
+        _receipt(sweep_dir / TSR.DRILL_RECEIPT_FILE, "20261211T120000Z-dddddd", "2026-12-11T12:00:05Z", 1, devices=1)
+        named = e_dir / "named-receipt.json"
+        _receipt(named, "20261211T080000Z-eeeeee", "2026-12-11T08:00:05Z", 2)
+
+        class _RoomN:
+            @staticmethod
+            def available() -> bool:
+                return True
+
+            def __new__(cls, *a, **k):
+                return room_n
+
+        saved_room_cls, saved_live = TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG
+        saved_sweep = os.environ.get(TSR.POST_SWEEP_DIR_ENV)
+        saved_backend = os.environ.pop("ISABI_RELEASE_BACKEND", None)
+        try:
+            TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG = _RoomN, live_n
+            os.environ[TSR.POST_SWEEP_DIR_ENV] = str(sweep_dir)
+            n_named = TSR.summarize_shadow_log(live_n, drill_receipt=named, fleet_cache=e_dir / "n-cache.json", pc="PcN")
+            drills_after_named = [r for r in room_n.rows if r["row"].get("source") == TSR.DRILL_SOURCE]
+            n_default = TSR.summarize_shadow_log(live_n, fleet_cache=e_dir / "n-cache.json", pc="PcN")
+            drills_after_default = [r["row"].get("drillKey") for r in room_n.rows if r["row"].get("source") == TSR.DRILL_SOURCE]
+        finally:
+            TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG = saved_room_cls, saved_live
+            if saved_sweep is None:
+                os.environ.pop(TSR.POST_SWEEP_DIR_ENV, None)
+            else:
+                os.environ[TSR.POST_SWEEP_DIR_ENV] = saved_sweep
+            if saved_backend is not None:
+                os.environ["ISABI_RELEASE_BACKEND"] = saved_backend
+        check(n_named["fleet"]["mode"] == "room" and n_named["phoneDrill"]["ok"] == 2 and drills_after_named == []
+              and drills_after_default == ["isabi-rel-sweep-drill-20261211T120000Z-dddddd"]
+              and n_default["phoneDrill"]["key"] == "isabi-rel-sweep-drill-20261211T120000Z-dddddd",
+              "4e.7 only this PC's own receipt (the one sweep-drill waits for) reaches the room: a receipt named with "
+              f"--drill-receipt counts in that run alone ({len(drills_after_named)} drill rows sent for it)")
+
+        # Red-team round 1 (Low): a room row marked drill that carries a miss, or has no drill's key, is no drill (a
+        # miss on it still counts); a phone count above the devices pushed to is held to them.
+        room_f = FakeRoom(room_id="room-f")
+        room_f._insert("t-" + "b" * 32, "PcZ", {"id": "t-" + "b" * 32, "pc": "PcZ", "source": TSR.DRILL_SOURCE, "at": "2026-12-11T06:00:00Z",
+                                               "drillKey": "isabi-rel-sweep-drill-20261211T060000Z-ffffff", "tierMiss": True,
+                                               "releaseTier": "cosmetic", "tierMissGate": "isabi-app/build/verify_q.mjs", "ok": 3, "devices": 1})
+        room_f._insert("t-" + "c" * 32, "PcY", {"id": "t-" + "c" * 32, "pc": "PcY", "source": TSR.DRILL_SOURCE, "at": "2026-12-11T07:00:00Z",
+                                               "drillKey": "not-a-drill", "ok": 1, "devices": 1})
+        room_f._insert("t-" + "d" * 32, "PcX", {"id": "t-" + "d" * 32, "pc": "PcX", "source": TSR.DRILL_SOURCE, "at": "2026-12-11T05:00:00Z",
+                                               "drillKey": "isabi-rel-sweep-drill-20261211T050000Z-aaaaaa", "ok": 9, "devices": 2})
+        for z in ("PcZ", "PcY", "PcX"):
+            room_f.report(z, 0, "")
+        f_forged = TSR.summarize_shadow_log(log_eb, drill_receipt=e_dir / "none.json", fleet=room_f,
+                                            fleet_cache=e_dir / "f-cache.json", pc="PcB")
+        check(f_forged["missCount"] == 1 and f_forged["tiers"]["cosmetic"]["misses"] == 1
+              and [(d["pc"], d["ok"]) for d in f_forged["phoneDrills"]] == [("PcX", 2)]
+              and f_forged["phoneDrill"]["ok"] == 2,
+              "4e.8 a row marked drill that carries a miss or no drill's key is no drill (its miss still counts); a phone "
+              "count above the devices pushed to is held to them")
     finally:
         for k, v in fl_saved.items():
             if v is None:
