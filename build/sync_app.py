@@ -351,6 +351,8 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_custom_store_headroom.py", "python"), # store headroom 70% gate, 60d stub retirement, sync truncation/resurrection guards
     ("isabi-app", "build/verify_meter_check.py", "python"),          # top-up reconcile: workbook quantity back on re-sized tickets, truck logs fresh from the workbooks
     ("isabi-app", "build/verify_truck_log_reopen.py", "python"),     # top-up: a truck log the workbook leaves open and its loads bear out is not kept ended
+    ("isabi-app", "build/verify_staff_company_routes.py", "python"), # top-up: Holding and Lions Transport rows move off their workbook company, stamped for the app; the Group keeps Lions costs
+    ("isabi-app", "build/verify_lions_wtc_base.mjs", "node"),        # the app cuts a Lions row from WTC once (never one the top-up stamped); bridge signs, LBP credit bridges
     ("isabi-app", "build/verify_close_twins.py", "python"),          # top-up reconcile: one-difference twins (cross-entity Extended side under WTC, stakeholder slips)
     ("isabi-app", "build/verify_cash_table_heal.py", "python"),      # top-up: every External / Conversion row has one app record
     ("isabi", "build/verify_gemini_tier_routing.mjs", "node"),       # semantic tier routing + Gemini 4 hygiene

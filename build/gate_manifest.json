@@ -150,6 +150,24 @@
       "costSecs": 0.14,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_staff_company_routes.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 23,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_lions_wtc_base.mjs": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 90,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_truck_log_reopen.py": {
       "covers": [
         "mfg"
