@@ -18,11 +18,18 @@ PC silent 14 days counts as retired); otherwise it says why and offers nothing. 
 ISABI_TIER_FLEET=off count this PC alone and offer nothing; a test's or a named log counts itself and offers on it, as
 before. A false miss is withdrawn on the owner's word with --withdraw <row id> --why "...": the room drops it for
 every PC, for good.
+
+The phone notice drill counts fleet-wide too (owner 2026-12-11, "#1"): each PC's report sends its own drill receipt to
+the release room as a `drill` row (never a batch, never a miss), and every PC counts the newest drill a phone took on
+any PC. A PC's newest drill stands for that PC: one no device took replaces its older ones (run it again there), while
+a drill another PC's phone took still counts and is named. A drill row can be withdrawn like any row. Why a count is
+not one every PC is in goes out as `fleet.held` (one entry per reason, in the order found), so THEO's card can say it.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -79,6 +86,44 @@ def phone_drill_receipt(path: str | pathlib.Path | None = None) -> dict | None:
     except (TypeError, ValueError):
         return None
     return {"ok": ok_n, "devices": dev_n, "sentAt": str(doc.get("sentAt") or ""), "key": str(doc.get("key") or "")}
+
+
+DRILL_SOURCE = "drill"   # a drill row's `source` in the release room (no lead row, no miss)
+DRILL_KEY_RE = re.compile(r"^isabi-rel-sweep-drill-\d{8}T\d{6}Z-[0-9a-f]{6}$")   # release_batch.py SWEEP_DRILL_KEY_PREFIX
+
+
+def drill_row(receipt: dict | None, *, pc: str) -> dict | None:
+    """This PC's drill receipt as a release room row (None when there is none, or its key is not a drill's). Its id is
+    the receipt's (key and send time), the same on every read and never the PC's name, like a logged row's."""
+    if not receipt or not DRILL_KEY_RE.match(str(receipt.get("key") or "")):
+        return None
+    sent = str(receipt.get("sentAt") or "")[:32]
+    rid = "t-" + hashlib.sha256(f"isabi-tier-drill-v1\n{receipt['key']}\n{sent}".encode("utf-8")).hexdigest()[:32]
+    return {"id": rid, "pc": pc, "source": DRILL_SOURCE, "at": sent, "drillKey": str(receipt["key"]),
+            "ok": max(0, _as_int(receipt.get("ok"))), "devices": max(0, _as_int(receipt.get("devices")))}
+
+
+def _is_drill(r: dict) -> bool:
+    return str(r.get("source") or "") == DRILL_SOURCE
+
+
+def fleet_drills(drill_rows: list[dict], me: str) -> tuple[dict | None, list[dict]]:
+    """(the drill that counts, each PC's newest drill). A PC's newest drill stands for that PC (a later one no device
+    took replaces its older ones); the one that counts is the newest of those a phone took, on any PC. With none a
+    phone took, the newest drill of any PC is returned (it says to run it again); with no drill at all, None."""
+    newest: dict[str, dict] = {}
+    for r in drill_rows:
+        pc = str(r.get("pc") or me)
+        k = (str(r.get("at") or ""), str(r.get("drillKey") or ""))
+        cur = newest.get(pc)
+        if cur is None or k > (str(cur.get("at") or ""), str(cur.get("drillKey") or "")):
+            newest[pc] = r
+    per_pc = sorted(({"pc": pc, "ok": max(0, _as_int(r.get("ok"))), "devices": max(0, _as_int(r.get("devices"))),
+                      "sentAt": str(r.get("at") or ""), "key": str(r.get("drillKey") or ""), "own": pc == me,
+                      "id": str(r.get("id") or "")} for pc, r in newest.items()),
+                    key=lambda d: (d["sentAt"], d["key"]), reverse=True)
+    took = [d for d in per_pc if d["ok"] > 0]
+    return (took[0] if took else (per_pc[0] if per_pc else None)), per_pc
 
 
 def _lead_batches(rows: list[dict]) -> list[dict]:
@@ -187,18 +232,36 @@ def _room_base(room) -> str:
         return ""
 
 
-def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path: pathlib.Path) -> tuple[list[dict], set[str], dict]:
-    """Send this PC's rows the release room lacks, read every row added since the last read, and say this PC's word.
+def _held(kind: str, pc: str = "", at: str = "", n: int = 0) -> dict:
+    """One reason the count is not one every PC is in (THEO's card words it): `kind` room, own, stale, newer, unsent,
+    behind, silent (sync_fleet) or one-pc (summarize_shadow_log); the PC it waits for, the time it waits since (its
+    last word, or its newest row) and a count where one applies."""
+    return {"kind": kind, "pc": pc[:64], "at": at[:32], "n": max(0, int(n))}
+
+
+def _iso_of_ms(ms: int) -> str:
+    try:
+        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z") if ms > 0 else ""
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path: pathlib.Path,
+               drill: dict | None = None) -> tuple[list[dict], set[str], dict]:
+    """Send this PC's rows the release room lacks (its drill receipt's row, `drill`, among them), read every row added
+    since the last read, and say this PC's word.
 
     Returns (every PC's rows as last read, the ids withdrawn in the room, info). `info["checked"]` is True only when the
     room was read to its end, holds every row of this PC's log the report counts, and every other PC that reported in
-    the last 14 days said within a day that the room holds all of its rows."""
+    the last 14 days said within a day that the room holds all of its rows. `info["held"]` says why not, one entry per
+    reason (_held)."""
     c = _read_fleet_cache(cache_path)
     base = _room_base(room)
     if base and c.base and c.base != base:   # this PC now reads another room: nothing cached is that room's
         c.reset(base=base)
     c.base = base or c.base
-    info: dict = {"checked": False, "unsent": 0, "error": "", "reports": []}
+    info: dict = {"checked": False, "unsent": 0, "error": "", "reports": [], "held": []}
+    held: list[dict] = info["held"]
     pcs_said: list[dict] = []
     server_ms = 0
 
@@ -240,6 +303,8 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
         raise ValueError(f"the release room holds more than {FLEET_MAX_PAGES} pages of rows")
 
     mine_all = [RT.fleet_row(row, pc=pc, n=n, line=line) for n, line, row in local if RT.fleet_wanted(row)]
+    if drill:   # this PC's drill receipt: its newest row, so the word's "newest" names it once it is the last thing new
+        mine_all.append(drill)
     problems: list[str] = []
     try:
         pull()
@@ -260,10 +325,12 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
         info["unsent"] = unsent
         if unsent:
             problems.append(send_err or f"{unsent} of this PC's rows are not in the release room yet")
+            held.append(_held("own", pc, n=unsent))
         try:
             room.report(pc, unsent, mine[-1]["id"] if mine else "")
         except Exception as exc:   # noqa: BLE001 - the other PCs see this PC's older word (stale after a day)
             problems.append(f"this PC's word did not reach the release room ({_short(exc)})")
+            held.append(_held("own", pc))
         now_ms = server_ms or int(time.time() * 1000)
         # Each other PC's newest row here (its own clock): a PC still adding rows is never retired, and one whose rows
         # are newer than its last word (by more than an hour of clock drift) has not said they are all here.
@@ -295,15 +362,21 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
             elif state == "ok" and newest and newest not in c.rows and newest not in c.withdrawn:
                 state = "behind"
             said[ppc] = state
-            info["reports"].append({"pc": ppc, "state": state, "hoursAgo": round(age / 3600, 1), "unsent": _as_int(p.get("unsent"))})
+            said_at = _iso_of_ms(said_ms)
+            info["reports"].append({"pc": ppc, "state": state, "hoursAgo": round(age / 3600, 1), "unsent": _as_int(p.get("unsent")),
+                                    "saidAt": said_at})
             if state == "stale":
                 problems.append(f"{ppc} last said it sent its rows {age / 3600:.0f} h ago")
+                held.append(_held("stale", ppc, said_at))
             elif state == "newer":
                 problems.append(f"{ppc} has rows newer than its last word that its rows are all here")
+                held.append(_held("newer", ppc, newest_at.get(ppc, "")))
             elif state == "unsent":
                 problems.append(f"{ppc} has {_as_int(p.get('unsent'))} rows not in the release room yet")
+                held.append(_held("unsent", ppc, said_at, _as_int(p.get("unsent"))))
             elif state == "behind":
                 problems.append(f"{ppc}'s newest row is not in the release room")
+                held.append(_held("behind", ppc, said_at))
         # A PC whose rows are here but which never said a word (it has no THEO service running the report): its rows may
         # not all be here. One whose newest row is 14 days old counts as retired.
         for rp, at in sorted((k, v) for k, v in newest_at.items() if k not in said):
@@ -313,8 +386,10 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
                 continue
             info["reports"].append({"pc": rp, "state": "silent", "hoursAgo": None, "unsent": 0})
             problems.append(f"{rp} has rows here but never said it sent them all")
+            held.append(_held("silent", rp, at))
     except Exception as exc:   # noqa: BLE001 - any failure leaves the count unchecked, never a crash
         problems.append(_short(exc))
+        held.insert(0, _held("room"))   # the room not read (or read only in part): the first reason
         info["unsent"] = sum(1 for r in mine_all if r["id"] not in c.withdrawn and r["id"] not in c.rows)
     info["checked"] = not problems
     info["error"] = "; ".join(problems)[:400]
@@ -363,7 +438,9 @@ def summarize_shadow_log(
         fleet_mode, room = "room", (RT.FleetRoom() if RT.FleetRoom.available() else None)
 
     fleet_info: dict = {"mode": fleet_mode, "checked": fleet_mode != "room", "unsent": 0, "error": "", "thisPc": me,
-                        "reports": []}
+                        "reports": [], "held": []}
+    # This PC's drill receipt, as the row the room holds for it (every PC counts the newest one a phone took).
+    my_drill = drill_row(phone_drill_receipt(drill_receipt), pc=me)
     # Every row once, keyed by its id: the room's copies, then this log's own (the same rows of this PC, and the rows
     # the room is not sent), less any the owner withdrew in the room.
     by_id: dict[str, dict] = {}
@@ -371,6 +448,7 @@ def summarize_shadow_log(
     if fleet_mode == "room":
         if room is None:
             fleet_info["error"] = "this checkout has no release room (its release backend is git, or this is CI)"
+            fleet_info["held"] = [_held("one-pc")]
             cached = _read_fleet_cache(fleet_cache_path(fleet_cache))
             by_id.update(cached.rows)
             withdrawn = cached.withdrawn
@@ -378,17 +456,25 @@ def summarize_shadow_log(
             fleet_info["withdrawn"] = sorted(({"id": k, **v} for k, v in cached.tombs.items()),
                                              key=lambda w: str(w.get("at") or ""), reverse=True)[:10]
         else:
-            fleet_rows, withdrawn, got = sync_fleet(local, room=room, pc=me, cache_path=fleet_cache_path(fleet_cache))
+            fleet_rows, withdrawn, got = sync_fleet(local, room=room, pc=me, cache_path=fleet_cache_path(fleet_cache),
+                                                    drill=my_drill)
             fleet_info.update(got)
             by_id.update({r["id"]: r for r in fleet_rows})
+    elif live_log:   # --local or ISABI_TIER_FLEET=off on the live log: one PC's count, offered nowhere
+        fleet_info["held"] = [_held("one-pc")]
     for n, line, row in local:
         rid = RT.fleet_row_id(line)
         by_id[rid] = {**row, "id": rid, "pc": me, "n": n}
+    if my_drill:   # this PC's own receipt counts here whether or not the room holds it yet
+        by_id[my_drill["id"]] = my_drill
     for rid in withdrawn:
         by_id.pop(rid, None)
+    # A drill row is no batch and no miss: drills are read apart (fleet_drills), and only on a count that reads the
+    # room; a test's or a named log reads this PC's receipt alone, as before.
+    drills = [r for r in by_id.values() if _is_drill(r) and (fleet_mode == "room" or r.get("pc") == me)]
     # One lock's rows are all on the PC that led it, in its log's order: that order (PC, line) decides a lock's last
     # row, whatever the PCs' clocks say. Misses read newest last by their time.
-    rows = sorted(by_id.values(), key=lambda r: (str(r.get("pc") or ""), _as_int(r.get("n"))))
+    rows = sorted((r for r in by_id.values() if not _is_drill(r)), key=lambda r: (str(r.get("pc") or ""), _as_int(r.get("n"))))
 
     batches = _lead_batches(rows)
     evidence = [b for b in batches if _is_evidence(b)]
@@ -416,7 +502,7 @@ def summarize_shadow_log(
         }
     ready = [t for t in RS.NARROW_TIERS if tiers[t]["ready"]]
     switch_to = [t for t in RS.NARROW_TIERS if tiers[t]["live"] or tiers[t]["ready"]]
-    drill = phone_drill_receipt(drill_receipt)
+    drill, drills_by_pc = fleet_drills(drills, me)
     drill_ok = bool(drill and drill["ok"] > 0)
     # The live log offers the switch only from a count every PC is in (--local or ISABI_TIER_FLEET=off count one PC).
     fleet_ok = bool(fleet_info["checked"]) and (fleet_mode == "room" or not live_log)
@@ -440,7 +526,9 @@ def summarize_shadow_log(
         "tiers": tiers,
         "liveTiers": [t for t in RS.NARROW_TIERS if t in live_now],
         "readyTiers": ready,
+        # The drill that counts: the newest a phone took on any PC (`pc`, `own`), else the newest of any PC, else None.
         "phoneDrill": drill,
+        "phoneDrills": drills_by_pc,   # each PC's newest drill, newest first
         # What TIERS_DEFAULT would read with every ready tier switched on (owner's yes per tier); "" = nothing new, the
         # phone notice drill has no receipt with a phone that took it yet (it comes first), or the count could not be
         # checked against every PC's rows.
@@ -501,12 +589,27 @@ def format_report(rep: dict) -> str:
     live = ", ".join(rep["tiers"][t]["name"] for t in rep["liveTiers"]) or "none"
     lines.append(f"  Misses: {rep['missCount']} | Live by this checkout's setting: {live}")
     d = rep.get("phoneDrill")
+    per_pc = [x for x in (rep.get("phoneDrills") or []) if isinstance(x, dict)]
+    fleet_room = (rep.get("fleet") or {}).get("mode") == "room"
+    many = len((rep.get("fleet") or {}).get("pcs") or []) > 1 or any(not x.get("own", True) for x in per_pc)
+
+    def on_pc(x: dict) -> str:
+        return f" on {x['pc']}" if x.get("pc") and (many or not x.get("own", True)) else ""
+
     if d and d["ok"] > 0:
-        lines.append(f"  Phone notice drill: pushed to {d['ok']} of {d['devices']} THEO device(s) at {d['sentAt']}")
+        lines.append(f"  Phone notice drill: pushed to {d['ok']} of {d['devices']} THEO device(s) at {d['sentAt']}{on_pc(d)}")
     elif d:
-        lines.append(f"  Phone notice drill: no device took it ({d['sentAt']}); run it again: python build/release_batch.py sweep-drill")
+        lines.append(f"  Phone notice drill: no device took it ({d['sentAt']}{on_pc(d)}); run it again: python build/release_batch.py sweep-drill")
+    elif fleet_room:
+        lines.append("  Phone notice drill: not run on any PC yet (python build/release_batch.py sweep-drill)")
     else:
         lines.append("  Phone notice drill: not run on this PC (python build/release_batch.py sweep-drill)")
+    # A PC whose newest drill no device took is named even while another PC's counts: its own pushes may not arrive.
+    for x in per_pc:
+        if d and x.get("id") and x.get("id") == d.get("id"):
+            continue
+        if x["ok"] == 0:
+            lines.append(f"    {x['pc']}'s newest drill reached no device ({x['sentAt']}); run it again there")
     names = ", ".join(rep["tiers"][t]["name"] for t in rep["readyTiers"] if not rep["tiers"][t]["live"])
     if rep["switchSetting"]:
         lines.append(f"  Ready to switch on with the owner's yes: {names} "
