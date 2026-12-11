@@ -1234,6 +1234,10 @@ def main() -> int:
     def _write_log(p: Path, rows_w: list[dict]) -> None:
         p.write_text("".join(json.dumps(r) + "\n" for r in rows_w), encoding="utf-8")
 
+    def _logged(rm) -> list[dict]:
+        """A stand-in room's logged rows: its drill rows (4e) left out."""
+        return [r for r in rm.rows if r["row"].get("source") != TSR.DRILL_SOURCE]
+
     rows_a = [_frow(40 + i, "cosmetic", f"2026-12-11T01:0{i}:00Z") for i in range(9)]
     rows_a += [_frow(50 + i, "shared", f"2026-12-11T02:0{i}:00Z") for i in range(5)]
     rows_a += [{"source": "preflight", "lockId": "pf-a", "releaseTier": "cosmetic", "mode": "shadow", "releaseScope": "full",
@@ -1256,7 +1260,7 @@ def main() -> int:
 
         f_a1 = rep_on(log_a, cache_a, "PcA")             # A alone so far: 9 of its own, plus 6 Shared core
         sent_a = [r["row"].get("lockId") for r in room.rows]
-        n_room_a = len(room.rows)
+        n_room_a = len(_logged(room))
         f_b1 = rep_on(log_b, cache_b, "PcB")             # B sends its one row and reads A's
         f_a2 = rep_on(log_a, cache_a, "PcA")             # A now reads B's
         t_a2 = TSR.format_report(f_a2)
@@ -1339,7 +1343,7 @@ def main() -> int:
         # The room was cleared (its newest seq went back): everything is read again and this PC's rows sent again.
         room_c.rows, room_c.pcs = [], {}
         f_c5 = rep_on(log_c, cache_c, "PcC", room_c)
-        check(f_c5["fleet"]["checked"] and len(room_c.rows) == 11 and f_c5["evidenceBatches"] == 11
+        check(f_c5["fleet"]["checked"] and len(_logged(room_c)) == 11 and f_c5["evidenceBatches"] == 11
               and [d["pc"] for d in f_c5["fleet"]["pcs"]] == ["PcC"],
               f"4d.8 a cleared room is read again from its start and this PC's rows sent again ({len(room_c.rows)} rows)")
 
@@ -1394,8 +1398,8 @@ def main() -> int:
         f_r2 = rep_on(log_a, cache_a, "PcA", room2)
         room3 = FakeRoom(room_id="room-3", base="https://other.test/release")   # another address
         f_r3 = rep_on(log_a, cache_a, "PcA", room3)
-        check(f_r2["fleet"]["checked"] and len(room2.rows) == len(rows_a) - 1 and f_r2["evidenceBatches"] == 15
-              and f_r3["fleet"]["checked"] and len(room3.rows) == len(rows_a) - 1 and f_r3["fleet"]["roomId"] == "room-3",
+        check(f_r2["fleet"]["checked"] and len(_logged(room2)) == len(rows_a) - 1 and f_r2["evidenceBatches"] == 15
+              and f_r3["fleet"]["checked"] and len(_logged(room3)) == len(rows_a) - 1 and f_r3["fleet"]["roomId"] == "room-3",
               f"4d.14 a room made again, or another room's address, is read from its start and this PC's rows sent to it "
               f"({len(room2.rows)}, {len(room3.rows)})")
 
@@ -1520,6 +1524,108 @@ def main() -> int:
               and TSR.RT.FLEET_ROW_ID_RE.match(TSR.RT.fleet_row_id("x"))
               and TSR.RT.fleet_pc("Theo") == "Theo" and TSR.RT.fleet_pc("PC/ä:x") == "PC-x" and TSR.RT.fleet_pc("") == "pc",
               "4d.12 a row's id is its line's (the same on every read, never the PC's name); a PC name keeps to what the room takes")
+
+        # Owner 2026-12-11 ("#2"): THEO's card says why no tier reads ready, from the report's own reasons (fleet.held,
+        # one entry per reason, the PC it waits for and since when).
+        def _kinds(f: dict) -> list[tuple[str, str]]:
+            return [(h["kind"], h["pc"]) for h in f["fleet"]["held"]]
+
+        check(_kinds(f_c2) == [("room", "")] and _kinds(f_c3) == [("own", "PcC")] and f_c3["fleet"]["held"][0]["n"] == 1
+              and _kinds(f_stale) == [("stale", "PcB")]
+              and f_stale["fleet"]["held"][0]["at"] == TSR._iso_of_ms(room_now - 25 * 3600 * 1000)
+              and _kinds(f_unsent) == [("unsent", "PcB")] and f_unsent["fleet"]["held"][0]["n"] == 2
+              and _kinds(f_behind) == [("behind", "PcB")]
+              and _kinds(f_newer) == [("newer", "PcB")] and f_newer["fleet"]["held"][0]["at"] == "2026-12-11T05:00:00Z"
+              and _kinds(f_silent) == [("silent", "PcB")] and f_silent["fleet"]["held"][0]["at"] == "2026-12-11T05:00:00Z"
+              and f_back["fleet"]["held"] == [] and f_a2["fleet"]["held"] == [] and f_off_local["fleet"]["held"] == []
+              and all(_kinds(f) == [("one-pc", "")] for f in (f_lv_local, f_lv_off, f_lv_git))
+              and all(set(h) == {"kind", "pc", "at", "n"} for f in (f_c2, f_c3, f_stale, f_newer) for h in f["fleet"]["held"]),
+              "4d.18 every reason a count is not one every PC is in goes out as fleet.held (the room not read, this PC's "
+              "rows or word, another PC's stale word since its time, its unsent or missing rows, rows newer than its "
+              f"word, a PC that never said a word, one PC's count of the live log); none when checked ({_kinds(f_stale)})")
+
+        # ------------------------------------------------------------------ 4e. the phone notice drill counts fleet-wide
+        # Owner 2026-12-11 ("#1"): each PC's report sends its own drill receipt to the room as a drill row; every PC
+        # counts the newest drill a phone took, and a PC's newest drill stands for that PC.
+        print("4e. the phone notice drill counts fleet-wide")
+        e_dir = fl_dir / "drill"
+        e_dir.mkdir(parents=True, exist_ok=True)
+        log_ea, log_eb = e_dir / "a.jsonl", e_dir / "b.jsonl"
+        cache_ea, cache_eb = e_dir / "a-cache.json", e_dir / "b-cache.json"
+        _write_log(log_ea, [_frow(200 + i, "cosmetic", f"2026-12-11T01:{10 + i}:00Z") for i in range(10)]
+                   + [_frow(220 + i, "shared", f"2026-12-11T02:{10 + i}:00Z") for i in range(5)])
+        _write_log(log_eb, [_frow(230, "shared", "2026-12-11T04:00:00Z")])
+        rec_a, rec_b = e_dir / "a-receipt.json", e_dir / "b-receipt.json"
+
+        def _receipt(p: Path, stamp: str, sent: str, ok: int, devices: int = 2) -> None:
+            p.write_text(json.dumps({"v": 1, "key": f"isabi-rel-sweep-drill-{stamp}", "sentAt": sent, "by": p.stem,
+                                     "devices": devices, "ok": ok}), encoding="utf-8")
+
+        room_e = FakeRoom(room_id="room-e")
+
+        def rep_e(log: Path, cache: Path, pc: str, receipt: Path) -> dict:
+            return TSR.summarize_shadow_log(log, drill_receipt=receipt, fleet=room_e, fleet_cache=cache, pc=pc)
+
+        def _drill_rows() -> list[dict]:
+            return [r for r in room_e.rows if r["row"].get("source") == TSR.DRILL_SOURCE]
+
+        _receipt(rec_a, "20261211T090000Z-aaaaaa", "2026-12-11T09:00:05Z", 2)
+        e_a1 = rep_e(log_ea, cache_ea, "PcA", rec_a)
+        e_b1 = rep_e(log_eb, cache_eb, "PcB", rec_b)          # B has run no drill
+        t_b1 = TSR.format_report(e_b1)
+        e_b1_local = TSR.summarize_shadow_log(log_eb, drill_receipt=rec_b, fleet=False, pc="PcB")
+        d_e1 = _drill_rows()
+        check(len(d_e1) == 1 and d_e1[0]["pc"] == "PcA" and d_e1[0]["row"]["ok"] == 2 and d_e1[0]["row"]["devices"] == 2
+              and e_a1["phoneDrill"]["own"] is True and e_a1["switchSetting"] == "cosmetic"
+              and e_b1["phoneDrill"]["pc"] == "PcA" and e_b1["phoneDrill"]["own"] is False and e_b1["phoneDrill"]["ok"] == 2
+              and e_b1["tiers"]["cosmetic"]["ready"] and e_b1["switchSetting"] == "cosmetic" and not e_b1["switchWaitsForDrill"]
+              and "pushed to 2 of 2 THEO device(s) at 2026-12-11T09:00:05Z on PcA" in t_b1
+              and e_b1_local["phoneDrill"] is None and "not run on this PC" in TSR.format_report(e_b1_local),
+              "4e.1 a drill a phone took on one PC counts on every PC: its report sends the receipt to the room as a drill "
+              "row, and another PC's report offers the switch on it, naming that PC (a test's log still reads its own only)")
+        check(e_b1["distinctBatches"] == 16 and e_b1["totalRows"] == 16 and e_b1["missCount"] == 0
+              and e_b1["evidenceBatches"] == 16 and e_b1["fleet"]["newestAt"] == "2026-12-11T04:00:00Z"
+              and [(d["pc"], d["batches"]) for d in e_b1["fleet"]["pcs"]] == [("PcA", 15), ("PcB", 1)]
+              and room_e.pcs["PcA"]["newest"] == d_e1[0]["id"] and e_b1["fleet"]["checked"],
+              "4e.2 a drill row is no batch, no row of the log and no miss, and dates nothing; it is the newest row its PC's "
+              "word names, so another PC checks the room holds it")
+        _receipt(rec_b, "20261211T100000Z-bbbbbb", "2026-12-11T10:00:05Z", 0, devices=1)
+        e_b2 = rep_e(log_eb, cache_eb, "PcB", rec_b)
+        e_a2e = rep_e(log_ea, cache_ea, "PcA", rec_a)
+        t_a2e = TSR.format_report(e_a2e)
+        check(e_b2["phoneDrill"]["pc"] == "PcA" and e_b2["switchSetting"] == "cosmetic"
+              and [(d["pc"], d["ok"]) for d in e_a2e["phoneDrills"]] == [("PcB", 0), ("PcA", 2)]
+              and e_a2e["switchSetting"] == "cosmetic" and len(_drill_rows()) == 2
+              and "PcB's newest drill reached no device (2026-12-11T10:00:05Z); run it again there" in t_a2e,
+              "4e.3 a newer drill no device took on another PC leaves a drill a phone took counted, and that PC is named")
+        _receipt(rec_a, "20261211T110000Z-cccccc", "2026-12-11T11:00:05Z", 0)
+        e_a3e = rep_e(log_ea, cache_ea, "PcA", rec_a)
+        e_b3 = rep_e(log_eb, cache_eb, "PcB", rec_b)
+        t_b3 = TSR.format_report(e_b3)
+        check(e_a3e["phoneDrill"]["ok"] == 0 and e_a3e["phoneDrill"]["pc"] == "PcA" and e_a3e["switchSetting"] == ""
+              and e_a3e["switchWaitsForDrill"] and e_b3["switchSetting"] == "" and e_b3["switchWaitsForDrill"]
+              and len(_drill_rows()) == 3 and "no device took it (2026-12-11T11:00:05Z on PcA)" in t_b3
+              and "Run the phone notice drill first" in t_b3,
+              "4e.4 a PC's newest drill stands for that PC: one no device took replaces its older one, so with every PC's "
+              "newest unreceived no PC offers the switch")
+        ok_wd, _msg_wd = TSR.withdraw_row(e_a3e["phoneDrill"]["id"], "the phone was off", room=room_e, by="PcA")
+        adds_e = sum(1 for c in room_e.calls if c[0] == "add")
+        e_a4e = rep_e(log_ea, cache_ea, "PcA", rec_a)
+        e_b4 = rep_e(log_eb, cache_eb, "PcB", rec_b)
+        check(ok_wd and e_a4e["phoneDrill"]["ok"] == 2 and e_a4e["phoneDrill"]["sentAt"] == "2026-12-11T09:00:05Z"
+              and e_a4e["switchSetting"] == "cosmetic" and e_b4["switchSetting"] == "cosmetic"
+              and sum(1 for c in room_e.calls if c[0] == "add") == adds_e and e_b4["fleet"]["withdrawnCount"] == 1,
+              "4e.5 a drill row is withdrawn like any row, on the owner's word: no PC counts it, its PC never sends it again, "
+              "and that PC's older drill stands again")
+        dr1 = TSR.drill_row({"key": "isabi-rel-sweep-drill-20261211T090000Z-aaaaaa", "sentAt": "2026-12-11T09:00:05Z",
+                             "ok": 1, "devices": 1}, pc="PcA")
+        dr2 = TSR.drill_row({"key": "isabi-rel-sweep-drill-20261211T090000Z-aaaaaa", "sentAt": "2026-12-11T09:00:05Z",
+                             "ok": 1, "devices": 1}, pc="PcB")
+        check(dr1 and dr2 and dr1["id"] == dr2["id"] and TSR.RT.FLEET_ROW_ID_RE.match(dr1["id"]) and "n" not in dr1
+              and dr1["source"] == TSR.DRILL_SOURCE and not TSR.RT.fleet_wanted({"source": TSR.DRILL_SOURCE})
+              and TSR.drill_row({"key": "isabi-rel-sweep-0123456789ab", "ok": 1}, pc="PcA") is None
+              and TSR.drill_row(None, pc="PcA") is None and len(json.dumps(dr1).encode("utf-8")) < 4096,
+              "4e.6 a drill row's id is its receipt's (key and send time, never the PC's name); only a drill key makes one")
     finally:
         for k, v in fl_saved.items():
             if v is None:
