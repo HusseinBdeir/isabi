@@ -2241,6 +2241,700 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               "(as after any failed preflight)")
         outside(P, {"build/verify_period_close_routes.py": None}, "the stand-in static gate goes")
 
+        # The release's own checks in the lane (owner 2026-12-09, "build recommendations #1 and #2"): a change that
+        # reaches what every sync runs also runs the browser-free release gates; a check the release runs by name that
+        # the change edits runs by itself. Both read the sync_app.py of main plus the change: a stand-in here.
+        BF = RB.BROWSER_FREE_KEY
+        GATE_Y_OWN = f"gates:{GATE_Y}"
+        SPEED_OWN = "gates:isabi-app: node build/verify_speed18.mjs --checks-only"
+        MFG_OWN = ["gates:isabi-app: node build/verify_mfg.mjs", "gates:isabi-app: node build/verify_mfg.mjs --mobile"]
+        SYNC18 = ("import _sync18  # a module every sync loads\n"
+                  'BROWSER_FREE_FLAG = "--browser-free-gates"\n'
+                  'SEED_RELEASE_GATES = (("isabi", "build/verify_y.py", "python"),)   # a list of its own, as in sync_app.py\n'
+                  "RELEASE_GATES = [\n"
+                  '    ("isabi", "build/verify_y.py", "python"),\n'
+                  '    ("isabi-app", "build/verify_rg18.mjs", "node"),\n'
+                  '    ("isabi", "build/verify_post18.py", "python"),\n'
+                  '    ("isabi-app", "build/verify_py18.py", "python"),\n'
+                  '    ("isabi-app", "build/verify_rd18.mjs", "node"),\n'
+                  '    ("isabi", "build/verify_pb18.mjs", "node"),\n'
+                  '    ("isabi-app", "build/verify_scan18.py", "python"),\n'
+                  "]\n"
+                  'SPEED_GATE = ("isabi-app", "build/verify_speed18.mjs", "node")\n'
+                  'SPEED_GATE_ARGS = ("--checks-only",)\n'
+                  'POST_SYNC_ONLY_GATES = (("isabi", "build/verify_post18.py"),)\n')
+        SCOPE18 = ('_X18 = ("isabi-app", "build/verify_scoped18.mjs", "node")\n'
+                   '_APP_SCOPED_GATES = {"js/x18.js": (_X18,)}\n')
+        outside(P, {"build/sync_app.py": SYNC18, "build/release_scope.py": SCOPE18,
+                    "build/_sync18.py": "def later():\n    import _sync18b\n",
+                    "build/_sync18b.py": "b = 1\n", "build/verify_post18.py": "# post-sync gate\n",
+                    "build/verify_y.py": "import verify_common18  # gate y loads a shared check\n",
+                    "build/verify_common18.py": "c = 1\n", "build/verify_z18.py": "# gate z\n",
+                    "build/verify_pb18.mjs": "const src = readFileSync(join(here, 'verify_lp18.mjs'), 'utf8');\n",
+                    "build/verify_lp18.mjs": "// read by a listed gate\n"}, "a stand-in sync_app.py")
+        outside(P_app, {"build/verify_speed18.mjs": "// the speed gate\n", "build/verify_rg18.mjs": "// a listed gate\n",
+                        "build/verify_py18.py": ("import verify_shared18\n"
+                                                 "subprocess.run([node, os.path.join(BUILD, 'verify_spawn18.mjs')])\n"),
+                        "build/verify_shared18.py": "s = 1\n", "build/verify_spawn18.mjs": "// run by a listed gate\n",
+                        "build/verify_rd18.mjs": "const text = fs.readFileSync('build/verify_read18.mjs', 'utf8');\n",
+                        "build/verify_read18.mjs": "// read by a listed gate\n",
+                        "build/verify_scoped18.mjs": "// run by name in a scoped release\n",
+                        # (written in two pieces, so this file itself never reads as a gate that lists build/)
+                        "build/verify_scan18.py": "for py in sorted(BUILD" + '.glob("*.py")):\n    pass\n'},
+                "a stand-in speed gate and listed isabi-app gates")
+        # What the stand-in browser-free run writes as passed: bf_said["gates"], plus the Python gates a real run of
+        # these lists passes (main lists 3, so a change that brings an isabi tool must show 2: the floor), unless
+        # bf_said["bare"] (a run that selected no gate).
+        bf_said: dict[str, object] = {"gates": {}, "clean": True, "bare": False, "only": None}
+        BF_FLOOR18 = {"isabi-app/build/verify_py18.py", "isabi-app/build/verify_scan18.py"}
+        seen_units: dict[str, dict] = {}
+
+        def bf_exec(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+            seen_units[unit["key"]] = {**unit, "run_env": {**env, **(unit.get("env") or {})}}
+            rc = fake_exec(unit, log, env, cwd)
+            out_p = env.get(RB.GATE_PASSES_OUT_ENV)
+            if unit["key"] == BF and rc == 0 and out_p:   # sync_app.py writes each gate there as it passes
+                wrote = (set(bf_said["only"]) if bf_said.get("only") is not None
+                         else set(bf_said["gates"]) | (set() if bf_said["bare"] else BF_FLOOR18))
+                pathlib.Path(out_p).write_text(json.dumps({"v": 1, "clean": bf_said["clean"], "gates": {
+                    k: {"at": "2026-12-09T12:00:00Z", "secs": 1.0} for k in wrote}}), encoding="utf-8")
+            return rc
+
+        RB._lead_exec = bf_exec
+        try:
+            t_r1 = V.feature(S, "wt/t18r1", {"build/sync_app.py": SYNC18 + "# r1\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18r1", wait_s=0)
+            rec = log_recs()[-1]
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF] and mains()[1] == t_r1
+                  and "it changes build/sync_app.py" in out and rec.get("browserFree") is True and "ownGates" not in rec
+                  and str(seen_units[BF]["run_env"].get(RB.GATE_PASSES_OUT_ENV) or "").endswith("-passes.json")
+                  and "take minutes" in out and not sandboxes(),
+                  f"18r a change to sync_app.py runs the browser-free release gates as the lane's last static check, "
+                  f"then is pushed; the batch log says so [{state}: {msg[:160]} {ks}]")
+            reached: dict[str, tuple[str, bool]] = {}
+            for br, repo_s, files in (("wt/t18r2", S, {"build/_sync18b.py": "b = 2\n"}),
+                                      ("wt/t18r3", S, {"build/release_tool18.py": "r = 1\n"}),
+                                      ("wt/t18r4", S_app, {"build/_slot.mjs": "// helper, t18r4\n"}),
+                                      ("wt/t18r15", S, {"build/_h18.mjs": "// an isabi helper\n"}),
+                                      ("wt/t18r16", S, {"build/tool18r16.py": "t = 1\n"}),
+                                      ("wt/t18r17", S, {"build/verify_common18.py": "c = 2\n"}),
+                                      ("wt/t18r18", S_app, {"build/verify_shared18.py": "s = 2\n"}),
+                                      ("wt/t18r20", S_app, {"build/verify_read18.mjs": "// read, changed\n"}),
+                                      ("wt/t18r21", S_app, {"build/verify_spawn18.mjs": "// run, changed\n"}),
+                                      ("wt/t18r22", S, {"build/verify_lp18.mjs": "// read, changed\n"}),
+                                      ("wt/t18r23", S_app, {"build/verify_unlisted18b.py": "u = 1\n"}),
+                                      ("wt/t18r5", S, {"build/verify_unlisted18.py": "n = 1\n"}),
+                                      ("wt/t18r19", S_app, {"build/verify_unlisted18.mjs": "// n\n"})):
+                V.feature(repo_s, br, files)
+                st_r, _m_r, _o_r, k_r = lane_ship(wait_s=0, **({"app_branch": br} if repo_s == S_app else {"site_branch": br}))
+                reached[br] = (st_r, BF in k_r)
+            check(reached == {"wt/t18r2": ("SHIPPED", True), "wt/t18r3": ("SHIPPED", True), "wt/t18r4": ("SHIPPED", True),
+                              "wt/t18r15": ("SHIPPED", True), "wt/t18r16": ("SHIPPED", True), "wt/t18r17": ("SHIPPED", True),
+                              "wt/t18r18": ("SHIPPED", True), "wt/t18r20": ("SHIPPED", True), "wt/t18r21": ("SHIPPED", True),
+                              "wt/t18r22": ("SHIPPED", True), "wt/t18r23": ("SHIPPED", True),
+                              "wt/t18r5": ("SHIPPED", False), "wt/t18r19": ("SHIPPED", False)},
+                  f"18r the browser-free gates also run for a module sync_app.py loads (through a lazy import of a module "
+                  f"it imports), a build/release_*.py script, a check helper of either repo, any other isabi tool, a "
+                  f"check that a listed gate imports, reads or runs (in isabi and in isabi-app), and a file in a build/ "
+                  f"pattern a listed gate lists (BUILD.glob); not for a check nothing runs, loads, reads or lists {reached}")
+            bf_said["gates"] = {}
+            V.feature(S, "wt/t18r7", {"build/verify_y.py": "# gate y, t18r7\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18r7", wait_s=0)
+            own_env = seen_units.get(GATE_Y_OWN, {}).get("run_env") or {}
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF, GATE_Y_OWN] and "runs as if named with --gate" in out
+                  and own_env.get("ISABI_SYNC_IN_PROGRESS") == "1" and "tl-" in str(own_env.get("ISABI_ROOT") or "")
+                  and seen_units[GATE_Y_OWN].get("timeout") == RB.LEAD_GATE_TIMEOUT_S
+                  and seen_units[GATE_Y_OWN].get("retry") is True and log_recs()[-1].get("ownGates") == [GATE_Y],
+                  f"18r a listed release gate the change edits, with no --gate named: the browser-free gates run, then the "
+                  f"gate itself, as sync_app.py runs it, on the lane's trees [{state}: {msg[:120]} {ks}]")
+            bf_said["gates"] = {"isabi/build/verify_y.py": 1}
+            V.feature(S, "wt/t18r8", {"build/verify_y.py": "# gate y, t18r8\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18r8", gates=[GATE_Y], wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF]
+                  and "it passed inside the browser-free release gates just now" in out,
+                  f"18r named and edited: one command, not run again once it passed inside the browser-free gates on the "
+                  f"same trees {ks}")
+            bf_said["clean"] = False
+            V.feature(S, "wt/t18r9", {"build/verify_y.py": "# gate y, t18r9\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18r9", wait_s=0)
+            bf_said["clean"] = True
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF, GATE_Y_OWN],
+                  f"18r a browser-free run that found its trees touched vouches for no gate: the edited gate runs itself {ks}")
+            bf_said["gates"] = {"isabi-app/build/verify_rg18.mjs": 1}
+            V.feature(S_app, "wt/t18r10", {"build/verify_rg18.mjs": "// a listed gate, t18r10\n",
+                                            "build/verify_speed18.mjs": "// the speed gate, t18r10\n"})
+            state, msg, out, ks = lane_ship(app_branch="wt/t18r10", wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:app", BF, SPEED_OWN],
+                  f"18r isabi-app: the speed gate runs with its listed arguments; a listed gate that passed inside the "
+                  f"browser-free run is not run again [{state}: {msg[:160]} {ks} | {' / '.join(out.splitlines()[-4:])[:400]}]")
+            # the speed gate alone: other gates read it, so the browser-free run too; it runs once, for its own limit
+            bf_said["gates"] = {}
+            V.feature(S_app, "wt/t18sp1", {"build/verify_speed18.mjs": "// the speed gate, t18sp1\n"})
+            state, msg, out, ks = lane_ship(app_branch="wt/t18sp1", wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:app", BF, SPEED_OWN]
+                  and seen_units[SPEED_OWN].get("retry") is False
+                  and seen_units[SPEED_OWN].get("timeout") == RB.TOOLS_LANE_SPEED_TIMEOUT_S,
+                  f"18r a change to the speed gate alone runs the browser-free gates and the speed gate, once, for its "
+                  f"own limit, as sync_app.py runs it [{state}: {ks}]")
+            app_sp = mains()[0]
+            V.feature(S_app, "wt/t18sp2", {"build/verify_speed18.mjs": "// the speed gate, t18sp2\n"})
+            fail[SPEED_OWN] = 2
+            try:
+                state, msg, out, ks = lane_ship(app_branch="wt/t18sp2", wait_s=0)
+            finally:
+                fail.pop(SPEED_OWN, None)
+            check(state == "FAILED" and ks.count(SPEED_OWN) == 1 and mains()[0] == app_sp,
+                  f"18r a speed gate that fails is not run a second time (a flaky one never passes on a second try) [{ks}]")
+            MFG_NAMED = "isabi-app: node build/verify_mfg.mjs"
+            V.feature(S_app, "wt/t18r11", {"build/verify_mfg.mjs": "// the main suite, t18r11\n"})
+            state, msg, out, ks = lane_ship(app_branch="wt/t18r11", gates=[MFG_NAMED], wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:app", BF, *MFG_OWN] and "lead runs as a main suite" in out
+                  and all(seen_units[k].get("timeout") == RB.MAIN_SUITE_TIMEOUT_S["build/verify_mfg.mjs"] for k in MFG_OWN)
+                  and all(seen_units[k].get("retry") is True for k in MFG_OWN)
+                  and "ISABI_SYNC_IN_PROGRESS" not in seen_units[MFG_OWN[0]]["run_env"],
+                  f"18r lead's main suites the change edits run, desktop and phone, with lead's limit (the one the session "
+                  f"names too), after the browser-free gates (other gates read the suite) [{state}: {msg[:160]} {ks}]")
+            V.feature(S, "wt/t18r12", {"build/verify_post18.py": "# post-sync gate, t18r12\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18r12", wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF] and "passes only after a sync" in out,
+                  f"18r a gate that passes only after a sync is never run by itself (it would fail before one), and says so "
+                  f"[{state}: {msg[:160]} {ks}]")
+            # a sync_app.py that can no longer run the browser-free gates, though main's can: not the lane's at all
+            site_nf, line_nf, n0 = mains()[1], line_ids(), len(calls)
+            t_nf = V.feature(S, "wt/t18nf", {"build/sync_app.py": SYNC18.replace('BROWSER_FREE_FLAG = "--browser-free-gates"\n', "")})
+            ticket_nf = RB._ticket_path({"site": {"branch": "wt/t18nf", "sha": t_nf}})
+            ticket_nf.parent.mkdir(parents=True, exist_ok=True)
+            ticket_nf.write_text('{"v": 2}\n', encoding="utf-8")
+            lane_nf, out_nf = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18nf", push=True)
+            check(lane_nf is None and "not taken: isabi wt/t18nf: its build/sync_app.py no longer runs --browser-free-gates" in out_nf
+                  and calls[n0:] == [] and mains()[1] == site_nf and line_ids() == line_nf and ticket_nf.exists()
+                  and not sandboxes(),
+                  f"18r a change whose sync_app.py drops the browser-free run that main's has is not taken by the lane: "
+                  f"nothing run or pushed, and its ticket and the line stay as they were (it goes the usual way) "
+                  f"[{lane_nf} {out_nf[-200:]}]")
+            ticket_nf.unlink(missing_ok=True)
+            # one command per gate: named in another spelling and edited, it runs once, as the release runs it
+            bf_said["gates"] = {}
+            GATE_Y_PY = "isabi: py build/verify_y.py"
+            V.feature(S, "wt/t18dd", {"build/verify_y.py": "# gate y, t18dd\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18dd", gates=[GATE_Y_PY], wait_s=0)
+            dd_env = seen_units.get(f"gates:{GATE_Y_PY}", {}).get("run_env") or {}
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF, f"gates:{GATE_Y_PY}"]
+                  and dd_env.get("ISABI_SYNC_IN_PROGRESS") == "1" and "tl-" in str(dd_env.get("ISABI_ROOT") or "")
+                  and log_recs()[-1].get("ownGates") == [GATE_Y_PY],
+                  f"18r a listed gate the change edits and the session names in another spelling runs once, under the "
+                  f"name given, with the environment sync_app.py gives it [{state}: {ks}]")
+            # a pass inside the browser-free run stands only for the trees it ran on
+            bf_said["gates"] = {"isabi/build/verify_y.py": 1}
+            GATE_Z = "isabi: python build/verify_z18.py"
+
+            def stray_file() -> None:   # a gate that ran after the browser-free run writes into the lane's isabi tree
+                for lane_root in pf_store.glob("tl-*"):
+                    put(lane_root / "isabi" / "stray18.txt", "written by a gate\n")
+
+            hooks[f"after:gates:{GATE_Z}"] = stray_file
+            V.feature(S, "wt/t18tk", {"build/verify_y.py": "# gate y, t18tk\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18tk", gates=[GATE_Z], wait_s=0)
+            hooks.pop(f"after:gates:{GATE_Z}", None)
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF, f"gates:{GATE_Z}", GATE_Y_OWN] and not sandboxes(),
+                  f"18r a gate that passed inside the browser-free run runs again once the trees changed after it {ks}")
+            # nor when the change brings an isabi tool of its own (it may be the code that writes the passes)
+            V.feature(S, "wt/t18tt", {"build/verify_y.py": "# gate y, t18tt\n", "build/tool18tt.py": "t = 1\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18tt", wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF, GATE_Y_OWN],
+                  f"18r with an isabi tool in the change, no pass inside the browser-free run stands in for a gate {ks}")
+            # a gate set aside on this PC: the release does not run it, nor does the lane
+            real_gsa = RB.GSA.load
+            RB.GSA.load = lambda *_a, **_k: {"isabi/build/verify_y.py": {"since": "2026-12-09T10:00:00Z"}}
+            bf_said["gates"] = {}
+            try:
+                V.feature(S, "wt/t18sa", {"build/verify_y.py": "# gate y, t18sa\n"})
+                state, msg, out, ks = lane_ship(site_branch="wt/t18sa", wait_s=0)
+            finally:
+                RB.GSA.load = real_gsa
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF] and "set aside on this PC" in out
+                  and "ownGates" not in log_recs()[-1] and log_recs()[-1].get("checks") == 2,
+                  f"18r a listed gate the change edits that is set aside on this PC is not run, and says so [{state}: {ks}]")
+            # a lost race: checks of minutes are not run again at once by a command that does not wait
+            RB._tools_lane_push = lambda _wt, _tip, *, lock_id="": ("moved", "! [rejected] main (non-fast-forward) (test)")
+            try:
+                V.feature(S, "wt/t18mv", {"build/verify_y.py": "# gate y, t18mv\n"})
+                site_mv = mains()[1]
+                state, msg, out, ks = lane_ship(site_branch="wt/t18mv", wait_s=0)
+            finally:
+                RB._tools_lane_push = real_push
+            check(state == "WAITING" and "main moved 1 time" in msg and ks == ["static:syntax:site", BF, GATE_Y_OWN]
+                  and mains()[1] == site_mv and not sandboxes(),
+                  f"18r main moved under the push: with the release's own gates among the checks, no --wait means WAITING, "
+                  f"not a second run [{state}: {msg[:120]} {ks}]")
+            # a gate the change newly lists, and new arguments of the speed gate: the change's own, files unchanged
+            bf_said["gates"] = {}
+            sync_nl = (SYNC18.replace("]\nSPEED_GATE", '    ("isabi-app", "build/verify_unlisted18.mjs", "node"),\n'
+                                                      '    ("isabi-app", "build/verify_notyet18.mjs", "node"),\n]\nSPEED_GATE')
+                       .replace('SPEED_GATE_ARGS = ("--checks-only",)', 'SPEED_GATE_ARGS = ("--checks-only", "--nl18")'))
+            V.feature(S, "wt/t18nl", {"build/sync_app.py": sync_nl})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18nl", wait_s=0)
+            check(sync_nl.count("verify_unlisted18.mjs") == 1 and "--nl18" in sync_nl and state == "SHIPPED"
+                  and ks == ["static:syntax:site", BF, "gates:isabi-app: node build/verify_unlisted18.mjs",
+                             "gates:isabi-app: node build/verify_speed18.mjs --checks-only --nl18"]
+                  and "this change lists build/verify_unlisted18.mjs" in out,
+                  f"18r an isabi change that newly lists a gate already on isabi-app main runs it, and one that changes "
+                  f"the speed gate's arguments runs it with the new ones; a newly listed gate whose script is not in the "
+                  f"trees is left to the sync, which skips it [{state}: {msg[:120]} {ks}]")
+            # a change that brings an isabi tool: a browser-free run that passed (almost) no gate does not pass
+            site_fl = mains()[1]
+            bf_said["bare"] = True
+            try:
+                V.feature(S, "wt/t18fl", {"build/sync_app.py": sync_nl + "# fl\n"})
+                state, msg, out, ks = lane_ship(site_branch="wt/t18fl", wait_s=0)
+            finally:
+                bf_said["bare"] = False
+            check(state == "FAILED" and ks == ["static:syntax:site", BF] and "passed 0 gates, fewer than 2" in msg
+                  and mains()[1] == site_fl and not sandboxes(),
+                  f"18r a change to sync_app.py whose browser-free run exits 0 having run no gate: FAILED, nothing pushed "
+                  f"[{state}: {msg[:160]}]")
+            # lists the lane cannot read as plain lists, though main's can: not the lane's
+            line_ur, n0 = line_ids(), len(calls)
+            V.feature(S, "wt/t18ur", {"build/sync_app.py": sync_nl.replace("RELEASE_GATES = [\n", "RELEASE_GATES = [*_UNIT18,\n")})
+            lane_ur, out_ur = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18ur", push=True)
+            check(lane_ur is None and "RELEASE_GATES cannot be read as a plain list" in out_ur and calls[n0:] == []
+                  and mains()[1] == site_fl and line_ids() == line_ur and not sandboxes(),
+                  f"18r a change whose RELEASE_GATES no literal reading follows is not taken by the lane, though "
+                  f"SEED_RELEASE_GATES and the speed gate still read (it would know of no listed gate): nothing run or "
+                  f"pushed [{lane_ur} {out_ur[-160:]}]")
+            n0 = len(calls)
+            V.feature(S, "wt/t18us", {"build/release_scope.py": SCOPE18.replace(
+                '_X18 = ("isabi-app", "build/verify_scoped18.mjs", "node")', '_X18 = tuple(["isabi-app", "build/verify_scoped18.mjs", "node"])')})
+            lane_us, out_us = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18us", push=True)
+            check(lane_us is None and "release_scope.py names no gate the lane can read" in out_us and calls[n0:] == []
+                  and mains()[1] == site_fl and not sandboxes(),
+                  f"18r a change whose release_scope.py names its gates in a form the lane cannot read (main's it can): "
+                  f"not taken [{lane_us} {out_us[-160:]}]")
+            # the floor, at its edge: one pass short fails, the floor itself passes, a change with no isabi tool has none
+            bf_said["only"] = {"isabi-app/build/verify_py18.py"}
+            try:
+                V.feature(S, "wt/t18f1", {"build/sync_app.py": sync_nl + "# f1\n"})
+                state, msg, out, ks = lane_ship(site_branch="wt/t18f1", wait_s=0)
+                bf_said["only"] = set(BF_FLOOR18)
+                t_f2 = V.feature(S, "wt/t18f2", {"build/sync_app.py": sync_nl + "# f2\n"})
+                state2, msg2, out2, ks2 = lane_ship(site_branch="wt/t18f2", wait_s=0)
+                bf_said["only"] = set()
+                t_f3 = V.feature(S_app, "wt/t18f3", {"build/verify_read18.mjs": "// read, f3\n"})
+                state3, msg3, out3, ks3 = lane_ship(app_branch="wt/t18f3", wait_s=0)
+            finally:
+                bf_said["only"] = None
+            check(state == "FAILED" and "passed 1 gate, fewer than 2" in msg and state2 == "SHIPPED" and mains()[1] == t_f2
+                  and state3 == "SHIPPED" and BF in ks3 and mains()[0] == t_f3,
+                  f"18r the floor: one pass short of it FAILED, exactly it SHIPPED; an isabi-app change with a browser-free "
+                  f"run that passed nothing SHIPPED (no isabi tool, no floor) [{state} / {state2} / {state3}]")
+            # a gate lead runs by name in a scoped release (release_scope.py): edited, or newly mapped
+            SCOPED_OWN = "gates:isabi-app: node build/verify_scoped18.mjs"
+            V.feature(S_app, "wt/t18sc", {"build/verify_scoped18.mjs": "// run by name in a scoped release, changed\n"})
+            state, msg, out, ks = lane_ship(app_branch="wt/t18sc", wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:app", BF, SCOPED_OWN]
+                  and seen_units[SCOPED_OWN].get("timeout") == RB.TOOLS_LANE_SCOPED_TIMEOUT_S
+                  and seen_units[SCOPED_OWN].get("retry") is True and not seen_units[SCOPED_OWN].get("env")
+                  and "scoped release" in out and log_recs()[-1].get("ownGates") == [SCOPED_OWN.removeprefix("gates:")],
+                  f"18r a check lead runs by name in a scoped release, edited: it runs, as lead runs it [{state}: {ks}]")
+            V.feature(S, "wt/t18sm", {"build/release_scope.py": SCOPE18 + '_Y18 = ("isabi-app", "build/verify_unlisted18b.py", "python")\n'})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18sm", wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF, "gates:isabi-app: python build/verify_unlisted18b.py"],
+                  f"18r a check release_scope.py newly maps runs, its script unchanged [{state}: {msg[:120]} {ks}]")
+            # a failure, a battery, a leader's sync
+            t_r13 = V.feature(S, "wt/t18r13", {"build/sync_app.py": SYNC18 + "# r13\n"})
+            ticket_13 = RB._ticket_path({"site": {"branch": "wt/t18r13", "sha": t_r13}})
+            ticket_13.parent.mkdir(parents=True, exist_ok=True)
+            ticket_13.write_text('{"v": 2}\n', encoding="utf-8")
+            site_13 = mains()[1]
+            fail[BF] = 1
+            try:
+                state, msg, out, ks = lane_ship(site_branch="wt/t18r13", wait_s=0)
+            finally:
+                fail.pop(BF, None)
+            check(state == "FAILED" and ks == ["static:syntax:site", BF] and "nothing was pushed" in msg
+                  and mains()[1] == site_13 and not ticket_13.exists() and not sandboxes(),
+                  f"18r the browser-free gates fail: FAILED after one run (sync_app.py runs a failed gate again itself), "
+                  f"nothing pushed, a ticket of these commits taken away [{state}: {msg[:120]}]")
+            ticket_13.write_text('{"v": 2}\n', encoding="utf-8")
+            bat_now = [False]
+
+            def bat_exec(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+                if unit["key"] == BF:   # the PC goes on battery while the gates run, and one times out
+                    calls.append(unit["key"])
+                    bat_now[0] = True
+                    return 1
+                return bf_exec(unit, log, env, cwd)
+
+            RB._lead_exec, RB._on_battery = bat_exec, (lambda: bat_now[0])
+            try:
+                state, msg, out, ks = lane_ship(site_branch="wt/t18r13", wait_s=0)
+            finally:
+                RB._lead_exec, RB._on_battery = bf_exec, real_bat
+            check(state == "WAITING" and "while this PC ran on battery, so it is not counted" in msg
+                  and ks == ["static:syntax:site", BF] and mains()[1] == site_13 and ticket_13.exists() and not sandboxes(),
+                  f"18r the browser-free gates fail while the PC ran on battery: not counted (BATTERY, shown as WAITING), "
+                  f"nothing pushed, the ticket stays [{state}: {msg[:120]}]")
+            RB._inspect_leader_sync_mark = lambda *_a, **_k: ("live", {}, 0.0)
+            try:
+                state, msg, out, ks = lane_ship(site_branch="wt/t18r13", wait_s=0)
+            finally:
+                RB._inspect_leader_sync_mark = real_mark
+            check(state == "WAITING" and "a release leader is running sync_app.py on this PC" in msg
+                  and ks == ["static:syntax:site"] and mains()[1] == site_13 and ticket_13.exists(),
+                  f"18r while a release leader runs sync_app.py on this PC the browser-free gates are not started: WAITING "
+                  f"[{msg[:120]}]")
+            ticket_13.unlink(missing_ok=True)
+            # preflight: the same checks, nothing pushed
+            V.feature(S, "wt/t18r14", {"build/_sync18b.py": "b = 14\n", "build/verify_y.py": "# gate y, t18r14\n"})
+            bf_said["gates"] = {}
+            site_14, n0 = mains()[1], len(calls)
+            (st_p, msg_p), out_p = said(RB.preflight, S, holder="session 1", site_branch="wt/t18r14", tools_lane=True)
+            check(st_p == "PASSED" and calls[n0:] == ["static:syntax:site", BF, GATE_Y_OWN] and "passed 3 checks" in msg_p
+                  and mains()[1] == site_14 and not sandboxes(),
+                  f"18r preflight of such a change runs the same checks and pushes nothing [{st_p}: {msg_p[:120]}]")
+            # a module deleted: its import breaks every sync, so the gates run though no script is left to parse
+            git(S, "fetch", "-q", "origin")
+            git(S, "checkout", "-q", "-B", "wt/t18r6", "origin/main")
+            git(S, "rm", "-q", "--", "build/_sync18b.py")
+            git(S, "commit", "-q", "-m", "t18r6")
+            git(S, "push", "-q", "-f", "origin", "wt/t18r6")
+            state, msg, out, ks = lane_ship(site_branch="wt/t18r6", wait_s=0)
+            check(state == "SHIPPED" and ks == [BF]
+                  and "build/_sync18b.py, which a release gate, sync_app.py or release_batch.py loads or reads" in out,
+                  f"18r a module that sync_app.py loads, deleted: the browser-free gates run [{state}: {msg[:120]} {ks}]")
+        finally:
+            RB._lead_exec = fake_exec
+        outside(P, {"build/sync_app.py": None, "build/_sync18.py": None, "build/verify_post18.py": None},
+                "the stand-in sync_app.py goes")
+
+        # ------------------------------------------------------- 18ci. the tests GitHub CI runs on a push to main
+        # (owner 2026-12-10, "Have the tools lane run the tests of the code it changes"): a test a push runs that loads
+        # what the change touches runs in the lane first. A stand-in workflow on main; the stand-in tests are run by
+        # fake_exec like every other step here.
+        CI18 = ("# the stand-in of the push-to-main checks\n"
+                "name: Checks\n"
+                "on:\n"
+                "  push:\n"
+                "    branches: [main]\n"
+                "  workflow_dispatch:\n"
+                "jobs:\n"
+                "  checks:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "      - name: Offline checks\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                "          node --check build/verify_ci18b.mjs\n"
+                "          python3 -m py_compile build/ci18_mod.py\n"
+                "          python3 build/verify_ci18a.py\n"
+                '          node --no-warnings build/verify_ci18b.mjs --smoke > "$RUNNER_TEMP/b.log" || { tail -n 40 '
+                '"$RUNNER_TEMP/b.log"; exit 1; }\n'
+                '          python3 build/verify_ci18g.py --out "$RUNNER_TEMP/g.json"\n'
+                "          python3 build/verify_ci18o.py\n"
+                "          python3 build/verify_ci18p.py\n"
+                "          python3 build/ci18_report.py --json >/dev/null\n"
+                "          python3 build/ci18_stage.py out18\n"
+                "          python3 build/verify_deploy_preflight.py\n"
+                "      - name: One more\n"
+                "        timeout-minutes: 10\n"
+                "        run: python3 build/verify_ci18c.py   # a step of its own\n"
+                "      - name: Emergency deploy only\n"
+                "        if: inputs.deploy\n"
+                "        run: python3 build/verify_ci18d.py\n"
+                "  emergency:\n"
+                "    if: inputs.deploy\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python3 build/verify_ci18e.py\n")
+        MANUAL18 = ("on: workflow_dispatch\njobs:\n  go:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    "    - run: python3 build/verify_ci18f.py\n")
+        outside(P, {".github/workflows/ci18.yml": CI18, ".github/workflows/manual18.yml": MANUAL18,
+                    "build/verify_ci18a.py": "import ci18_mod  # the tool it tests\n",
+                    "build/ci18_mod.py": ("import importlib\n\nDATA = 'ci18_data.json'  # a data file it reads\n\n\n"
+                                          "def later():\n    import ci18_deep\n"
+                                          '    return importlib.import_module("ci18_dyn")\n'),
+                    "build/ci18_data.json": '{"v": 1}\n',
+                    "build/verify_ci18o.py": "o = 1\n", "build/verify_ci18p.py": "p = 1\n",
+                    "build/ci18_report.py": "import ci18_rep_dep  # a read-only report CI runs\n",
+                    "build/ci18_stage.py": "import ci18_rep_dep  # a tool CI runs that writes\n",
+                    "build/ci18_rep_dep.py": "r = 1\n",
+                    "build/ci18_deep.py": "d = 1\n", "build/ci18_dyn.py": "y = 1\n",
+                    "build/verify_ci18b.mjs": "import { x } from './_ci18.mjs';\nconst named = ['python', 'build/ci18_named.py'];\n",
+                    "build/_ci18.mjs": "export { y } from './ci18_js_deep.mjs';\nexport const x = 1;\n",
+                    "build/ci18_js_deep.mjs": "export const y = 2;\n", "build/ci18_named.py": "n = 1\n",
+                    "build/verify_ci18c.py": "import ci18_hub\n",
+                    # a hub that names other files in its text only (as release_batch.py names nearly every gate)
+                    "build/ci18_hub.py": "# ci18_deep.py, ci18_only_d.py and verify_ci18a.py are named here only\nh = 1\n",
+                    "build/verify_ci18d.py": "import ci18_only_d\n", "build/verify_ci18e.py": "import ci18_only_d\n",
+                    "build/verify_ci18f.py": "import ci18_only_d\n", "build/ci18_only_d.py": "o = 1\n",
+                    "build/verify_ci18g.py": "import ci18_deep\n"}, "a stand-in CI workflow and its tests")
+        GATE_CIA = "isabi: python build/verify_ci18a.py"
+        GATE_CIB = "isabi: node build/verify_ci18b.mjs --smoke"
+        GATE_CIC = "isabi: python build/verify_ci18c.py"
+        ci_units: dict[str, dict] = {}
+
+        def ci_exec(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+            ci_units[unit["key"]] = {**unit, "run_env": {**env, **(unit.get("env") or {})}}
+            return fake_exec(unit, log, env, cwd)
+
+        def ci_delete(branch: str, rel: str) -> None:
+            git(S, "fetch", "-q", "origin")
+            git(S, "checkout", "-q", "-B", branch, "origin/main")
+            git(S, "rm", "-q", "--", rel)
+            git(S, "commit", "-q", "-m", branch)
+            git(S, "push", "-q", "-f", "origin", branch)
+
+        RB._lead_exec = ci_exec
+        try:
+            t_ci1 = V.feature(S, "wt/t18ci1", {"build/ci18_deep.py": "d = 2\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18ci1", wait_s=0)
+            u_a = ci_units.get(f"gates:{GATE_CIA}") or {}
+            rec = log_recs()[-1]
+            check(state == "SHIPPED" and ks == ["static:syntax:site", f"gates:{GATE_CIA}"] and mains()[1] == t_ci1
+                  and "GitHub CI runs it on every push to main, and it loads isabi/build/ci18_deep.py, which this change edits" in out
+                  and u_a.get("ci") is True and u_a.get("retry") is True and u_a.get("timeout") == RB.TOOLS_LANE_CI_TIMEOUT_S
+                  and "tl-" in str(u_a.get("run_env", {}).get("ISABI_ROOT") or "")
+                  and str(u_a.get("run_env", {}).get("ISABI_APP_SRC") or "").replace("\\", "/").endswith("/isabi-app")
+                  and "ISABI_SYNC_IN_PROGRESS" not in (u_a.get("env") or {})
+                  and rec.get("ciTests") == [GATE_CIA] and "CI's tests" in out and not sandboxes(),
+                  f"18ci a tool that a CI test loads (through a module it imports, by a lazy import) is changed: that test "
+                  f"runs in the lane before the push, from the lane's trees, for its own limit and once more after a "
+                  f"failure; the batch log names it [{state}: {msg[:120]} {ks}]")
+            check("verify_ci18g.py" in out and "cannot run it as written" in out
+                  and not any("verify_ci18g" in k for k in ks) and not any("verify_ci18c" in k for k in ks)
+                  and not any(x in k for k in ks for x in ("verify_ci18d", "verify_ci18e", "verify_ci18f")),
+                  f"18ci and not: a test whose arguments are the runner's shell's (said, not run), a test whose module "
+                  f"names the file in its text only, a step or job with `if:` (the emergency deploy's), a workflow that "
+                  f"does not run on push {ks}")
+            picked: dict[str, list[str]] = {}
+            for br, repo_c, files in (("wt/t18ci2", S, {"build/_ci18.mjs": "export { y } from './ci18_js_deep.mjs';\nexport const x = 2;\n"}),
+                                      ("wt/t18ci3", S, {"build/ci18_named.py": "n = 2\n"}),
+                                      ("wt/t18ci4", S, {"build/verify_ci18c.py": "import ci18_hub  # edited\n"}),
+                                      ("wt/t18ci5", S, {"build/ci18_hub.py": "h = 2\n"}),
+                                      ("wt/t18ci6", S, {"build/tool18ci_none.py": "t = 1\n"}),
+                                      ("wt/t18ci7", S, {"build/ci18_only_d.py": "o = 2\n"}),
+                                      ("wt/t18ci8", S, {"build/ci18_dyn.py": "y = 2\n"}),
+                                      ("wt/t18ci9", S, {"build/ci18_js_deep.mjs": "export const y = 3;\n"}),
+                                      ("wt/t18ci10", S_app, {"build/_ci18.mjs": "// isabi-app's own, of the same name\n"}),
+                                      ("wt/t18ci11", S, {"build/ci18_data.json": '{"v": 2}\n'})):
+                V.feature(repo_c, br, files)
+                st_c, _m_c, _o_c, k_c = lane_ship(wait_s=0, **({"app_branch": br} if repo_c == S_app else {"site_branch": br}))
+                picked[br] = [st_c, *(k.removeprefix("gates:") for k in k_c if k.startswith("gates:"))]
+            check(picked == {"wt/t18ci2": ["SHIPPED", GATE_CIB], "wt/t18ci3": ["SHIPPED", GATE_CIB],
+                             "wt/t18ci4": ["SHIPPED", GATE_CIC], "wt/t18ci5": ["SHIPPED", GATE_CIC],
+                             "wt/t18ci6": ["SHIPPED"], "wt/t18ci7": ["SHIPPED"], "wt/t18ci8": ["SHIPPED", GATE_CIA],
+                             "wt/t18ci9": ["SHIPPED", GATE_CIB], "wt/t18ci10": ["SHIPPED"],
+                             "wt/t18ci11": ["SHIPPED", GATE_CIA]},
+                  f"18ci which CI test runs: the one a JavaScript helper it imports is changed in (with CI's own arguments, "
+                  f"not the shell's redirection), the one whose own text names the file, the test itself, the module it "
+                  f"imports, a module loaded by import_module at depth, a file a helper imports, a data file a module it "
+                  f"imports names; none for a tool no CI test loads, nor for one only an emergency or manual step loads, "
+                  f"nor for an isabi-app file that shares an isabi file's name (CI checks out isabi alone) {picked}")
+            V.feature(S, "wt/t18cin", {"build/ci18_deep.py": "d = 3\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cin", gates=[GATE_CIA], wait_s=0)
+            u_n = ci_units.get(f"gates:{GATE_CIA}") or {}
+            check(state == "SHIPPED" and ks == ["static:syntax:site", f"gates:{GATE_CIA}"]
+                  and log_recs()[-1].get("ciTests") == [GATE_CIA] and u_n.get("timeout") == 3600
+                  and "tl-" in str(u_n.get("run_env", {}).get("ISABI_ROOT") or "") and not u_n.get("browser_free_key"),
+                  f"18ci a CI test the session also names runs once, as named (its 3600 s), with CI's ISABI_ROOT on the "
+                  f"lane's trees [{state}: {ks}]")
+            # CI's commands that are no check: a read-only one the lane knows runs; any other is named, not run.
+            saved_runs = RB._TOOLS_LANE_CI_TOOL_RUNS
+            RB._TOOLS_LANE_CI_TOOL_RUNS = {**saved_runs, ("build/ci18_report.py", ("--json",)): ("ISABI_TIER_SHADOW_LOG",)}
+            try:
+                V.feature(S, "wt/t18cit", {"build/ci18_rep_dep.py": "r = 2\n"})
+                state, msg, out, ks = lane_ship(site_branch="wt/t18cit", wait_s=0)
+            finally:
+                RB._TOOLS_LANE_CI_TOOL_RUNS = saved_runs
+            u_t = ci_units.get("ci:isabi: python build/ci18_report.py --json") or {}
+            shadow_t = str((u_t.get("run_env") or {}).get("ISABI_TIER_SHADOW_LOG") or "")
+            check(state == "SHIPPED" and ks == ["static:syntax:site", "ci:isabi: python build/ci18_report.py --json"]
+                  and u_t.get("argv", [])[1:] == ["build/ci18_report.py", "--json"] and "tl-" in str(u_t.get("cwd") or "")
+                  and "ci-tool-reads-nothing-of-this-pc" in shadow_t and not pathlib.Path(shadow_t).exists()
+                  and "build/ci18_stage.py out18" in out and "it is a tool, not a check" in out
+                  and log_recs()[-1].get("ciTests") == ["isabi: python build/ci18_report.py --json"],
+                  f"18ci a read-only tool CI runs on push runs in the lane from its own command (no stand-in --json "
+                  f"redirection), what it would read of this PC pointed at a path that is not there, as on CI's runner; "
+                  f"a tool that may write is named, not run [{state}: {ks}]")
+            site_cf = mains()[1]
+            t_cf = V.feature(S, "wt/t18cif", {"build/ci18_deep.py": "d = 4\n"})
+            ticket_cf = RB._ticket_path({"site": {"branch": "wt/t18cif", "sha": t_cf}})
+            ticket_cf.parent.mkdir(parents=True, exist_ok=True)
+            ticket_cf.write_text('{"v": 2}\n', encoding="utf-8")
+            fail["verify_ci18a"] = 2
+            try:
+                state, msg, out, ks = lane_ship(site_branch="wt/t18cif", wait_s=0)
+            finally:
+                fail.pop("verify_ci18a", None)
+            check(state == "FAILED" and ks == ["static:syntax:site", f"gates:{GATE_CIA}", f"gates:{GATE_CIA}"]
+                  and "nothing was pushed" in msg and mains()[1] == site_cf and not ticket_cf.exists() and not sandboxes(),
+                  f"18ci a CI test that fails twice: FAILED, nothing pushed, a ticket of the same commits taken away; the "
+                  f"broken tool never reaches main [{state}: {msg[:160]} {ks}]")
+            site_cd = mains()[1]
+            ci_delete("wt/t18cie", "build/verify_ci18c.py")
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cie", wait_s=0)
+            check(state == "FAILED" and "is not in this batch" in msg and mains()[1] == site_cd
+                  and "this change deletes it (CI would fail on main without it)" in out,
+                  f"18ci a change that deletes a test CI runs: FAILED, nothing pushed [{state}: {msg[:160]}]")
+            ci_delete("wt/t18cid", "build/ci18_deep.py")
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cid", wait_s=0)
+            check(state == "SHIPPED" and ks == [f"gates:{GATE_CIA}"]
+                  and "it loads isabi/build/ci18_deep.py, which this change deletes" in out,
+                  f"18ci a module a CI test imports, deleted: that test runs (by the module's name), no script left to "
+                  f"parse [{state}: {msg[:120]} {ks}]")
+            # A CI test that is also a release gate the change edits (b.): one run. One the release runs only after a
+            # sync is run as CI runs it, right after the push; the other as the release runs it, both marks kept.
+            outside(P, {"build/sync_app.py": ('RELEASE_GATES = [\n    ("isabi", "build/verify_ci18o.py", "python"),\n'
+                                              '    ("isabi", "build/verify_ci18p.py", "python"),\n]\n'
+                                              'POST_SYNC_ONLY_GATES = (("isabi", "build/verify_ci18p.py"),)\n')},
+                    "a stand-in sync_app.py that lists two of the CI tests")
+            GATE_CIO, GATE_CIP = "isabi: python build/verify_ci18o.py", "isabi: python build/verify_ci18p.py"
+            V.feature(S, "wt/t18cip", {"build/verify_ci18p.py": "p = 2\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cip", wait_s=0)
+            u_p = ci_units.get(f"gates:{GATE_CIP}") or {}
+            rec = log_recs()[-1]
+            check(state == "SHIPPED" and ks == ["static:syntax:site", f"gates:{GATE_CIP}"]
+                  and "its first run is the next release's sync" not in out
+                  and "ISABI_SYNC_IN_PROGRESS" not in (u_p.get("run_env") or {})
+                  and rec.get("ciTests") == [GATE_CIP] and rec.get("ownGates") == [GATE_CIP],
+                  f"18ci a gate the release runs only after a sync, edited, that CI runs on every push: CI's run takes "
+                  f"its place, as CI runs it (no sync flag) [{state}: {msg[:120]} {ks}]")
+            site_pf = mains()[1]
+            V.feature(S, "wt/t18cipf", {"build/verify_ci18p.py": "p = 3\n"})
+            fail["verify_ci18p"] = 2
+            try:
+                state, msg, out, ks = lane_ship(site_branch="wt/t18cipf", wait_s=0)
+            finally:
+                fail.pop("verify_ci18p", None)
+            check(state == "FAILED" and "reads app/, which only a sync writes" in msg and "--no-tools-lane" in msg
+                  and mains()[1] == site_pf,
+                  f"18ci such a gate failing in the lane: FAILED, nothing pushed, and the message says the line (where a "
+                  f"sync runs first) is the way for a change that needs its own sync [{state}: {msg[-220:]}]")
+            V.feature(S, "wt/t18cio", {"build/verify_ci18o.py": "o = 2\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cio", wait_s=0)
+            u_o = ci_units.get(f"gates:{GATE_CIO}") or {}
+            rec = log_recs()[-1]
+            check(state == "SHIPPED" and ks == ["static:syntax:site", f"gates:{GATE_CIO}"]
+                  and u_o.get("own") is True and u_o.get("ci") is True
+                  and u_o.get("timeout") == max(RB.LEAD_GATE_TIMEOUT_S, RB.TOOLS_LANE_CI_TIMEOUT_S)
+                  and (u_o.get("run_env") or {}).get("ISABI_SYNC_IN_PROGRESS") == "1"
+                  and rec.get("ciTests") == [GATE_CIO] and rec.get("ownGates") == [GATE_CIO],
+                  f"18ci a listed release gate, edited, that CI also runs: once, as the release runs it, the longer limit, "
+                  f"counted in both lists [{state}: {ks}]")
+            # A STATIC_GATES command CI also runs: not run twice while it is there; deleted, it fails (the static step
+            # leaves a missing script out, and CI would fail on main without it).
+            SG18 = "static:isabi/build/verify_deploy_preflight.py"
+            outside(P, {"build/verify_deploy_preflight.py": "# a stand-in of a static gate CI also runs\n"},
+                    "a stand-in static gate")
+            V.feature(S, "wt/t18cis0", {"build/verify_deploy_preflight.py": "# edited\n"})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cis0", wait_s=0)
+            check(state == "SHIPPED" and ks == [SG18, "static:syntax:site"],
+                  f"18ci a static gate CI also runs, edited: it runs once, in the static step [{state}: {ks}]")
+            site_sg = mains()[1]
+            ci_delete("wt/t18cis", "build/verify_deploy_preflight.py")
+            state, msg, out, ks = lane_ship(site_branch="wt/t18cis", wait_s=0)
+            check(state == "FAILED" and "is not in this batch" in msg and mains()[1] == site_sg
+                  and "this change deletes it (CI would fail on main without it)" in out,
+                  f"18ci a static gate CI also runs, deleted: FAILED, nothing pushed [{state}: {msg[:160]} {ks}]")
+        finally:
+            RB._lead_exec = fake_exec
+        outside(P, {".github/workflows/ci18.yml": None, ".github/workflows/manual18.yml": None, "build/sync_app.py": None,
+                    "build/verify_deploy_preflight.py": None},
+                "the stand-in CI workflows, sync_app.py and static gate go")
+        # How a workflow is read, layouts the stand-in above does not use; and a walk cut short.
+        wf_dir = tmp / "ci18wf"
+        put(wf_dir / ".github" / "workflows" / "a.yml",
+            "on: [push, workflow_dispatch]\njobs:\n  a:\n    steps:\n    - name: flat list\n      run: |\n"
+            "        python3 build/verify_flat18.py   # a comment\n        python3 -m py_compile build/verify_pyc18.py\n"
+            "        node --check build/verify_chk18.mjs\n        python3 build/tool_not_a_check18.py\n"
+            "        python3 build/verify_fd18.py 2>&1 | tee fd.log\n        python3 -X utf8 build/verify_xf18.py\n"
+            "        FOO=1 python3 build/verify_env18.py\n        node --experimental-vm-modules build/verify_vm18.mjs\n"
+            "        python3 ./build/verify_dot18.py\n")
+        put(wf_dir / ".github" / "workflows" / "b.yaml",
+            '"on":\n  push:\njobs:\n  b:\n    runs-on: x\n    steps:\n      - run: node build/verify_q18.mjs --x=1\n'
+            '      - run: "python3 build/verify_qr18.py"\n')
+        put(wf_dir / ".github" / "workflows" / "c.yml",
+            "on:\n  pull_request:\njobs:\n  c:\n    steps:\n      - run: python3 build/verify_pr18.py\n")
+        put(wf_dir / ".github" / "workflows" / "d.txt", "on: push\njobs:\n  d:\n    steps:\n      - run: python3 build/verify_txt18.py\n")
+        ci_read = RB._tools_lane_ci_tests(wf_dir)
+        check(ci_read == [("build/verify_flat18.py", "python", (), False, True),
+                          ("build/tool_not_a_check18.py", "python", (), False, False),
+                          ("build/verify_fd18.py", "python", (), False, True),
+                          ("build/verify_xf18.py", "python", (), False, True),
+                          ("build/verify_env18.py", "python", (), True, True),
+                          ("build/verify_vm18.mjs", "node", (), True, True),
+                          ("build/verify_dot18.py", "python", (), False, True),
+                          ("build/verify_q18.mjs", "node", ("--x=1",), False, True),
+                          ("build/verify_qr18.py", "python", (), False, True)],
+              f"18ci a workflow is read with a step list at the indent of `steps:`, `on:` inline or quoted, a quoted "
+              f"run; a shell comment and a file descriptor before a redirection are no arguments; a flag may take a "
+              f"value (only a harmless one runs as written); a VAR=x before the command is the shell's; ./build/ is "
+              f"build/; py_compile and node --check run no script; a script "
+              f"that is no check is read as a tool; a pull-request-only workflow and a file that is no workflow are not "
+              f"read {ci_read}")
+        put(wf_dir / "build" / "verify_cap18.py", "import cap18_a\n")
+        put(wf_dir / "build" / "cap18_a.py", "import cap18_b\n")
+        put(wf_dir / "build" / "cap18_b.py", "b = 1\n")
+        put(wf_dir / "build" / "other18.py", "o = 1\n")
+        put(wf_dir / ".github" / "workflows" / "a.yml", "on: push\njobs:\n  a:\n    steps:\n      - run: python3 build/verify_cap18.py\n")
+        for gone in ("b.yaml", "c.yml", "d.txt"):
+            (wf_dir / ".github" / "workflows" / gone).unlink()
+        git(wf_dir, "init", "-q")
+        git(wf_dir, "add", "-A")
+        plan_other = {"site": {"changes": [{"path": "build/other18.py", "oid": "x"}]}}
+        plan_deep = {"site": {"changes": [{"path": "build/cap18_b.py", "oid": "x"}]}}
+        not_cut = [u["gate"] for u in RB._tools_lane_ci_units(plan_other, wf_dir, wf_dir)]
+        deep_ok = [u["gate"] for u in RB._tools_lane_ci_units(plan_deep, wf_dir, wf_dir)]
+        saved_max = RB._TOOLS_LANE_REACH_MAX
+        RB._TOOLS_LANE_REACH_MAX = 2
+        try:
+            cut = RB._tools_lane_ci_units(plan_other, wf_dir, wf_dir)
+        finally:
+            RB._TOOLS_LANE_REACH_MAX = saved_max
+        check(not_cut == [] and deep_ok == ["isabi: python build/verify_cap18.py"]
+              and [u["gate"] for u in cut] == ["isabi: python build/verify_cap18.py"]
+              and "loads more files than the lane follows" in cut[0]["why"],
+              f"18ci a test whose walk stops at the lane's limit counts as loading every change (it runs) "
+              f"{not_cut} {deep_ok} {[u['why'][:80] for u in cut]}")
+        # the lists, read from files that are not all there or do not parse
+        lists_dir = tmp / "lists18"
+        put(lists_dir / "build" / "sync_app.py", "RELEASE_GATES = [\n")
+        git(lists_dir, "init", "-q")
+        git(lists_dir, "add", "-A")
+        lists_bad = RB._tools_lane_sync_lists(lists_dir)
+        put(lists_dir / "build" / "sync_app.py", 'RELEASE_GATES = [("isabi", "build/verify_z.py", "python")]\n'
+                                                  'RELEASE_GATES = [("isabi", "build/verify_w.py", "python"), 7]\n')
+        for rel18, body18 in (("build/verify_w.py", "from . import rel18\nimport helper18, os.path as p\nopen('data18.json')\n"),
+                              ("build/helper18.py", "def later():\n    from deep18 import x\n"), ("build/deep18.py", "x = 1\n"),
+                              ("build/data18.json", "{}\n"), ("build/rel18.py", "r = 1\n"), ("build/verify_z.py", "# z\n")):
+            put(lists_dir / rel18, body18)
+        git(lists_dir, "add", "-A")
+        lists_last = RB._tools_lane_sync_lists(lists_dir)
+        reach18 = {rel for _repo, rel in lists_last["reached"]}
+        boot18 = RB._tools_lane_own_gates({"app": {"changes": [{"path": "build/verify_boot_saved_scope.mjs", "oid": "x"}]}},
+                                          lists_last, lists_dir, lists_dir)
+        check([(u["gate"], u["retry"], u["timeout"]) for u in boot18]
+              == [("isabi-app: node build/verify_boot_saved_scope.mjs", True, RB.MAIN_SUITE_TIMEOUT_S["build/verify_boot_saved_scope.mjs"])]
+              and RB.MAIN_SUITE_TIMEOUT_S["build/verify_boot_saved_scope.mjs"] == 1800,
+              f"18r the boot suite, edited, runs for lead's own limit for it and once more {boot18}")
+        check(not any(RB._TOOLS_LANE_SCAN_RE.search((BUILD / f).read_bytes())
+                      for f in ("release_batch.py", "sync_app.py", "verify_release_catch_up.py")),
+              "18r neither the release tools nor this gate read as a gate that lists build/ files (a pattern quoted in "
+              "their text would send every unlisted check of isabi through the browser-free run)")
+        check(lists_bad["gates"] == [] and RB._tools_lane_reaches_sync(
+                  {"site": {"changes": [{"path": "build/sync_app.py", "oid": "x"}]}}, lists_bad) == "it changes build/sync_app.py"
+              and lists_last["gates"] == [("isabi", "build/verify_w.py", "python", ())]
+              and {"build/verify_w.py", "build/helper18.py", "build/deep18.py", "build/data18.json"} <= reach18
+              and "build/rel18.py" not in reach18
+              and not RB._tools_lane_own_gates(
+                  {"site": {"changes": [{"path": "build/verify_w.py", "oid": ""}]}}, lists_last, lists_dir, lists_dir),
+              f"18r the lists: a sync_app.py that does not parse lists nothing (a change to it still runs the browser-free "
+              f"gates by its name); the last assignment counts, as when it runs; what a gate imports (a lazy import too, "
+              f"at any depth) and reads is reached, a relative import names no build/ module; a listed gate the change "
+              f"deletes runs nowhere {sorted(reach18)}")
+
         src_rb = (BUILD / "release_batch.py").read_text(encoding="utf-8")
         check(src_rb.count("tools_lane=not args.no_tools_lane") == 2
               and "lane = None if args.no_tools_lane else _tools_lane(cwd, holder=args.holder" in src_rb

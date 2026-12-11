@@ -129,6 +129,43 @@ def main() -> int:  # noqa: PLR0915
         os.environ.pop(RB._DRIVE_SCOPED_FIRST_ENV, None)
         os.environ.pop(RB.MICRO_LANE_MAX_BYPASS_ENV, None)
 
+        # ------------------------------------------------------------------ 0. sync_app.py's lists read as plain lists
+        # The scoped classifier and the tools lane (release_batch.py _tools_lane_listed_gates) know the release gates
+        # only through a literal reading of RELEASE_GATES: a rewrite that still runs (`[*_CORE, *_BROWSER]`) would
+        # leave both blind without a word. This gate is in the browser-free tier, so the lane runs it on such a change.
+        check(len(real_known) >= 100,
+              f"0 sync_app.py RELEASE_GATES reads as a plain literal list ({len(real_known)} gates read; 100 at least)")
+        # The same for the tests GitHub CI runs on a push to main (release_batch.py _tools_lane_ci_tests, c. of the
+        # tools lane's own checks): a workflow rewritten so that its reading finds no test would leave the lane running
+        # none of them, with no word. A change to a workflow goes through the line, where this gate runs.
+        # Pinned against a plain reading of the same file: every check the workflow runs by `python3|node build/<check>`
+        # (a `node --check` aside) is read, by name, so no layout the reader misses can drop one without this failing.
+        # A check run only in a step with `if:` would have to be named here (none is: the emergency deploy runs
+        # verify_live_parity.mjs and verify_r2_seed_parity.py with arguments of its own, and the push-time steps run them
+        # too).
+        import re as _re  # noqa: PLC0415
+        wf_text = (BUILD.parent / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+        plain = {m.group(2) for m in _re.finditer(r"\b(?:python3?|node)((?:\s+-[-\w]+)*)\s+(?:\./)?(build/(?:verify|audit|"
+                                                  r"check)_[\w.-]+\.(?:py|mjs|cjs|js))", wf_text)
+                 if "--check" not in m.group(1).split()}
+        ci_real = RB._tools_lane_ci_tests(BUILD.parent)
+        ci_checks = {rel for rel, _i, _a, _s, is_check in ci_real if is_check}
+        # A check whose command the lane could only name (shell variables, quotes, an odd interpreter flag) would never
+        # run before the push again: every check CI runs must be one the lane can run as written.
+        ci_named_only = sorted(rel for rel, _i, _a, sh, is_check in ci_real if is_check and sh)
+        check(ci_checks == plain and len(ci_checks) >= 25 and not ci_named_only
+              and {"build/verify_release_batch.py", "build/verify_release_batch_cap.py", "build/verify_release_lead.py",
+                   "build/verify_release_catch_up.py"} <= ci_checks
+              and ("build/verify_live_parity.mjs", "node", ("--smoke-browser",), False, True) in ci_real
+              and ("build/verify_live_parity.mjs", "node", (), False, True) not in ci_real
+              and not any(rel == "build/verify_r2_seed_parity.py" and args for rel, _i, args, _s, _c in ci_real)
+              and ("build/tier_shadow_report.py", "python", ("--json",), False, False) in ci_real
+              and not any(rel == "build/release_lock.py" for rel, *_x in ci_real),
+              f"0b .github/workflows/deploy.yml reads as the tests a push to main runs ({len(ci_checks)} checks read, the "
+              f"same as a plain reading finds: {sorted(plain ^ ci_checks) or 'no difference'}; the four release-tool tests "
+              f"among them; none the lane could only name: {ci_named_only or 'none'}), and not the emergency deploy's "
+              "steps (its lock, its live parity run, its seed checks)")
+
         # ------------------------------------------------------------------ 1. Pure classifier: positive scoped cases
         svg_html = BASE_HTML.replace(
             b'<rect x="9" y="9" width="6" height="6"/>',
