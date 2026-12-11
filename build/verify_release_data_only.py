@@ -409,13 +409,16 @@ def run_tests(*, wait_only: bool = False) -> None:
                 hdr = sa.expected_synced_js_header
                 (sg_app / "js" / "app.js").write_bytes(sg_app_src)
                 (sg_app / "js" / "i18n.js").write_bytes(sg_i18n_src)
-                (sg_site / "app" / "js" / "app.js").write_bytes(
-                    hdr("js/app.js", sg_app_src) + b"function normTicketNo(t){return t}function ticketExists(){}\n"
-                )
+                sg_app_shipped = hdr("js/app.js", sg_app_src) + b"function normTicketNo(t){return t}function ticketExists(){}\n"
+                (sg_site / "app" / "js" / "app.js").write_bytes(sg_app_shipped)
                 (sg_site / "app" / "js" / "i18n.js").write_bytes(
                     hdr("js/i18n.js", sg_i18n_src, split_i18n=True) + b"const DICT={en:{}};\n"
                 )
                 (sg_site / "app" / "js" / "i18n_ar.js").write_bytes(hdr("js/i18n_ar.js", sg_i18n_src) + b"registerLocale('ar',{});\n")
+                # The hashed twins the shipped index.html loads (__MFG_ASSET_MAP): the app's must carry the source
+                # for the seed gates (removed, the page never started: 2026-12-11 top-up), a split locale's goes.
+                (sg_site / "app" / "js" / "app.abcdef0123.js").write_bytes(sg_app_shipped)
+                (sg_site / "app" / "js" / "i18n_ar.abcdef0123.js").write_bytes((sg_site / "app" / "js" / "i18n_ar.js").read_bytes())
                 (sg_site / "app" / "js" / "i18n_fr.js").write_bytes(hdr("js/i18n_fr.js", sg_i18n_src) + b"registerLocale('fr',{});\n")
                 _git(sg_site, "add", "build/sync_app.py", "app/js")
                 _git(sg_site, "commit", "-q", "-m", "commit sync_app SEED_RELEASE_GATES")
@@ -429,6 +432,9 @@ def run_tests(*, wait_only: bool = False) -> None:
                     "assert 'WT-ONLY' not in src, 'seed gates must read the committed source, not the isabi-app working tree'\n"
                     "assert 'const DICT = {' in pathlib.Path('js/i18n.js').read_text(encoding='utf-8'), 'seed gates must read source i18n.js'\n"
                     "assert not pathlib.Path('js/i18n_ar.js').exists() and not pathlib.Path('js/i18n_fr.js').exists(), 'bundle-only split locale files must be removed for seed gates'\n"
+                    "tw = pathlib.Path('js/app.abcdef0123.js')\n"
+                    "assert tw.is_file() and '\\n  function normTicketNo(' in tw.read_text(encoding='utf-8'), 'the hashed twin the page loads must carry the source, not vanish'\n"
+                    "assert not pathlib.Path('js/i18n_ar.abcdef0123.js').exists(), 'a split locale twin is bundle-only and goes'\n"
                     "roster = pathlib.Path('js/local_dev_roster.js').read_text(encoding='utf-8')\n"
                     "assert 'wt-only-roster-marker' in roster, 'the staged working-tree dev roster must survive the source restore'\n"
                     "core_h = hashlib.sha256(pathlib.Path('js/seed_core.json').read_bytes()).hexdigest()[:10]\n"

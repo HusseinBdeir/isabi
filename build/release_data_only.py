@@ -581,17 +581,30 @@ def _check_bundle_from_app_source(shipped_js: dict[str, bytes], src_js: dict[str
 
 def _restore_app_source_js(suite_dir: Path, src_js: dict[str, bytes]) -> tuple[int, int]:
     """Put isabi-app's source js/**/*.js over the shipped bundle and remove bundle-only *.js (the split locale
-    files), keeping the candidate seed_manifest.js and the dev roster as staged. Seed JSON and every other file
-    are left alone. Returns (restored, removed)."""
+    files), keeping the candidate seed_manifest.js and the dev roster as staged. A hashed twin js/<name>.<10 hex>.js
+    is what the shipped index.html loads (__MFG_ASSET_MAP), so it gets the same source (or the kept file) instead of
+    being removed: removed, the page never started and every browser seed gate failed on `window.STATE` (the
+    2026-12-11 top-up). Seed JSON and every other file are left alone. Returns (restored, removed)."""
     suite_res = suite_dir.resolve()
     restored = removed = 0
     js_dir = suite_dir / "js"
     if js_dir.is_dir():
         for p in sorted(js_dir.rglob("*.js")):
             rel = p.relative_to(suite_dir).as_posix()
-            if p.is_file() and rel not in src_js and rel not in _SEED_GATE_KEEP_JS:
-                p.unlink()
-                removed += 1
+            if not p.is_file() or rel in src_js or rel in _SEED_GATE_KEEP_JS:
+                continue
+            hm_twin = _HASHED_JS_RE.match(rel)
+            canon = f"{hm_twin.group(1)}.js" if hm_twin else ""
+            if canon in _SEED_GATE_KEEP_JS and (suite_dir / canon).is_file():
+                p.write_bytes((suite_dir / canon).read_bytes())
+                restored += 1
+                continue
+            if canon and canon in src_js:
+                p.write_bytes(src_js[canon])
+                restored += 1
+                continue
+            p.unlink()
+            removed += 1
     for rel, data in sorted(src_js.items()):
         if rel in _SEED_GATE_KEEP_JS:
             continue
