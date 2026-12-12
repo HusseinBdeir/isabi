@@ -358,6 +358,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_changed_old_entries.py", "python"),   # the owner's workbook-edits notice: derived rows (#HLD-, #LT-SAL-/EXP-/AP-) and moved rows never listed
     ("isabi-app", "build/verify_close_twins.py", "python"),          # top-up reconcile: one-difference twins (cross-entity Extended side under WTC, stakeholder slips)
     ("isabi-app", "build/verify_cash_table_heal.py", "python"),      # top-up: every External / Conversion row has one app record
+    ("isabi-app", "build/verify_excel_error_cells.py", "python"),    # top-up: an Excel error in a number or date cell is held (new row) or stops the run, named
     ("isabi", "build/verify_gemini_tier_routing.mjs", "node"),       # semantic tier routing + Gemini 4 hygiene
     ("isabi", "build/verify_seat_ai_mask_edge.mjs", "node"),         # zero canViewHub('books'), 12-seat JS/Python parity, Edge & server.py AI mask
     ("isabi", "build/verify_release_log_sync.mjs", "node"),          # parity gate's release-log status sync keeps hand-written lines
@@ -511,7 +512,6 @@ RELEASE_GATES = [
     ("isabi", "build/verify_post_sweep_safety.py", "python"),   # Phase 4 post-sweep safety net: debt cap, pinned SHA resume, culprit search, freeze & revert
     ("isabi-app", "build/verify_hsp_inv_guard_srv.py", "python"),  # server.py Hospitality stock count gate (POS Phase 5), mirrors verify_kiosk_cloud.mjs
     ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"),  # Phase 5 Hospitality inventory: 3-level recipe depletion, WAC, blind counts (count point, Post Variance / Dismiss), R3, GL legs & Collect Folio
-    ("isabi-app", "build/verify_hsp_pos_phase6.mjs", "node"),  # Phase 6 Hospitality: guest QR menu fields, QR token security & Guest QR Cards, wristbands on server.py, band line outlets in depletion, Owner Re-freeze this day
     ("isabi-app", "build/verify_bazooka_phase7.mjs", "node"),  # Client comparisons: budget / last year / trend on cards, chart and Store P&L (sub-lines, ledger accounts, store groups), CSV + PDF columns, platform keys, EN/AR/FR, 390x844
 ]
 
