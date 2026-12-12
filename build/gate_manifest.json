@@ -150,6 +150,51 @@
       "costSecs": 0.14,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_staff_company_routes.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 23,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_lions_wtc_base.mjs": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 90,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_kept_app_entries.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 8,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_cashflow_behind.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_changed_old_entries.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 10,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_truck_log_reopen.py": {
       "covers": [
         "mfg"
