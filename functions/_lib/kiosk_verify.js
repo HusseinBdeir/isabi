@@ -787,6 +787,10 @@ async function handleStationKeyAdmin(env, op, body, session, nowMs, nowIso) {
 // Ids arrive from tablets and are echoed back into other tablets' pages, so only plain id characters pass.
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 const SAFE_QR_TOKEN_RE = /^qrt_[a-z0-9]{2,6}_[a-f0-9]{12,24}$/;
+// Phase 6 wristbands: WB-<12 hex of the band's salted key>; only key hashes are ever sent.
+const POS_BAND_ID_RE = /^WB-[A-F0-9]{12}$/;
+const POS_BAND_KEY_RE = /^[a-f0-9]{16}$/;
+const POS_BAND_MAX_LIMIT_USD = 5000;
 const POS_MAX_SALES_PER_REQUEST = 100;
 const POS_MAX_SALE_JSON_BYTES = 20000;
 
@@ -804,6 +808,54 @@ async function resolveFloorQrToken(company, codeOrId, rawToken) {
   if (SAFE_QR_TOKEN_RE.test(tok)) return tok;
   const h = await sha256Hex(`${String(company || '').trim().toLowerCase()}:${String(codeOrId || '').trim()}`);
   return `qrt_${posCompanyTag3(company)}_${h.slice(0, 12)}`;
+}
+
+// ---- Phase 6: guest QR menu ----
+// A table's QR token is "secure" only when the Command Center drew it at random. A row saved without a
+// drawn token carries one worked out from its company and code (mintHspFloorQrToken in js/app.js, same
+// 16-hex hash below), and the endpoint's own stand-in above is worked out the same way: anyone with the
+// table code could rebuild those, so a phone may read the menu on them but cannot call or order.
+const HSP_FLOOR_CO_TAGS = { 'la una': 'launa', blanca: 'blanca', palms: 'palms', voile: 'voile', platinum: 'plat' };
+function hspFloorCoTagOf(company) {
+  const key = String(company || 'La Una').trim().toLowerCase();
+  return HSP_FLOOR_CO_TAGS[key] || (key.replace(/[^a-z0-9]/g, '').slice(0, 5) || 'launa');
+}
+function hspHexHash16(seedStr) {
+  let h1 = 0x811c9dc5 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
+  const s = String(seedStr || 'unit');
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+function isDrawnFloorQrToken(company, rawCode, storedToken) {
+  const tok = String(storedToken || '').trim().toLowerCase();
+  if (!SAFE_QR_TOKEN_RE.test(tok)) return false;
+  const tag = hspFloorCoTagOf(company);
+  const code = String(rawCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').toUpperCase().slice(0, 14) || 'T1';
+  return tok !== `qrt_${tag}_${hspHexHash16(`${tag}:${code}`)}`.toLowerCase();
+}
+// The EU list of 14 allergens, as the Command Center stores them on a menu item.
+const POS_GUEST_ALLERGENS = new Set(['gluten', 'crustaceans', 'eggs', 'fish', 'peanuts', 'soy', 'milk', 'nuts', 'celery', 'mustard', 'sesame', 'sulphites', 'lupin', 'molluscs']);
+function posGuestAllergens(raw) {
+  const src = Array.isArray(raw) ? raw : (typeof raw === 'string' ? raw.split(/[,;|]/) : []);
+  const out = [];
+  for (const a of src.slice(0, 20)) {
+    const k = String(a === null || a === undefined ? '' : a).trim().toLowerCase();
+    if (POS_GUEST_ALLERGENS.has(k) && !out.includes(k)) out.push(k);
+  }
+  return out;
+}
+// Shown on the guest menu unless the Command Center says otherwise; gate entries, tips and service
+// lines stay off it by default.
+function posGuestVisible(obj, category) {
+  const v = obj ? obj.guest_visible : undefined;
+  if (v === true || v === 'yes' || v === 1) return true;
+  if (v === false || v === 'no' || v === 0) return false;
+  return !/entrance|admission|gate|chair|valet|tip|gratuit|service\s*charge|diesel/i.test(String(category || ''));
 }
 
 function clampNum(v, min, max, fallback) {
@@ -1098,6 +1150,12 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
       sortOrder: Number.isFinite(Number(obj.sort_order)) ? Number(obj.sort_order) : 0,
       icon: typeof obj.icon === 'string' ? obj.icon.slice(0, 8) : '',
       tint: /^#[0-9a-f]{6}$/i.test(String(obj.tint || '')) ? String(obj.tint) : '',
+      // Phase 6: what the guest QR menu shows for this item.
+      guestVisible: posGuestVisible(obj, category),
+      allergens: posGuestAllergens(obj.allergens),
+      desc: cleanText(obj.desc || '', 160),
+      descAr: cleanText(obj.desc_ar || '', 160),
+      descFr: cleanText(obj.desc_fr || '', 160),
       updatedAt: String(obj.updated_at || updatedAt || ''),
     };
   });
@@ -1134,6 +1192,7 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
       memberLockId: memId,
       memberLockLabel: asciiPosText(obj.member_lock_unit || obj.memberLockLabel || (memObj ? memObj.unit : ''), 48),
       qrToken,
+      qrSecure: isDrawnFloorQrToken(obj.company || company, obj.code || obj.label || id, obj.qr_token || obj.qrToken),
       active: true,
       sortOrder: Number.isFinite(Number(obj.sort_order)) ? Number(obj.sort_order) : 0,
       updatedAt: String(obj.updated_at || updatedAt || ''),
@@ -1239,6 +1298,8 @@ function normFloorRoomLine(raw) {
     course,
     seat: Math.max(0, Math.min(40, Math.round(Number(raw.seat || 0) || 0))),
     note: asciiPosText(raw.note || '', 120),
+    // Phase 6: the outlet a wristband line was rung at.
+    outlet: asciiPosText(raw.outlet || '', 60),
     mods,
     modifiers: mods,
     modsIncluded: Boolean(raw.modsIncluded || raw.basePrice != null),
@@ -1382,8 +1443,94 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
       appliedOpIds.push(opId);
       continue;
     }
+    // Phase 6: guest QR requests live in the room server only; a till's answer that comes this way is
+    // taken (so the till stops resending it) and changes nothing here.
+    if (type === 'guest_ack') {
+      appliedSet.add(opId);
+      appliedList.push(opId);
+      if (appliedList.length > 400) {
+        const dropped = appliedList.splice(0, appliedList.length - 400);
+        for (const d of dropped) appliedSet.delete(d);
+      }
+      appliedOpIds.push(opId);
+      continue;
+    }
     const tid = String(op.tableId || op.toTableId || '').trim();
     if (!['transfer_table', 'merge_table', 'merge_tables'].includes(type) && (!tid || !SAFE_ID_RE.test(tid))) continue;
+
+    // Phase 6: wristbands, same rules as the room server (pos cloudflare/resort_room.js).
+    if (type === 'band_issue' || type === 'band_update' || type === 'band_block') {
+      const bandId = tid.toUpperCase();
+      if (!POS_BAND_ID_RE.test(bandId)) continue;
+      const cur = tables[bandId] && typeof tables[bandId] === 'object' ? tables[bandId] : null;
+      const by = asciiPosText(op.actorName || actorName, 60);
+      if (type === 'band_issue') {
+        const keys = Array.from(new Set((Array.isArray(op.bandKeys) ? op.bandKeys : [op.bandKey])
+          .map(k => String(k === null || k === undefined ? '' : k).trim().toLowerCase()).filter(k => POS_BAND_KEY_RE.test(k)))).slice(0, 3);
+        if (!keys.length || bandId !== 'WB-' + keys[0].slice(0, 12).toUpperCase()) continue;
+        if (cur && (cur.lines || []).some(l => l && !l.voided && Number(l.qty || 0) > 0)) continue;
+        const clash = Object.entries(tables).some(([id, t]) => id !== bandId && t && t.band && t.band.status !== 'closed'
+          && Array.isArray(t.band.keys) && t.band.keys.some(k => keys.includes(k)));
+        if (clash) continue;
+        const code = asciiPosText(op.code || '', 16) || ('WB-' + keys[0].slice(0, 4).toUpperCase());
+        const t = Object.assign(emptyRoomTableState(bandId, nowIso), {
+          status: 'occupied',
+          covers: 1,
+          waiterId: asciiPosText(op.waiterId || '', 60),
+          waiterName: asciiPosText(op.waiterName || by, 60),
+          seatedAt: nowIso,
+          rev: ((cur && cur.rev) || 0) + 1,
+          band: {
+            status: 'active',
+            code,
+            label: asciiPosText(op.label || '', 40),
+            limitUsd: round2(clampNum(op.limitUsd, 0, POS_BAND_MAX_LIMIT_USD, 0)),
+            keys,
+            issuedAt: nowIso,
+            issuedBy: by,
+          },
+        });
+        tables[bandId] = t;
+        pushAudit('band', `Issued ${code}`, by);
+      } else {
+        if (!cur || !cur.band || cur.band.status === 'closed') continue;
+        if (type === 'band_update') {
+          if (op.label !== undefined) cur.band.label = asciiPosText(op.label, 40);
+          if (op.limitUsd !== undefined && op.limitUsd !== null && op.limitUsd !== '') {
+            if (!Number.isFinite(Number(op.limitUsd))) continue;
+            cur.band.limitUsd = round2(clampNum(op.limitUsd, 0, POS_BAND_MAX_LIMIT_USD, cur.band.limitUsd || 0));
+          }
+        } else {
+          const block = Boolean(op.blocked);
+          if (block === (cur.band.status === 'blocked')) continue;
+          cur.band.status = block ? 'blocked' : 'active';
+          cur.band.blockedAt = block ? nowIso : '';
+          cur.band.blockedBy = block ? by : '';
+        }
+        cur.rev = (cur.rev || 0) + 1;
+        cur.updatedAt = nowIso;
+        pushAudit('band', `${type === 'band_update' ? 'Updated' : (cur.band.status === 'blocked' ? 'Blocked' : 'Unblocked')} ${cur.band.code}`, by);
+      }
+      seq += 1;
+      touchedIds.add(bandId);
+      appliedSet.add(opId);
+      appliedList.push(opId);
+      if (appliedList.length > 400) {
+        const dropped = appliedList.splice(0, appliedList.length - 400);
+        for (const d of dropped) appliedSet.delete(d);
+      }
+      appliedOpIds.push(opId);
+      continue;
+    }
+    // A wristband id only names an issued band; new items go on an active band only.
+    {
+      const bandTid = /^WB-/i.test(tid) ? tid : ((type === 'transfer_table' || type === 'merge_table' || type === 'merge_tables') && /^WB-/i.test(String(op.toTableId || op.tableId || '')) ? String(op.toTableId || op.tableId || '').trim() : '');
+      if (bandTid) {
+        const bt = tables[bandTid];
+        if (!bt || !bt.band) continue;
+        if (bt.band.status !== 'active' && ['open_table', 'upsert_lines', 'upsert_line', 'add_line', 'fire_course', 'transfer_table', 'merge_table', 'merge_tables'].includes(type)) continue;
+      }
+    }
 
     if (type === 'open_table') {
       const t = ensureTbl(tid);
@@ -1560,7 +1707,8 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
       dst.rev += 1;
       dst.updatedAt = nowIso;
 
-      tables[fromId] = Object.assign(emptyRoomTableState(fromId, nowIso), { rev: (src.rev || 0) + 1, updatedAt: nowIso });
+      tables[fromId] = Object.assign(emptyRoomTableState(fromId, nowIso), { rev: (src.rev || 0) + 1, updatedAt: nowIso },
+        src.band ? { band: src.band } : {});
       seq += 1;
       touchedIds.add(fromId);
       touchedIds.add(toId);
@@ -1645,7 +1793,9 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
         touchedIds.add(tid);
         pushAudit('partial_close', `${tid} split paid ($${(paidAmt || t.settledLinesUsd).toFixed(2)}), $${t.remainingUsd.toFixed(2)} left`, op.actorName);
       } else {
-        tables[tid] = Object.assign(emptyRoomTableState(tid, nowIso), { rev: (t.rev || 0) + 1, updatedAt: nowIso });
+        // A wristband settled in full is closed; the next guest gets it issued afresh.
+        tables[tid] = Object.assign(emptyRoomTableState(tid, nowIso), { rev: (t.rev || 0) + 1, updatedAt: nowIso },
+          t.band ? { band: Object.assign({}, t.band, { status: 'closed', closedAt: nowIso }) } : {});
         seq += 1;
         touchedIds.add(tid);
         pushAudit('close', `${tid} settled`, op.actorName);
@@ -1765,6 +1915,10 @@ function validatePosSale(s, siteKey, maxDay, minDay) {
         return { ok: false, id, reason: 'bad-lines' };
       }
       if (ln && ln.modifiers !== undefined && (!Array.isArray(ln.modifiers) || ln.modifiers.length > 20)) {
+        return { ok: false, id, reason: 'bad-lines' };
+      }
+      // Phase 6: a wristband line names the outlet it was rung at, as plain text like the sale's own outlet.
+      if (ln && ln.outlet !== undefined && ln.outlet !== null && (typeof ln.outlet !== 'string' || ln.outlet.trim().length > 60)) {
         return { ok: false, id, reason: 'bad-lines' };
       }
     }
@@ -2303,6 +2457,80 @@ async function mirrorPosStockDepletion(db, siteKey, day, nowIso) {
   throw new Error('outlet stock depletion did not settle');
 }
 
+// ---- Phase 6 idea #2: Owner "Re-freeze this day" ----
+// A till day keeps the recipe each item had at its first sale that reached the cloud, so a recipe mistake
+// fixed at noon would still cost that day at the wrong recipe. The Owner may ask for one day's row (a resort,
+// day and outlet) to be frozen again from the recipes as they stand now: the ask is kept as a mark
+// (edge_kv_store pos_refreeze:<row id>, with a short log), and every re-total of that day honours a mark
+// newer than the row's own refrozen_at. Keeping the ask outside the row means a till re-total running at the
+// same moment cannot undo it: its next pass takes the mark again. Only recent days may be re-frozen.
+const POS_REFREEZE_DOC_PREFIX = 'pos_refreeze:';
+const POS_REFREEZE_MAX_DAYS_BACK = 2;
+const POS_REFREEZE_OPS = new Set(['pos_refreeze_day']);
+
+async function readPosRefreezeMarks(db, rowPrefix) {
+  const out = new Map();
+  try {
+    const lo = POS_REFREEZE_DOC_PREFIX + rowPrefix;
+    const res = await db.prepare('SELECT doc_key, payload_json FROM edge_kv_store WHERE doc_key >= ?1 AND doc_key < ?2')
+      .bind(lo, lo + '~').all();
+    for (const r of (res.results || [])) {
+      const obj = safeParseJson(r.payload_json, null);
+      const rowId = String(r.doc_key || '').slice(POS_REFREEZE_DOC_PREFIX.length);
+      if (obj && typeof obj.at === 'string' && obj.at) out.set(rowId, { at: obj.at, by: asciiPosText(obj.by || '', 80) });
+    }
+  } catch (_) { /* no marks table yet: nothing to honour */ }
+  return out;
+}
+
+async function handlePosRefreezeDay(env, body, siteKey, session, nowIso) {
+  const rowId = String((body && body.rowId) || '').trim().toUpperCase();
+  const prefixRe = new RegExp(`^HSP-DEPL-POS-${siteKey.toUpperCase()}-(\\d{8})-[0-9A-F]{6}$`);
+  const m = prefixRe.exec(rowId);
+  if (!posCompanyOf(siteKey) || !m) return kioskJson({ ok: false, error: 'Choose a till day of this resort.' }, 400);
+  const day = `${m[1].slice(0, 4)}-${m[1].slice(4, 6)}-${m[1].slice(6, 8)}`;
+  // Till days are Beirut days, up to a day ahead of the server's UTC date.
+  const today = String(nowIso).slice(0, 10);
+  const todayMs = Date.parse(today + 'T00:00:00Z');
+  const latest = new Date(todayMs + 86400000).toISOString().slice(0, 10);
+  const earliest = new Date(todayMs - POS_REFREEZE_MAX_DAYS_BACK * 86400000).toISOString().slice(0, 10);
+  if (day > latest || day < earliest) {
+    return kioskJson({ ok: false, error: 'Only today and the two days before can be frozen again.' }, 409);
+  }
+  const row = await env.DB.prepare('SELECT rev, voided, payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2')
+    .bind('hsp_inv_depletion', rowId).first();
+  if (!row || Number(row.voided || 0)) return kioskJson({ ok: false, error: 'That till day has no stock row.' }, 404);
+  const by = cleanText((session && (session.name || session.email || session.sub)) || 'owner', 80);
+  const saved = await mutateKvDoc(env.DB, POS_REFREEZE_DOC_PREFIX + rowId, nowIso, by, obj => {
+    const log = (obj && Array.isArray(obj.log)) ? obj.log.filter(e => e && typeof e === 'object').slice(-9) : [];
+    log.push({ at: nowIso, by });
+    return { at: nowIso, by, log };
+  });
+  if (!saved.ok) return kioskJson({ ok: false, error: 'The day could not be frozen again. Try again.' }, 503);
+  // Re-total that day now; a re-total that raced with this one is caught by reading the row back.
+  let after = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await mirrorPosStockDepletion(env.DB, siteKey, day, nowIso);
+    } catch (_) {
+      return kioskJson({ ok: false, error: 'The mark is saved, but the day could not be re-totalled now. It is applied at the day\'s next till sync, or press again.' }, 503);
+    }
+    const r2 = await env.DB.prepare('SELECT payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2')
+      .bind('hsp_inv_depletion', rowId).first();
+    after = r2 ? safeParseJson(r2.payload_json, {}) : null;
+    if (after && after.refrozen_at === nowIso) break;
+  }
+  if (!after || after.refrozen_at !== nowIso) {
+    return kioskJson({ ok: false, error: 'The day could not be frozen again. Try again.' }, 503);
+  }
+  const lines = Array.isArray(after.lines) ? after.lines : [];
+  const frozenSkus = new Set((Array.isArray(after.recipe_units) ? after.recipe_units : []).map(e => Array.isArray(e) ? e[0] : '').filter(Boolean));
+  const itemSkus = new Set(lines.map(l => posStockSkuKey(l && l.sku)).filter(Boolean));
+  let unfrozen = 0;
+  for (const k of itemSkus) if (!frozenSkus.has(k)) unfrozen += 1;
+  return kioskJson({ ok: true, rowId, day, refrozenAt: nowIso, refrozenBy: by, items: itemSkus.size, frozen: itemSkus.size - unfrozen, unfrozen });
+}
+
 async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso, src = null) {
   const company = posCompanyOf(siteKey);
   if (!company || !/^\d{4}-\d{2}-\d{2}$/.test(String(day || ''))) return 0;
@@ -2338,8 +2566,10 @@ async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso, src = null)
       const sku = asciiPosText(l.sku, 40);
       const qty = posNum(l.qty, 0, 1e6);
       if (!sku || !(qty > 0)) continue;
-      addLine(b, 'sale', sku, asciiPosText(l.name, 80), qty);
-      for (const m of posStockMods(l.mods, qty)) addMod(b, 'sale', m.sku, m.qty);
+      // Phase 6: a wristband line rung at the pool bar and settled at the gate takes its stock from the pool bar.
+      const lb = (typeof l.outlet === 'string' && asciiPosText(l.outlet, 60)) ? bucketOf(l.outlet) : b;
+      addLine(lb, 'sale', sku, asciiPosText(l.name, 80), qty);
+      for (const m of posStockMods(l.mods, qty)) addMod(lb, 'sale', m.sku, m.qty);
     }
   }
   const eres = await db.prepare(
@@ -2363,6 +2593,7 @@ async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso, src = null)
   ).bind('hsp_inv_depletion', prefix).all();
   const existing = new Map();
   for (const ex of (exRes.results || [])) existing.set(String(ex.row_id), ex);
+  const refreeze = await readPosRefreezeMarks(db, prefix);
   const targets = new Map();
   for (const b of byOutlet.values()) {
     const tag = (await sha256Hex(b.outlet.toLowerCase())).slice(0, 6).toUpperCase();
@@ -2377,8 +2608,14 @@ async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso, src = null)
     const lines = b ? Array.from(b.lines.values()).sort(sortK) : [];
     const modLines = b ? Array.from(b.mods.values()).sort((a, c) => (a.kind < c.kind ? -1 : (a.kind > c.kind ? 1 : 0)) || (a.stock_sku < c.stock_sku ? -1 : (a.stock_sku > c.stock_sku ? 1 : 0))) : [];
     const outlet = b ? b.outlet : (asciiPosText(exObj.outlet, 60) || 'Gate Desk');
-    const recipeUnits = freezePosUnits(exObj.recipe_units, lines.map(l => posStockSkuKey(l.sku)), k => (src ? posExplodeMenuUnit(src, k) : null), nowIso);
-    const modUnits = freezePosUnits(exObj.mod_units, modLines.map(m => posStockSkuKey(m.stock_sku)), k => (src ? posExplodeModUnit(src, k) : null), nowIso);
+    // Phase 6 idea #2: an Owner's "Re-freeze this day" (a newer mark than the row has taken) starts the
+    // row's frozen recipes again from the recipes as they stand now.
+    const mark = refreeze.get(rowId) || null;
+    const exRefrozenAt = typeof exObj.refrozen_at === 'string' ? exObj.refrozen_at : '';
+    const takeMark = Boolean(mark && mark.at > exRefrozenAt);
+    const freezeAt = takeMark ? mark.at : nowIso;
+    const recipeUnits = freezePosUnits(takeMark ? [] : exObj.recipe_units, lines.map(l => posStockSkuKey(l.sku)), k => (src ? posExplodeMenuUnit(src, k) : null), freezeAt);
+    const modUnits = freezePosUnits(takeMark ? [] : exObj.mod_units, modLines.map(m => posStockSkuKey(m.stock_sku)), k => (src ? posExplodeModUnit(src, k) : null), freezeAt);
     const body = {
       id: rowId,
       date: day,
@@ -2393,7 +2630,14 @@ async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso, src = null)
       mod_units: modUnits,
       source: 'pos_till'
     };
-    const sig = o => JSON.stringify([o.outlet, o.sales_count, o.events_count, o.lines || [], o.mod_lines || [], o.recipe_units || [], o.mod_units || []]);
+    if (takeMark) {
+      body.refrozen_at = mark.at;
+      body.refrozen_by = mark.by;
+    } else if (exRefrozenAt) {
+      body.refrozen_at = exRefrozenAt;
+      body.refrozen_by = asciiPosText(exObj.refrozen_by || '', 80);
+    }
+    const sig = o => JSON.stringify([o.outlet, o.sales_count, o.events_count, o.lines || [], o.mod_lines || [], o.recipe_units || [], o.mod_units || [], o.refrozen_at || '']);
     if (ex && Number(ex.voided) === 0 && sig(exObj) === sig(body)) continue;
     const rev = (ex ? Number(ex.rev || 1) : 0) + 1;
     const payload = Object.assign({}, body, {
@@ -4002,6 +4246,13 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
       return kioskJson({ ok: false, error: 'Owner session required to change where till sales post.' }, 403);
     }
     return handlePosRevenuePosting(env, op, body || {}, session, nowIso);
+  }
+  // Phase 6 idea #2: freezing a till day's recipes again is the Owner's call.
+  if (POS_REFREEZE_OPS.has(op)) {
+    if (auth.mode !== 'session' || !auth.isOwner || !isOwnerRoleSession(session)) {
+      return kioskJson({ ok: false, error: 'Owner session required to freeze a till day again.' }, 403);
+    }
+    return handlePosRefreezeDay(env, body || {}, siteKey, session, nowIso);
   }
 
   // Note when each tablet was last heard from, so the Owner can see which keys are in use.

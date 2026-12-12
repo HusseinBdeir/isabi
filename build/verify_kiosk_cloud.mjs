@@ -2241,6 +2241,155 @@ console.log('Phase 5 idea #1: a till depletion row keeps the recipe each item ha
   putRowF('hsp_menu', 'MNU-LAU-FRZGT', gtMenu(50));
 }
 
+console.log('Phase 6 idea #2: the Owner freezes a recent till day again from today\'s recipes');
+{
+  const nowR = new Date().toISOString();
+  const putRowR = (bucket, id, obj) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run(bucket, id, obj.company || 'La Una', nowR, JSON.stringify(Object.assign({ id }, obj)));
+  const gtR = ginMl => ({ company: 'La Una', sku: 'LAU-RFZ-GT', item: 'Refreeze G&T', category: 'Cocktails', stock_mode: 'recipe_bom',
+    bom_lines: [{ stock_sku: 'GIN-700', qty: ginMl, uom: 'ml' }] });
+  putRowR('hsp_menu', 'MNU-LAU-RFZGT', gtR(50));
+  const rfzSale = (id, day, outlet, qty) => Object.assign(sale(id), {
+    outlet, day, num: `LAUNA-${day.replace(/-/g, '')}-88`, ts: day + 'T10:00:00.000Z', userId: 'u-rfz', userName: 'Rfz', rev: 1,
+    lines: [{ sku: 'LAU-RFZ-GT', name: 'Refreeze G&T', category: 'Bar', cur: 'USD', qty, price: 14 }],
+    totalUSD: qty * 14, totalLBP: qty * 14 * 90000, netUSD: qty * 14, netLBP: 0, tender: { usd: qty * 14, lbp: 0, changeUSD: 0, changeLBP: 0 }
+  });
+  const rfzRow = (day, outlet) => d1.rows("SELECT row_id, rev, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_depletion' AND row_id LIKE ?", `HSP-DEPL-POS-LAUNA-${day.replace(/-/g, '')}-%`)
+    .map(r => Object.assign({ rowRev: r.rev }, JSON.parse(r.payload_json))).find(o => o.outlet === outlet) || null;
+  const ginOf = row => { const e = ((row && row.recipe_units) || []).find(x => x[0] === 'LAU-RFZ-GT'); const p = e ? e[1].find(q => q[0] === 'GIN-700') : null; return p ? p[1] : undefined; };
+  const close9 = (a, b) => typeof a === 'number' && Math.abs(a - b) < 1e-9;
+
+  await call({ op: 'pos_sales', site: 'LAUNA', sales: [rfzSale('sale-rfz-0001', DAY, 'Refreeze Bar', 2)] }, { key: KEY_TILL_ONLY });
+  const row0 = rfzRow(DAY, 'Refreeze Bar');
+  putRowR('hsp_menu', 'MNU-LAU-RFZGT', gtR(40));   // the recipe was wrong: 40 ml, fixed at noon
+  await call({ op: 'pos_sales', site: 'LAUNA', sales: [rfzSale('sale-rfz-0002', DAY, 'Refreeze Bar', 1)] }, { key: KEY_TILL_ONLY });
+  ok('idea #2 setup: the day keeps the recipe of its first sale after the fix (50 ml)', close9(ginOf(rfzRow(DAY, 'Refreeze Bar')), 50 / 700), rfzRow(DAY, 'Refreeze Bar'));
+
+  const SUP = { role: 'Supervisor', email: 'sup@example.test', companies: 'La Una' };
+  let r = await call({ op: 'pos_refreeze_day', site: 'LAUNA', rowId: row0.id }, { session: SUP });
+  const rK = await call({ op: 'pos_refreeze_day', site: 'LAUNA', rowId: row0.id }, { key: KEY_TILL_ONLY });
+  ok('NEGATIVE: a Supervisor seat or a station key cannot freeze a till day again', r.status === 403 && rK.status === 403
+    && close9(ginOf(rfzRow(DAY, 'Refreeze Bar')), 50 / 700), { sup: r, key: rK });
+  r = await call({ op: 'pos_refreeze_day', site: 'LAUNA', rowId: row0.id }, { session: OWNER });
+  const row1 = rfzRow(DAY, 'Refreeze Bar');
+  ok('idea #2: the Owner re-freezes the day: its items take today\'s recipe (40 ml) and the row records when and by whom',
+    r.status === 200 && r.json.ok && r.json.frozen === 1 && r.json.unfrozen === 0 && close9(ginOf(row1), 40 / 700)
+    && row1.refrozen_at === r.json.refrozenAt && row1.refrozen_by === 'owner@example.test'
+    && (row1.recipe_units || []).every(e => e[2] === r.json.refrozenAt) && row1.lines.find(l => l.sku === 'LAU-RFZ-GT')?.qty === 3,
+    { r: r.json, row1 });
+  const mark = JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key = ?", 'pos_refreeze:' + row0.id)[0]?.payload_json || '{}');
+  ok('idea #2: the ask is kept as a mark with a log', mark.at === r.json.refrozenAt && Array.isArray(mark.log) && mark.log.length === 1, mark);
+
+  // A later edit is not picked up by a later sale of the same day: the re-frozen recipe is kept.
+  putRowR('hsp_menu', 'MNU-LAU-RFZGT', gtR(45));
+  await call({ op: 'pos_sales', site: 'LAUNA', sales: [rfzSale('sale-rfz-0003', DAY, 'Refreeze Bar', 1)] }, { key: KEY_TILL_ONLY });
+  const row2 = rfzRow(DAY, 'Refreeze Bar');
+  ok('idea #2: later re-totals of that day keep the re-frozen recipe and the re-freeze time',
+    close9(ginOf(row2), 40 / 700) && row2.refrozen_at === row1.refrozen_at && row2.lines.find(l => l.sku === 'LAU-RFZ-GT')?.qty === 4, row2);
+
+  // A re-total that read the row before the re-freeze and wrote after it cannot undo it: the mark is taken again.
+  const stale = Object.assign({}, row2);
+  delete stale.rowRev;
+  stale.recipe_units = row0.recipe_units;
+  delete stale.refrozen_at;
+  delete stale.refrozen_by;
+  d1.db.prepare("UPDATE industry_custom_rows SET payload_json = ? WHERE bucket = 'hsp_inv_depletion' AND row_id = ?").run(JSON.stringify(stale), row0.id);
+  await call({ op: 'pos_stock_events', site: 'LAUNA', events: [{ id: 'evt-rfz-0001', day: DAY, resort: 'LAUNA', outlet: 'Refreeze Bar', kind: 'waste', sku: 'LAU-RFZ-GT', name: 'G&T', qty: 1, rev: 1, userId: 'u-rfz' }] }, { key: KEY_TILL_ONLY });
+  const row3 = rfzRow(DAY, 'Refreeze Bar');
+  ok('idea #2: a stale re-total that dropped the re-freeze is corrected by the day\'s next re-total (the mark is honoured)',
+    row3.refrozen_at === mark.at && close9(ginOf(row3), 45 / 700), row3);
+
+  // Only recent days; never another resort's row; never a row that is not there.
+  const oldDay = isoDay(-5);
+  await call({ op: 'pos_sales', site: 'LAUNA', sales: [rfzSale('sale-rfz-old1', oldDay, 'Refreeze Bar', 1)] }, { key: KEY_TILL_ONLY });
+  const oldRow = rfzRow(oldDay, 'Refreeze Bar');
+  const rOld = await call({ op: 'pos_refreeze_day', site: 'LAUNA', rowId: oldRow.id }, { session: OWNER });
+  const rOther = await call({ op: 'pos_refreeze_day', site: 'BLANCA', rowId: row0.id }, { session: OWNER });
+  const rMissing = await call({ op: 'pos_refreeze_day', site: 'LAUNA', rowId: `HSP-DEPL-POS-LAUNA-${DAY_TAG}-ABCDEF` }, { session: OWNER });
+  const rPrev = await call({ op: 'pos_refreeze_day', site: 'LAUNA', rowId: rfzRow(DAY_PREV, 'Freeze Deck')?.id }, { session: OWNER });
+  ok('NEGATIVE: a day older than two days back, another resort\'s row and a missing row are refused; yesterday is allowed',
+    rOld.status === 409 && !rfzRow(oldDay, 'Refreeze Bar').refrozen_at && rOther.status === 400 && rMissing.status === 404 && rPrev.status === 200,
+    { rOld, rOther, rMissing, rPrev: rPrev.status });
+  putRowR('hsp_menu', 'MNU-LAU-RFZGT', gtR(50));
+}
+
+console.log('Phase 6: guest QR menu fields, table token security, wristbands on the floor fallback, line outlets');
+{
+  const nowP = new Date().toISOString();
+  const putRowP = (bucket, id, obj) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run(bucket, id, obj.company || 'La Una', nowP, JSON.stringify(Object.assign({ id }, obj)));
+  // The Command Center's own token for a row saved without a drawn one (mintHspFloorQrToken in js/app.js).
+  const appDerivedToken = (tag, code) => {
+    let h1 = 0x811c9dc5 >>> 0, h2 = 0x9e3779b9 >>> 0;
+    const s = `${tag}:${code}`;
+    for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0; }
+    return `qrt_${tag}_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+  };
+  putRowP('hsp_menu', 'MNU-LAU-P6SPRITZ', { company: 'La Una', sku: 'LAU-P6-SPRITZ', item: 'Pool Spritz', category: 'Cocktails', price_ttc: 12,
+    allergens: ['sulphites', 'Bogus', 'SULPHITES', 'milk'], desc: 'Aperol, prosecco, soda', desc_ar: 'أبيرول وبروسيكو وصودا', desc_fr: 'Apérol, prosecco, soda' });
+  putRowP('hsp_menu', 'MNU-LAU-P6ENTRY', { company: 'La Una', sku: 'LAU-P6-ENTRY', item: 'Day Pass', category: 'Entrance & Admission', price_ttc: 20 });
+  putRowP('hsp_menu', 'MNU-LAU-P6HIDE', { company: 'La Una', sku: 'LAU-P6-HIDE', item: 'Staff Juice', category: 'Soft Drinks', price_ttc: 2, guest_visible: false });
+  putRowP('hsp_menu', 'MNU-LAU-P6KIDS', { company: 'La Una', sku: 'LAU-P6-KIDS', item: 'Kids Pass', category: 'Entrance & Admission', price_ttc: 10, guest_visible: true });
+  putRowP('hsp_floor', 'FLR-LAUNA-P6R', { company: 'La Una', code: 'P6R', label: 'Random Token', zone: 'Pool Deck', outlet: 'Pool Bar', qr_token: 'qrt_launa_9f3a1c2b4d5e6f70' });
+  putRowP('hsp_floor', 'FLR-LAUNA-P6D', { company: 'La Una', code: 'P6D', label: 'Code Token', zone: 'Pool Deck', outlet: 'Pool Bar', qr_token: appDerivedToken('launa', 'P6D') });
+  putRowP('hsp_floor', 'FLR-LAUNA-P6N', { company: 'La Una', code: 'P6N', label: 'No Token', zone: 'Pool Deck', outlet: 'Pool Bar' });
+  const cat = await call({ op: 'pos_catalog_sync', resort: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const it = sku => (cat.json.items || []).find(x => x.sku === sku) || {};
+  const ft = code => (cat.json.floorTables || []).find(x => x.code === code) || {};
+  ok('the catalog gives each item its guest menu fields: shown or hidden (gate entries hidden unless shown), the 14 allergens only, EN/AR/FR description',
+    cat.status === 200 && it('LAU-P6-SPRITZ').guestVisible === true && it('LAU-P6-ENTRY').guestVisible === false
+    && it('LAU-P6-HIDE').guestVisible === false && it('LAU-P6-KIDS').guestVisible === true
+    && JSON.stringify(it('LAU-P6-SPRITZ').allergens) === '["sulphites","milk"]'
+    && it('LAU-P6-SPRITZ').desc === 'Aperol, prosecco, soda' && it('LAU-P6-SPRITZ').descAr === 'أبيرول وبروسيكو وصودا' && it('LAU-P6-SPRITZ').descFr === 'Apérol, prosecco, soda',
+    { spritz: it('LAU-P6-SPRITZ'), entry: it('LAU-P6-ENTRY') });
+  ok('NEGATIVE: a QR token worked out from the table code (or none at all) is never marked secure; a drawn one is',
+    ft('P6R').qrSecure === true && ft('P6R').qrToken === 'qrt_launa_9f3a1c2b4d5e6f70'
+    && ft('P6D').qrSecure === false && ft('P6N').qrSecure === false && /^qrt_[a-z]{3}_[a-f0-9]{12}$/.test(ft('P6N').qrToken || ''),
+    { r: ft('P6R'), d: ft('P6D'), n: ft('P6N') });
+
+  // Wristbands through the HTTP fallback (pos_floor_sync), same rules as the room server.
+  const bkey = 'a1b2c3d4e5f60718';
+  const bid = 'WB-' + bkey.slice(0, 12).toUpperCase();
+  const fsync = ops => call({ op: 'pos_floor_sync', resort: 'LAUNA', ops }, { key: KEY_TILL_ONLY });
+  let f = await fsync([{ opId: 'p6-b1', type: 'band_issue', tableId: bid, bandKey: bkey, label: 'Maya', limitUsd: 80, code: 'WB-A1B2' }]);
+  const band = () => (f.json.tables || {})[bid] || {};
+  ok('a band is issued as an open tab (fallback path)', f.status === 200 && band().band && band().band.status === 'active' && band().band.limitUsd === 80
+    && band().status === 'occupied' && JSON.stringify(band().band.keys) === JSON.stringify([bkey]), band());
+  f = await fsync([{ opId: 'p6-b2', type: 'band_issue', tableId: 'WB-000000000000', bandKey: bkey },
+    { opId: 'p6-b3', type: 'upsert_line', tableId: 'WB-0123456789AB', line: { lineId: 'ln-ghost', sku: 'X', qty: 1, price: 1 } }]);
+  ok('NEGATIVE: a band id that is not its key\'s, and items for a band never issued, are refused',
+    !(f.json.tables || {})['WB-000000000000'] && !(f.json.tables || {})['WB-0123456789AB'] && !(f.json.appliedOpIds || []).includes('p6-b3'), f.json.appliedOpIds);
+  f = await fsync([{ opId: 'p6-b4', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-1', sku: 'LAU-P6-SPRITZ', name: 'Pool Spritz', qty: 2, price: 12, outlet: 'Pool Bar' } }]);
+  ok('items charged to the band keep the outlet they were rung at', (band().lines || []).find(l => l.lineId === 'ln-p6-1')?.outlet === 'Pool Bar', band().lines);
+  f = await fsync([{ opId: 'p6-b5', type: 'band_block', tableId: bid, blocked: true, actorName: 'Sup' },
+    { opId: 'p6-b6', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-2', sku: 'LAU-P6-SPRITZ', qty: 1, price: 12 } }]);
+  ok('NEGATIVE: a blocked band takes no new items', band().band.status === 'blocked' && !(band().lines || []).some(l => l.lineId === 'ln-p6-2'), band());
+  f = await fsync([{ opId: 'p6-b7', type: 'close_table', tableId: bid, saleId: 'sale-p6-band' }, { opId: 'p6-b8', type: 'guest_ack', reqId: 'gr-x', status: 'accepted' }]);
+  ok('settling a band in full closes it; a guest request answer is taken (and changes nothing here)',
+    band().band.status === 'closed' && !(band().lines || []).length && (f.json.appliedOpIds || []).includes('p6-b8'), { band: band(), applied: f.json.appliedOpIds });
+
+  // A band sale settled at the gate: each line's stock leaves the outlet where it was rung.
+  const bandSale = Object.assign(sale('sale-p6-band'), {
+    outlet: 'Gate Desk', day: DAY, num: `LAUNA-${DAY_TAG}-B1`, userId: 'u-p6', userName: 'Gate', rev: 1,
+    lines: [{ sku: 'LAU-P6-SPRITZ', name: 'Pool Spritz', category: 'Bar', cur: 'USD', qty: 2, price: 12, outlet: 'P6 Pool Bar' },
+            { sku: 'LAU-P6-KIDS', name: 'Kids Pass', category: 'Entrance', cur: 'USD', qty: 1, price: 10 }],
+    totalUSD: 34, totalLBP: 34 * 90000, netUSD: 34, netLBP: 0, tender: { usd: 34, lbp: 0, changeUSD: 0, changeLBP: 0 }
+  });
+  const sb = await call({ op: 'pos_sales', site: 'LAUNA', sales: [bandSale] }, { key: KEY_TILL_ONLY });
+  const deplOf = outlet => d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_depletion' AND row_id LIKE ?", `HSP-DEPL-POS-LAUNA-${DAY_TAG}-%`)
+    .map(rw => JSON.parse(rw.payload_json)).find(o => o.outlet === outlet) || null;
+  const pool = deplOf('P6 Pool Bar');
+  ok('a band sale settled at the gate depletes each line at the outlet it was rung (Pool Bar), the rest at the gate',
+    sb.status === 200 && pool && pool.lines.some(l => l.sku === 'LAU-P6-SPRITZ' && l.qty === 2) && pool.sales_count === 0
+    && !(deplOf('Gate Desk')?.lines || []).some(l => l.sku === 'LAU-P6-SPRITZ'), { pool, gate: deplOf('Gate Desk') });
+  const bad = await call({ op: 'pos_sales', site: 'LAUNA', sales: [Object.assign({}, bandSale, { id: 'sale-p6-bad1', lines: [Object.assign({}, bandSale.lines[0], { outlet: { x: 1 } })] }),
+    Object.assign({}, bandSale, { id: 'sale-p6-bad2', lines: [Object.assign({}, bandSale.lines[0], { outlet: 'x'.repeat(61) })] })] }, { key: KEY_TILL_ONLY });
+  ok('NEGATIVE: a line outlet that is not short plain text is refused', bad.status === 200 && (bad.json.rejected || []).length === 2
+    && bad.json.rejected.every(x => x.reason === 'bad-lines'), bad.json);
+}
+
 console.log('Phase 5 idea #2: a plain Supervisor posts or dismisses a count waiting to post, and nothing else');
 {
   const nowS = new Date().toISOString();
