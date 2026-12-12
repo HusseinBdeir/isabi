@@ -2507,6 +2507,69 @@ console.log('Opening stock is the Owner\'s and Supervisor + Entry\'s alone; a ro
       afterPsup: { d1Rows: afterPsup.d1Rows, d1Edits: afterPsup.d1Edits, d1Moves: afterPsup.d1Moves, docRows: afterPsup.docRows.length },
       afterSupe: { d1Rows: afterSupe.d1Rows, d1Edits: afterSupe.d1Edits, d1Moves: afterSupe.d1Moves, docRows: afterSupe.docRows.length },
       afterText: { d1Rows: afterText.d1Rows, d1Edits: afterText.d1Edits, d1Moves: afterText.d1Moves, docRows: afterText.docRows.length } });
+
+  // ---- Red-team round 2 ----
+  // A list in place of a map is read as missing too. (A list passes a bare typeof test, takes the stored tables as
+  // properties and is then saved as an empty list: every company's records gone from the document.)
+  // The Owner's sync carries the stored rows and edits again (a full-write seat's sync replaces what it sends),
+  // plus records of two resorts.
+  const curDoc = JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key='mfg_web_store'")[0]?.payload_json || '{}');
+  const own1 = await syncAs(OWNER, Object.assign({ industryCustomRows: curDoc.industryCustomRows || {}, industryRowEdits: curDoc.industryRowEdits || {} }, { customRecords: { my_notes: [
+    { id: 'NOTE-LAU-1', company: 'La Una', note: 'La Una note', rev: 1 }, { id: 'NOTE-BLA-1', company: 'Blanca', note: 'Blanca note', rev: 1 }] } }));
+  const beforeList = snap();
+  const lists = { customRecords: [], industryCustomRows: [], industryRowEdits: [] };
+  const li1 = await syncAs(PSUP, lists);
+  const afterListPsup = snap();
+  const li2 = await syncAs(SUPE, lists);
+  const afterListSupe = snap();
+  const li3 = await syncAs(ENTRY, lists);
+  const afterListEntry = snap();
+  ok('NEGATIVE: a sync sending the records, rows or edits as a list changes nothing (plain Supervisor, resort-limited Supervisor + Entry, Entry); the stored records stay a map',
+    own1.status === 200 && /NOTE-BLA-1/.test(beforeList.docRecs) && /NOTE-LAU-1/.test(beforeList.docRecs) && /MOV-LAU-GRN-TAG3/.test(beforeList.docRows) && beforeList.docEdits !== 'null' && beforeList.docEdits !== '[]'
+    && [li1, li2, li3].every(x => x.status === 200 && !Array.isArray(x.doc.customRecords) && !Array.isArray(x.doc.industryCustomRows) && !Array.isArray(x.doc.industryRowEdits))
+    && JSON.stringify(afterListPsup) === JSON.stringify(beforeList) && JSON.stringify(afterListSupe) === JSON.stringify(beforeList) && JSON.stringify(afterListEntry) === JSON.stringify(beforeList),
+    { own1: own1.status, statuses: [li1.status, li2.status, li3.status], before: beforeList.docRecs, psup: afterListPsup.docRecs, supe: afterListSupe.docRecs, entry: afterListEntry.docRecs,
+      differs: Object.keys(beforeList).filter(k => [afterListPsup, afterListSupe, afterListEntry].some(a => a[k] !== beforeList[k])),
+      arrays: [li1, li2, li3].map(x => [Array.isArray(x.doc.customRecords), Array.isArray(x.doc.industryCustomRows), Array.isArray(x.doc.industryRowEdits)]) });
+
+  // Out-of-date copies the guard would refuse are left unwritten, not refused: the rest of the save goes through.
+  const putRowRev = (id, obj, rev, voided = 0) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES ('hsp_inv_moves', ?, 'La Una', ?, ?, ?, ?)"
+  ).run(id, rev, voided, nowT, JSON.stringify(Object.assign({}, obj, { rev }, voided ? { voided: true } : {})));
+  const putEditRev = (ek, obj, rev) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_row_edits (edit_key, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, ?, ?)"
+  ).run(ek, rev, obj.voided ? 1 : 0, nowT, JSON.stringify(Object.assign({}, obj, { rev })));
+  // (a) the row: another seat restored the opening movement (live at rev 3); this device still holds its voided rev 2.
+  putRowRev('MOV-LAU-OPEN-G3D', opening('MOV-LAU-OPEN-G3D'), 3);
+  putRowT('hsp_inv_moves', 'MOV-LAU-GRN-G3D', grn('MOV-LAU-GRN-G3D'));
+  const od1 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [
+    Object.assign({}, opening('MOV-LAU-OPEN-G3D'), { voided: true, void_reason: 'Counted again', rev: 2 }),
+    Object.assign({}, grn('MOV-LAU-GRN-G3D'), { voided: true, void_reason: 'Entered twice', rev: 2 })] } });
+  // (b) the edit: the stored void edit was restored at rev 2; this device still holds its rev 1 void.
+  putRowT('hsp_inv_moves', 'MOV-LAU-OPEN-G3E', opening('MOV-LAU-OPEN-G3E'));
+  putRowT('hsp_inv_moves', 'MOV-LAU-GRN-G3E', grn('MOV-LAU-GRN-G3E'));
+  putEditRev('WF::hsp_inv_moves::MOV-LAU-OPEN-G3E', { company: 'La Una', voided: false }, 2);
+  const od2 = await post(PSUP, {
+    industryCustomRows: { hsp_inv_moves: [Object.assign({}, grn('MOV-LAU-GRN-G3E'), { voided: true, void_reason: 'Entered twice', rev: 2 })] },
+    industryRowEdits: { 'WF::hsp_inv_moves::MOV-LAU-OPEN-G3E': { company: 'La Una', voided: true, void_reason: 'Old void', rev: 1 } } });
+  // (c) the edit's reason was changed at rev 2; this device still holds the rev 1 reason.
+  putRowT('hsp_inv_moves', 'MOV-LAU-OPEN-G3F', opening('MOV-LAU-OPEN-G3F'));
+  putEditRev('WF::hsp_inv_moves::MOV-LAU-OPEN-G3F', { company: 'La Una', voided: true, void_reason: 'Newer reason' }, 2);
+  const od3 = await post(PSUP, { industryRowEdits: { 'WF::hsp_inv_moves::MOV-LAU-OPEN-G3F': { company: 'La Una', voided: true, void_reason: 'Older reason', rev: 1 } } });
+  const g3eEdit = editOf('WF::hsp_inv_moves::MOV-LAU-OPEN-G3E');
+  const g3fEdit = editOf('WF::hsp_inv_moves::MOV-LAU-OPEN-G3F');
+  ok('a plain Supervisor\'s out-of-date void of opening stock (row or edit, or an older reason) is left unwritten and the rest of its save goes through',
+    od1.status === 200 && rowOf('hsp_inv_moves', 'MOV-LAU-OPEN-G3D').rowVoided === 0 && rowOf('hsp_inv_moves', 'MOV-LAU-GRN-G3D').rowVoided === 1
+    && od2.status === 200 && Number(g3eEdit.voided) === 0 && rowOf('hsp_inv_moves', 'MOV-LAU-GRN-G3E').rowVoided === 1
+    && od3.status === 200 && JSON.parse(g3fEdit.payload_json).void_reason === 'Newer reason', { od1, od2, od3, g3eEdit, g3fEdit });
+  // The same three at a rev that is not out of date are still refused.
+  const nd1 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, opening('MOV-LAU-OPEN-G3D'), { voided: true, void_reason: 'Counted again', rev: 4 })] } });
+  const nd2 = await post(PSUP, { industryRowEdits: { 'WF::hsp_inv_moves::MOV-LAU-OPEN-G3E': { company: 'La Una', voided: true, void_reason: 'New void', rev: 3 } } });
+  const nd3 = await post(PSUP, { industryRowEdits: { 'WF::hsp_inv_moves::MOV-LAU-OPEN-G3F': { company: 'La Una', voided: true, void_reason: 'Rewritten', rev: 3 } } });
+  const nd4 = await post(PSUP, { industryRowEdits: { 'WF::hsp_inv_moves::MOV-LAU-OPEN-G3D': { company: 'La Una', voided: true, rev: 1 } } });
+  ok('NEGATIVE: the same void of opening stock at a current rev (row, stored edit, reason, new edit) is still refused',
+    [nd1, nd2, nd3, nd4].every(x => x.status === 403 && x.json.error === OPENING_MSG) && rowOf('hsp_inv_moves', 'MOV-LAU-OPEN-G3D').rowVoided === 0
+    && Number(editOf('WF::hsp_inv_moves::MOV-LAU-OPEN-G3E').voided) === 0 && !editOf('WF::hsp_inv_moves::MOV-LAU-OPEN-G3D'), { nd1, nd2, nd3, nd4 });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
