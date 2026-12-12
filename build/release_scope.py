@@ -179,6 +179,7 @@ _SITE_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("isabi-app", "build/verify_hsp_pos_phase3.mjs", "node"),
         ("isabi-app", "build/verify_hsp_pos_phase4.mjs", "node"),
         ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase6.mjs", "node"),
         ("isabi", "build/verify_att_capture_edge.mjs", "node"),
         ("isabi", "build/verify_deploy_preflight.py", "python"),
     ),
@@ -281,6 +282,7 @@ _ROUTE_API_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("isabi-app", "build/verify_hsp_pos_phase3.mjs", "node"),
         ("isabi-app", "build/verify_hsp_pos_phase4.mjs", "node"),
         ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase6.mjs", "node"),
         ("isabi", "build/verify_att_capture_edge.mjs", "node"),
     ),
     "/kiosk/punches": (
@@ -290,6 +292,7 @@ _ROUTE_API_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("isabi-app", "build/verify_hsp_pos_phase3.mjs", "node"),
         ("isabi-app", "build/verify_hsp_pos_phase4.mjs", "node"),
         ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase6.mjs", "node"),
         ("isabi", "build/verify_att_capture_edge.mjs", "node"),
     ),
     "/kiosk/pos-voids": (
@@ -299,6 +302,7 @@ _ROUTE_API_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("isabi-app", "build/verify_hsp_pos_phase3.mjs", "node"),
         ("isabi-app", "build/verify_hsp_pos_phase4.mjs", "node"),
         ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase6.mjs", "node"),
         ("isabi", "build/verify_att_capture_edge.mjs", "node"),
     ),
     "/kiosk_optical_diag": (

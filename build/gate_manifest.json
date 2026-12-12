@@ -1218,6 +1218,21 @@
       "costSecs": 90,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_hsp_pos_phase6.mjs": {
+      "covers": [
+        "hsp"
+      ],
+      "views": [
+        "hsp_floor",
+        "hsp_menu",
+        "hsp_inventory",
+        "hsp_revenue",
+        "hsp_stock"
+      ],
+      "kind": "browser",
+      "costSecs": 90,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_hsp_inv_guard_srv.py": {
       "covers": [
         "hsp"
