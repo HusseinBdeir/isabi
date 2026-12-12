@@ -2406,7 +2406,7 @@ console.log('Opening stock is the Owner\'s and Supervisor + Entry\'s alone; a ro
     const req = new Request('https://example.test/app/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
     const res = await handleSync(req, env, session, body, {});
     const doc = JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key='mfg_web_store'")[0]?.payload_json || '{}');
-    return { status: res.status, moves: (doc.industryCustomRows || {}).hsp_inv_moves || [], edits: doc.industryRowEdits || {} };
+    return { status: res.status, doc, moves: (doc.industryCustomRows || {}).hsp_inv_moves || [], edits: doc.industryRowEdits || {} };
   };
   const sy1 = await syncAs(PSUP, {
     industryCustomRows: { hsp_inv_moves: [Object.assign({}, openA, { voided: true, void_reason: 'Wrong figure', rev: 3 })] },
@@ -2441,6 +2441,72 @@ console.log('Opening stock is the Owner\'s and Supervisor + Entry\'s alone; a ro
   const syTag3 = sy2.moves.find(x => x && x.id === 'MOV-LAU-GRN-TAG3');
   ok('on sync the same void of a row stored without the tag is kept instead of being dropped unseen',
     sy2.status === 200 && Boolean(syTag3 && syTag3.voided) && syTag3.supplier === 'Cellar Imports', { status: sy2.status, syTag3 });
+
+  // ---- Red-team round 1 ----
+  // An out-of-date copy is skipped, not refused: Supervisor + Entry voided MOV-LAU-OPEN-G3B (rev 2); the plain
+  // Supervisor's device still holds it live at rev 1 and saves it beside a void of a receipt.
+  putRowT('hsp_inv_moves', 'MOV-LAU-GRN-G3C', grn('MOV-LAU-GRN-G3C'));
+  const st1 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [
+    Object.assign({ _customBucket: 'hsp_inv_moves', voided: false }, opening('MOV-LAU-OPEN-G3B')),
+    Object.assign({}, grn('MOV-LAU-GRN-G3C'), { voided: true, void_reason: 'Entered twice', rev: 2 })
+  ] } });
+  ok('a plain Supervisor holding an out-of-date live copy of voided opening stock still saves (the copy is skipped, the stored void stands)',
+    st1.status === 200 && rowOf('hsp_inv_moves', 'MOV-LAU-OPEN-G3B').rowVoided === 1 && rowOf('hsp_inv_moves', 'MOV-LAU-GRN-G3C').rowVoided === 1, st1);
+  const g3bNow = rowOf('hsp_inv_moves', 'MOV-LAU-OPEN-G3B');
+  const vr1 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, g3bNow.obj, { void_reason: 'Rewritten by another seat', rev: 9 })] } });
+  ok('NEGATIVE: a plain Supervisor cannot rewrite the reason on a void of opening stock',
+    vr1.status === 403 && vr1.json.error === OPENING_MSG && rowOf('hsp_inv_moves', 'MOV-LAU-OPEN-G3B').obj.void_reason === 'Counted again', { vr1, reason: g3bNow.obj.void_reason });
+
+  // A void date or a schedule void hides a row in the Command Center exactly as `voided` does. A Supervisor
+  // given Words Only editing (may edit text) cannot hide opening stock that way, by save or by sync; an Entry
+  // seat cannot hide a posted count adjustment that way either.
+  const WSUP = { id: 'u-wsup', role: 'Supervisor', custom_perms: { rights: { modify_text: true } }, email: 'wsup@example.test', full_name: 'Words Supervisor', companies: 'La Una' };
+  const openARaw = rowOf('hsp_inv_moves', openA.id).raw;
+  const hv1 = await post(WSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, openA, { _scheduleVoided: true, rev: 4 })] } });
+  const hv2 = await post(WSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, openA, { voided_at: nowT, rev: 4 })] } });
+  const hv3 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, openA, { _scheduleVoided: true, rev: 4 })] } });
+  const liveAdj = d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND voided = 0 AND json_extract(payload_json, '$.kind') = 'count_adjust' AND json_extract(payload_json, '$.company') = 'La Una' LIMIT 1").map(r => JSON.parse(r.payload_json))[0];
+  const hv4 = liveAdj ? await post(ENTRY, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, liveAdj, { _scheduleVoided: true, rev: Number(liveAdj.rev || 1) + 3 })] } }) : null;
+  const hv5 = liveAdj ? await post(ENTRY, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, liveAdj, { voided_at: nowT, notes: 'hidden', rev: Number(liveAdj.rev || 1) + 3 })] } }) : null;
+  ok('NEGATIVE: opening stock cannot be hidden with a schedule void or a void date (Words Only Supervisor, plain Supervisor); nor a posted adjustment by an Entry seat',
+    hv1.status === 403 && hv1.json.error === OPENING_MSG && hv2.status !== 500 && hv3.status === 403 && rowOf('hsp_inv_moves', openA.id).raw === openARaw
+    && Boolean(liveAdj) && hv4.status === 403 && hv5.status === 403 && !rowOf('hsp_inv_moves', liveAdj.id).obj._scheduleVoided && !rowOf('hsp_inv_moves', liveAdj.id).obj.voided_at,
+    { hv1, hv2, hv3, hv4, hv5, liveAdj: liveAdj && liveAdj.id });
+  const sy3 = await syncAs(WSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, openA, { voided_at: nowT, rev: 4 })] } });
+  const sy4 = await syncAs(WSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, openA, { _scheduleVoided: true, rev: 5 })] } });
+  const syOpen4 = sy4.moves.find(x => x && x.id === openA.id);
+  ok('NEGATIVE: on sync a Words Only Supervisor\'s void date or schedule void on opening stock is dropped (document and D1 keep the stored row)',
+    sy3.status === 200 && sy4.status === 200 && (!syOpen4 || (!syOpen4.voided_at && !syOpen4._scheduleVoided && !syOpen4.voided))
+    && !(sy3.moves.find(x => x && x.id === openA.id) || {}).voided_at && rowOf('hsp_inv_moves', openA.id).raw === openARaw, { s3: sy3.status, s4: sy4.status, syOpen4 });
+
+  // A sync that sends the rows, the edits or the records as null (present, but not an object) must leave the
+  // stored copy standing: read as missing, never as "delete everything this seat can see".
+  const snap = () => {
+    const doc = JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key='mfg_web_store'")[0]?.payload_json || '{}');
+    // Each stored row and edit by id and void state (a sync may re-stamp a row's bookkeeping, never drop or void one).
+    const idsOf = map => (map && typeof map === 'object') ? JSON.stringify(Object.keys(map).sort().map(bk => [bk, (Array.isArray(map[bk]) ? map[bk] : [])
+      .map(x => `${x && (x.id || x.code)}|${Boolean(x && x.voided)}`).sort()])) : 'null';
+    const editsOf = map => (map && typeof map === 'object') ? JSON.stringify(Object.keys(map).sort().map(k => `${k}|${Boolean(map[k] && map[k].voided)}`)) : 'null';
+    return {
+      docRows: idsOf(doc.industryCustomRows), docEdits: editsOf(doc.industryRowEdits), docRecs: idsOf(doc.customRecords),
+      d1Rows: d1.rows('SELECT COUNT(*) n FROM industry_custom_rows')[0].n, d1Edits: d1.rows('SELECT COUNT(*) n FROM industry_row_edits')[0].n,
+      d1Moves: d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves'")[0].n
+    };
+  };
+  const before = snap();
+  const nu1 = await syncAs(PSUP, { industryCustomRows: null, industryRowEdits: null, customRecords: null });
+  const afterPsup = snap();
+  const nu2 = await syncAs(SUPE, { industryCustomRows: null, industryRowEdits: null });
+  const afterSupe = snap();
+  const nu3 = await syncAs(PSUP, { industryCustomRows: 'x', industryRowEdits: 0 });
+  const afterText = snap();
+  ok('NEGATIVE: a sync sending the rows, edits or records as null (or as text or a number) changes nothing, for a plain Supervisor and for a Supervisor + Entry limited to one resort',
+    nu1.status === 200 && nu2.status === 200 && nu3.status === 200 && before.d1Moves > 5 && before.docRows !== 'null'
+    && JSON.stringify(afterPsup) === JSON.stringify(before) && JSON.stringify(afterSupe) === JSON.stringify(before) && JSON.stringify(afterText) === JSON.stringify(before),
+    { statuses: [nu1.status, nu2.status, nu3.status], before: { d1Rows: before.d1Rows, d1Edits: before.d1Edits, d1Moves: before.d1Moves, docRows: before.docRows.length },
+      afterPsup: { d1Rows: afterPsup.d1Rows, d1Edits: afterPsup.d1Edits, d1Moves: afterPsup.d1Moves, docRows: afterPsup.docRows.length },
+      afterSupe: { d1Rows: afterSupe.d1Rows, d1Edits: afterSupe.d1Edits, d1Moves: afterSupe.d1Moves, docRows: afterSupe.docRows.length },
+      afterText: { d1Rows: afterText.d1Rows, d1Edits: afterText.d1Edits, d1Moves: afterText.d1Moves, docRows: afterText.docRows.length } });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
