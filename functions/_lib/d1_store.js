@@ -2017,13 +2017,18 @@ function canSetHspInvOpeningSession(session) {
 }
 const HSP_INV_OPENING_REFUSED_EDGE = 'Owner or Supervisor + Entry permission required to set, change or void opening stock.';
 const HSP_INV_GUARD_REFUSED_EDGE = 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.';
+// The Command Center drops a stock movement or a count that carries any of these three, not only `voided`, so a
+// seat that may edit text must not hide a guarded row by setting a void date or a schedule void instead.
+function hspInvVoidedEdge(o) {
+  return Boolean(o && (o.voided || o.voided_at || o._scheduleVoided));
+}
 function isHspInvPrivilegedMutationEdge(bucket, incoming, prior, kinds = HSP_INV_PRIVILEGED_KINDS_EDGE) {
   if (String(bucket || '').trim().toLowerCase() !== 'hsp_inv_moves') return false;
   const inKind = String((incoming && incoming.kind) || '').trim();
   const prKind = String((prior && prior.kind) || '').trim();
   if (!kinds.has(inKind) && !kinds.has(prKind)) return false;
   if (!prior) return true;
-  const sig = o => JSON.stringify([o.kind || '', o.company || '', o.date || '', o.count_id || '', o.from_store || '', o.to_store || '', o.lines || [], Boolean(o.voided)]);
+  const sig = o => JSON.stringify([o.kind || '', o.company || '', o.date || '', o.count_id || '', o.from_store || '', o.to_store || '', o.lines || [], hspInvVoidedEdge(o)]);
   return sig(incoming || {}) !== sig(prior);
 }
 
@@ -2148,6 +2153,8 @@ async function isHspInvGuardedRowMutationEdge(bucket, incoming, prior, look, ope
     if (prior && kinds.has(String(prior.kind || '').trim()) && incoming && typeof incoming === 'object') {
       if (typeof incoming.id !== 'string' || !incoming.id.trim()) return true;
       if (String(prior.id || prior.code || '').trim().toUpperCase() !== incoming.id.trim().toUpperCase()) return true;
+      // The reason on a void of opening stock is part of that void: not this seat's to rewrite.
+      if (hspInvVoidedEdge(prior) && hspInvVoidedEdge(incoming) && hasVoidReasonChange(prior, incoming)) return true;
     }
     const newId = String((incoming && (incoming.id || incoming.code)) || '').trim();
     if (!prior && newId && look) {
@@ -2175,7 +2182,7 @@ async function isHspInvGuardedRowMutationEdge(bucket, incoming, prior, look, ope
   }
   if (bLow !== 'hsp_inv_counts') return false;
   if (!prior) return Boolean(rowId && look && await look.countClosed(rowId));
-  const sig = o => JSON.stringify([o.company || '', o.date || '', o.store || '', o.count_point || '', o.lines || [], Boolean(o.voided)]);
+  const sig = o => JSON.stringify([o.company || '', o.date || '', o.store || '', o.count_point || '', o.lines || [], hspInvVoidedEdge(o)]);
   if (sig(incoming || {}) === sig(prior)) return false;
   return Boolean(look && await look.countClosed(prior.id || prior.code));
 }
@@ -9212,12 +9219,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       const rid = String(rawR.id || rawR.code || '').trim();
       if (!rid) continue;
       if (isServerOwnedCustomRow(bucket, rid)) { ignoredServerOwned++; continue; }
-      if ((bLow === 'hsp_inv_moves' || bLow === 'hsp_inv_counts') && !canDomHspOpening) {
-        const exInv = await env.DB.prepare('SELECT payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2').bind(bucket, rid).first();
-        if (await isHspInvGuardedRowMutationEdge(bucket, rawR, exInv ? safeJsonParse(exInv.payload_json, null) : null, hspInvLookDom, canDomTrdRes)) {
-          return jsonResponse({ ok: false, error: hspInvRefusedDom }, 403);
-        }
-      }
+      // The stock guard is checked further down, only on a row this request would write: a copy that is unchanged,
+      // or older than the stored row, is skipped there and must not refuse the seat's whole save.
+      const hspInvGuardRow = (bLow === 'hsp_inv_moves' || bLow === 'hsp_inv_counts') && !canDomHspOpening;
       const gpsValidR = validateRecordGpsCoords(rawR);
       const r = gpsValidR ? normalizeIncomingSiteCoordAliases(rawR) : Object.assign({}, rawR);
       const co = canonicalizeCompanyName(r.company || r.fromCo || r.resort || r.entity || '');
@@ -9272,6 +9276,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           continue;
         }
         if (exRev > incRev && !(incVoid && !exVoid)) continue;
+        if (hspInvGuardRow && await isHspInvGuardedRowMutationEdge(bucket, rawR, safeJsonParse(ex.payload_json, null), hspInvLookDom, canDomTrdRes)) {
+          return jsonResponse({ ok: false, error: hspInvRefusedDom }, 403);
+        }
         if ((hasExplicitOfficialOnlyWrite(r, exObj) || hasBookScopeMutationOnly(r, exObj) || (hasBookScopeDeltaForDomain(exObj, r) && !(Boolean(exVoid) !== Boolean(incVoid)))) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
           return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
         }
@@ -9334,6 +9341,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           if (ev) pendingDomainGeoAudits.push(ev);
         }
       } else {
+        if (hspInvGuardRow && await isHspInvGuardedRowMutationEdge(bucket, rawR, null, hspInvLookDom, canDomTrdRes)) {
+          return jsonResponse({ ok: false, error: hspInvRefusedDom }, 403);
+        }
         if (!canDomTrdPacking && isTrdPackingScanMutationEdge(bucket, r, null)) {
           return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required for Packing List and VIN batch updates.' }, 403);
         }
@@ -10920,7 +10930,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       }
       incomingDoc.customRecords[k] = outList;
     }
-  } else if (!Object.prototype.hasOwnProperty.call(incomingDoc, 'customRecords') && prev.customRecords && typeof prev.customRecords === 'object') {
+  } else if (prev.customRecords && typeof prev.customRecords === 'object') {  // missing, or present but not an object (null): the stored copy stands
     incomingDoc.customRecords = prev.customRecords;
   }
 
@@ -11032,7 +11042,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       safeIcr[bk] = outB;
     }
     incomingDoc.industryCustomRows = safeIcr;
-  } else if (!Object.prototype.hasOwnProperty.call(incomingDoc, 'industryCustomRows') && prev.industryCustomRows && typeof prev.industryCustomRows === 'object') {
+  } else if (prev.industryCustomRows && typeof prev.industryCustomRows === 'object') {  // missing, or present but not an object (null): the stored copy stands
     incomingDoc.industryCustomRows = prev.industryCustomRows;
   }
 
@@ -11071,7 +11081,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       if (iCo && canAccessCompany(session, iCo) && (!iInd || canAccessGeoIndustrySession(session, iInd))) safeIre[ek] = iv;
     }
     incomingDoc.industryRowEdits = safeIre;
-  } else if (!Object.prototype.hasOwnProperty.call(incomingDoc, 'industryRowEdits') && prev.industryRowEdits && typeof prev.industryRowEdits === 'object') {
+  } else if (prev.industryRowEdits && typeof prev.industryRowEdits === 'object') {  // missing, or present but not an object (null): the stored copy stands
     incomingDoc.industryRowEdits = prev.industryRowEdits;
   }
 
@@ -12568,7 +12578,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       }
       incomingDoc.customRecords[k] = outList;
     }
-  } else if (!isFullSyncWriteSeat && !Object.prototype.hasOwnProperty.call(incomingDoc, 'customRecords') && prev.customRecords && typeof prev.customRecords === 'object') {
+  } else if (!isFullSyncWriteSeat && prev.customRecords && typeof prev.customRecords === 'object') {  // missing, or present but not an object (null): the stored copy stands
     incomingDoc.customRecords = prev.customRecords;
   }
 
@@ -12766,7 +12776,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       safeIcr[bk] = outB;
     }
     incomingDoc.industryCustomRows = safeIcr;
-  } else if (!isFullSyncWriteSeat && !Object.prototype.hasOwnProperty.call(incomingDoc, 'industryCustomRows') && prev.industryCustomRows && typeof prev.industryCustomRows === 'object') {
+  } else if (!isFullSyncWriteSeat && prev.industryCustomRows && typeof prev.industryCustomRows === 'object') {  // missing, or present but not an object (null): the stored copy stands
     incomingDoc.industryCustomRows = prev.industryCustomRows;
   }
 
@@ -12997,7 +13007,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       }
     }
     incomingDoc.industryRowEdits = safeIre;
-  } else if (!isFullSyncWriteSeat && !Object.prototype.hasOwnProperty.call(incomingDoc, 'industryRowEdits') && prev.industryRowEdits && typeof prev.industryRowEdits === 'object') {
+  } else if (!isFullSyncWriteSeat && prev.industryRowEdits && typeof prev.industryRowEdits === 'object') {  // missing, or present but not an object (null): the stored copy stands
     incomingDoc.industryRowEdits = prev.industryRowEdits;
   }
 }
