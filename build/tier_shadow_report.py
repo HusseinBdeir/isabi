@@ -718,9 +718,16 @@ def _read_lines(p: pathlib.Path) -> list[str]:
 
 def _write_lines(p: pathlib.Path, lines: list[str]) -> None:
     fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-        fh.write("".join(lines))
-    os.replace(tmp, p)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(lines))
+        os.replace(tmp, p)
+    except BaseException:
+        try:   # never a stray .tmp left in build/ (red-team round 2, Low)
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _git_state(build_dir: pathlib.Path) -> dict:
@@ -760,9 +767,16 @@ def _git_state(build_dir: pathlib.Path) -> dict:
 # An answer that says the drill did not arrive, or is unsure, never fills OWNER_PHONE_DRILL (red-team 2026-12-12, High:
 # "No, nothing came through" passed as the owner's word and switched the tier on). Whole words, English, French, Arabic.
 _DRILL_WORD_NO_RE = re.compile(
-    r"(?:^|[^\w'])(?:no|nope|nah|not|never|nothing|none|nowhere|unsure|maybe|perhaps|\w+n't|"
-    r"(?:did|does|do|has|have|had|was|were|is|are|ca|could|wo|would|should)nt|cant|wont|"
-    r"non|pas|rien|jamais|aucune?|لا|لم|ما|مش|مو)(?=$|[^\w'])", re.I)
+    r"(?:^|[^\w'])(?:no|nope|nah|not|never|nothing|none|nowhere|unsure|maybe|perhaps|idk|dunno|negative|\w+n't|"
+    r"(?:did|does|do|has|have|had|was|were|is|are|ca|could|wo|would|should)nt|cant|wont|check|"
+    r"non|pas|rien|jamais|aucune?|ma|mesh|mish|msh|la2|lae|"
+    r"لا|لم|ما|مش|مو)(?=$|[^\w'])", re.I)
+# ...and it must say yes (red-team round 2: "idk", "let me check" or "Which drill?" carried no no-word): one of these,
+# whole words, after the no-words above are ruled out (so "ma wosel" stays a no).
+_DRILL_WORD_YES_RE = re.compile(
+    r"(?:^|[^\w'])(?:yes|yeah|yea|yep|yup|ok|okay|sure|got|received|arrived|reached|came|showed|buzzed|did|confirmed|"
+    r"oui|reçu|recu|arrivé|arrivée|eh|ee|aywa|wosel|wesel|wasal|"
+    r"نعم|اي|ايه|إيه|أجل|وصل|وصلت|تمام)(?=$|[^\w'])", re.I)
 
 
 def _drill_word_refusal(word: str) -> str:
@@ -770,9 +784,10 @@ def _drill_word_refusal(word: str) -> str:
     w = word.replace("’", "'")
     if len(w) < 2 or re.fullmatch(r"<[^>]*>|\.\.\.|x+", w, re.I):
         return "is no answer: ask the owner and quote what they said"
-    if _DRILL_WORD_NO_RE.search(w):
-        return ("reads as a no or a maybe. Only an answer that the push reached the owner's phone fills OWNER_PHONE_DRILL; "
-                "if it did not, run python build/release_batch.py sweep-drill again and ask again once a phone took it")
+    if _DRILL_WORD_NO_RE.search(w) or not _DRILL_WORD_YES_RE.search(w):
+        return ("does not read as a plain yes. Only an answer that the push reached the owner's phone fills "
+                "OWNER_PHONE_DRILL (ask again if it was unclear); if it did not, run python build/release_batch.py "
+                "sweep-drill again and ask once a phone took it")
     return ""
 
 
@@ -998,6 +1013,10 @@ def main(argv: list[str] | None = None) -> int:
             print("--switch counts the live log through the release room as it is: no --log-path, --local, "
                   "--drill-receipt, --json or --withdraw with it")
             return 2
+        try:   # an Arabic answer echoed back never crashes a cp1252 console (red-team round 2, Low)
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
         code, lines = switch_tier(args.switch, args.live, drill_word=args.drill_word, drill_key=args.drill_key)
         print("\n".join(lines))
         return code

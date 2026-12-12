@@ -471,6 +471,14 @@ def _switch_checks(room_cls, frow, write_log) -> None:
               and files() == before,
               f"4s.3b a drill word that reads as a no or a maybe (English, French, Arabic), one without --drill-key, or "
               f"one about another drill fills nothing ({nos}, {c_nokey}, {c_oldkey})")
+        # Red-team round 2: Arabizi noes and non-answers are no yes either; a plain yes in each language is.
+        not_yes = [w for w in ("ma wosel", "Ma wosel", "la2", "mesh wasel", "idk", "let me check", "I will check later",
+                               "Which drill?", "hmm", "Negative") if not TSR._drill_word_refusal(w)]
+        yes_ok = [w for w in ("eh wosel", "Oui, reçu", "نعم وصل", "Yes, it reached my phone", "It arrived", "Got it")
+                  if TSR._drill_word_refusal(w)]
+        check(not not_yes and not yes_ok,
+              f"4s.3c Arabizi noes and non-answers are refused, a plain yes in English, French, Arabic or Arabizi is taken "
+              f"(taken wrongly: {not_yes}; refused wrongly: {yes_ok})")
         c_live, t_live = sw("cosmetic", "cosmetic", word="it came through")
         c_main, t_main = sw("cosmetic", "none", word="it came through", main=git_ok("cosmetic"))
         c_nofetch, t_nofetch = sw("cosmetic", "none", word="it came through",
@@ -546,6 +554,19 @@ def _switch_checks(room_cls, frow, write_log) -> None:
                       TSR.main(["--switch", "cosmetic", "--live", "none", "--log-path", str(other_log)])]
         check(argv_codes == [2, 2, 2, 2] and files() == before,
               f"4s.11 --switch needs --live and takes no --local / --log-path: the yes counts the live log only ({argv_codes})")
+        # The real git reading (red-team round 2): a repo with no origin cannot read main fresh (refused); pin files
+        # with changes git has not committed are listed.
+        g_dir = s_dir / "repo"
+        (g_dir / "build").mkdir(parents=True)
+        (g_dir / "build" / "release_scope.py").write_text('TIERS_DEFAULT = "shadow"\n', encoding="utf-8")
+        (g_dir / "build" / "verify_release_tiers.py").write_text('OWNER_TIERS_DEFAULT = "shadow"\n', encoding="utf-8")
+        init = subprocess.run(["git", "-C", str(g_dir), "init", "-q"], capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(g_dir), "add", "-A"], capture_output=True, text=True)
+        gs = TSR._git_state(g_dir / "build")
+        check(init.returncode == 0 and gs["main"] is None and gs["note"] == "origin/main could not be fetched"
+              and isinstance(gs["dirty"], list) and len(gs["dirty"]) == 2
+              and any("release_scope.py" in ln for ln in gs["dirty"]),
+              f"4s.12 the real git reading: no origin to fetch is a refusal note, uncommitted pin files are listed ({gs})")
     finally:
         RT.DEFAULT_SHADOW_LOG = saved_live
         for k, v in saved_env.items():
