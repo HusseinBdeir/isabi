@@ -796,13 +796,18 @@ const POS_BAND_KEEP_MS = 24 * 3600000;
 // A blocked band takes nothing new, but lines already on it may still be reduced or voided.
 function posBandReductionOk(bt, type, op) {
   if (!bt || !bt.band || bt.band.status !== 'blocked' || !['upsert_line', 'upsert_lines'].includes(type)) return false;
-  const have = new Map((Array.isArray(bt.lines) ? bt.lines : []).filter(l => l && l.lineId && !l.voided).map(l => [String(l.lineId), Number(l.qty || 0)]));
+  const have = new Map((Array.isArray(bt.lines) ? bt.lines : []).filter(l => l && l.lineId && !l.voided).map(l => [String(l.lineId), l]));
   const inLines = Array.isArray(op.lines) ? op.lines : [op.line && typeof op.line === 'object' ? op.line : op];
   return inLines.length > 0 && inLines.every(l => {
     const lid = String((l && (l.lineId || l.id)) || '').trim();
-    if (!have.has(lid)) return false;
+    const prev = have.get(lid);
+    if (!prev) return false;
+    if (l.voided) return true;
+    // Same item, no higher price, no more of it: a reduction only.
     const q = Number(l.qty || 0);
-    return Boolean(l.voided) || (Number.isFinite(q) && q <= have.get(lid));
+    const pr = l.price != null ? Number(l.price) : Number(prev.price || 0);
+    return asciiPosText(l.sku || prev.sku, 40) === prev.sku && Number.isFinite(q) && q <= Number(prev.qty || 0)
+      && Number.isFinite(pr) && pr <= Number(prev.price || 0) + 0.005;
   });
 }
 
