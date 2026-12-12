@@ -216,6 +216,15 @@
       "costSecs": 5.09,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_excel_error_cells.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.0,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_cash_table_heal.py": {
       "covers": [
         "mfg"
