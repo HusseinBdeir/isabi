@@ -2524,13 +2524,20 @@ console.log('Opening stock is the Owner\'s and Supervisor + Entry\'s alone; a ro
   const afterListSupe = snap();
   const li3 = await syncAs(ENTRY, lists);
   const afterListEntry = snap();
-  ok('NEGATIVE: a sync sending the records, rows or edits as a list changes nothing (plain Supervisor, resort-limited Supervisor + Entry, Entry); the stored records stay a map',
+  // A group-wide seat (all companies) skips the company filter: only the role locks stand between its list and the store.
+  const GSUP = { id: 'u-gsup', role: 'Supervisor', email: 'gsup@example.test', full_name: 'Group Supervisor', companies: '*' };
+  const li4 = await syncAs(GSUP, lists);
+  const afterListGroup = snap();
+  const li5 = await syncAs(GSUP, { customRecords: null, industryCustomRows: null, industryRowEdits: null });
+  const afterNullGroup = snap();
+  ok('NEGATIVE: a sync sending the records, rows or edits as a list changes nothing (plain Supervisor, resort-limited Supervisor + Entry, Entry, and a group-wide plain Supervisor, as a list or as null); the stored records stay a map',
     own1.status === 200 && /NOTE-BLA-1/.test(beforeList.docRecs) && /NOTE-LAU-1/.test(beforeList.docRecs) && /MOV-LAU-GRN-TAG3/.test(beforeList.docRows) && beforeList.docEdits !== 'null' && beforeList.docEdits !== '[]'
-    && [li1, li2, li3].every(x => x.status === 200 && !Array.isArray(x.doc.customRecords) && !Array.isArray(x.doc.industryCustomRows) && !Array.isArray(x.doc.industryRowEdits))
+    && [li1, li2, li3, li4, li5].every(x => x.status === 200 && !Array.isArray(x.doc.customRecords) && !Array.isArray(x.doc.industryCustomRows) && !Array.isArray(x.doc.industryRowEdits))
+    && JSON.stringify(afterListGroup) === JSON.stringify(beforeList) && JSON.stringify(afterNullGroup) === JSON.stringify(beforeList)
     && JSON.stringify(afterListPsup) === JSON.stringify(beforeList) && JSON.stringify(afterListSupe) === JSON.stringify(beforeList) && JSON.stringify(afterListEntry) === JSON.stringify(beforeList),
-    { own1: own1.status, statuses: [li1.status, li2.status, li3.status], before: beforeList.docRecs, psup: afterListPsup.docRecs, supe: afterListSupe.docRecs, entry: afterListEntry.docRecs,
-      differs: Object.keys(beforeList).filter(k => [afterListPsup, afterListSupe, afterListEntry].some(a => a[k] !== beforeList[k])),
-      arrays: [li1, li2, li3].map(x => [Array.isArray(x.doc.customRecords), Array.isArray(x.doc.industryCustomRows), Array.isArray(x.doc.industryRowEdits)]) });
+    { own1: own1.status, statuses: [li1.status, li2.status, li3.status, li4.status, li5.status], group: afterListGroup.docRecs, groupNull: afterNullGroup.docRecs, before: beforeList.docRecs, psup: afterListPsup.docRecs, supe: afterListSupe.docRecs, entry: afterListEntry.docRecs,
+      differs: Object.keys(beforeList).filter(k => [afterListPsup, afterListSupe, afterListEntry, afterListGroup, afterNullGroup].some(a => a[k] !== beforeList[k])),
+      arrays: [li1, li2, li3, li4, li5].map(x => [Array.isArray(x.doc.customRecords), Array.isArray(x.doc.industryCustomRows), Array.isArray(x.doc.industryRowEdits)]) });
 
   // Out-of-date copies the guard would refuse are left unwritten, not refused: the rest of the save goes through.
   const putRowRev = (id, obj, rev, voided = 0) => d1.db.prepare(
