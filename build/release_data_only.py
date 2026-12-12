@@ -831,8 +831,15 @@ def _tree_key(repo: Path, sha: str, skip: frozenset, prefix: str = "") -> str:
 
 
 def _lane_stamp_path(lane: str) -> Path:
+    """Beside the D1 batch folder, not in it: the export stage empties that folder (export_d1_seed removes it whole),
+    and `pages` reads the lane's pass after it for the batch log, as a full pass is read to clear a claim."""
     E, _ = mods()
-    return E.OUT_DIR / f"dataonly_lane_stamp_{lane}.json"
+    return E.OUT_DIR.parent / f"dataonly_lane_stamp_{lane}.json"
+
+
+def _full_stamp_copy_path() -> Path:
+    E, _ = mods()
+    return E.OUT_DIR.parent / "dataonly_full_stamp.json"
 
 
 def _expected_lane_stamp(plan: dict, core_h: str, recs_h: str, app_sha: str, site_sha: str) -> dict:
@@ -891,11 +898,17 @@ def _full_stamp_passed() -> bool:
     the two commits as they are?"""
     try:
         expected = _expected_suite_stamp(sha10(_seed_file("core").read_bytes()), sha10(_seed_file("records").read_bytes()))
-        saved = json.loads(_suite_stamp_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError):
         return False
-    return (isinstance(saved, dict) and saved.get("passed") is True and saved.get("unfiltered") is True
-            and all(saved.get(k) == expected[k] for k in expected))
+    for path in (_full_stamp_copy_path(), _suite_stamp_path()):   # the copy outlives the export stage
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(saved, dict) and saved.get("passed") is True and saved.get("unfiltered") is True
+                and all(saved.get(k) == expected[k] for k in expected)):
+            return True
+    return False
 
 
 _SEED_HASH_KEYS = ("coreHash", "recordsHash", "industriesHash")
@@ -1662,6 +1675,8 @@ def run_desktop_suite_against_new_seed(skip_suite: bool = False, plan: dict | No
         else:
             stamp_payload["unfiltered"] = unfiltered  # no gate filter was in force (read by _full_stamp_passed only)
         stamp_path.write_text(json.dumps(stamp_payload, indent=2), encoding="utf-8")
+        if not lane and plan and plan.get("on"):
+            _full_stamp_copy_path().write_text(json.dumps(stamp_payload, indent=2), encoding="utf-8")
         print(f"[data-only] {what} passed and stamped for candidate seed {core_h}/{recs_h}"
               + (f" ({secs:.0f} s)." if lane else "."), flush=True)
     finally:

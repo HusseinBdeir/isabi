@@ -685,7 +685,8 @@ def _run_data_lane_tests(base: Path) -> None:
         idx1 = rdo.head_blob("app/index.html").decode("utf-8")
         assert idx1.count("seed_manifest.js") == 1 and f"seed_manifest.js?v=19.6.999&amp;d={c1}&amp;i={i2}\"" in idx1, idx1
         assert "Data-Lane: hsp narrowed" in _git(site, "log", "-1", "--format=%B")
-        assert (out_dir / "dataonly_lane_stamp_hsp.json").is_file() and not (out_dir / "dataonly_suite_stamp.json").exists()
+        assert (out_dir.parent / "dataonly_lane_stamp_hsp.json").is_file() and not (out_dir / "dataonly_suite_stamp.json").exists()
+        assert not list(out_dir.glob("dataonly_lane_stamp_*")), "the export stage empties the batch folder: a lane's pass is kept beside it"
         hsp_claim = {"lane": "hsp", "mode": "narrowed", "industries": ["hsp"], "carried": True}
         assert rdo.release_sweep_claim() == hsp_claim and not room and not events
         print("ok   a Hospitality-only top-up rides its lane: seed and manifest committed in isabi-app first, walks hsp + hld, runs their gates, commits the industries hash and &i=, says narrowed")
@@ -821,6 +822,10 @@ def _run_data_lane_tests(base: Path) -> None:
         after_deploy[0] = None
         deploy_rc[0] = 0
         events.clear()
+        for left in list(out_dir.iterdir()):     # what the export stage does to its folder before upload, r2 and pages run
+            if left.name not in ("pending.json", "schema.sql"):   # (this test's own stand-ins for the exporter's files)
+                left.unlink()
+        assert not list(out_dir.glob("dataonly_*")), "nothing of the data-only release is left in the batch folder"
         with quiet():
             rdo.stage_pages(holder="theo-topup")
         assert events == ["claim-deploy", "deploy"] and len(room) == 1, events
@@ -1138,7 +1143,8 @@ def _run_data_lane_tests(base: Path) -> None:
         with quiet():
             rdo.run_desktop_suite_against_new_seed(plan=rdo.plan_data_release())   # the line is unreadable: every check
         assert suite_env[-1] == "-" and rdo.release_sweep_claim() is None, "a full pass on the same seeds and commits owes nothing"
-        assert allowed("upload") is None and not room
+        (out_dir / "dataonly_suite_stamp.json").unlink()   # the export stage empties the folder: the full pass still counts
+        assert rdo.release_sweep_claim() is None and allowed("upload") is None and not room
         line_now[0] = "room"
         os.environ.pop(rdo.DATA_LANES_ENV, None)
         print("ok   Manufacturing runs every check by default and owes nothing, also offline on top of an earlier lane release; its lane (on) owes the sweep until a real full pass")
