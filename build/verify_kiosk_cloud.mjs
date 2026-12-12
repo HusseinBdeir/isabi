@@ -2115,5 +2115,225 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
     && isServerOwnedRowEditKey(tillLow) && isServerOwnedRowEditKey('x::y::z', { primaryId: 'hsp-cnt-pos-launa-cntp5open0001' }), k7);
 }
 
+console.log('Phase 5 idea #1: a till depletion row keeps the recipe each item had when it first reached the row');
+{
+  const nowF = new Date().toISOString();
+  const putRowF = (bucket, id, obj) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run(bucket, id, obj.company || 'La Una', nowF, JSON.stringify(Object.assign({ id }, obj)));
+  // GIN-700 (Bottle, 700 ml) and LIME (Kg, 1000 g) are the Phase 5 stock items above.
+  putRowF('hsp_inv_items', 'INV-LAU-SYRUP', { company: 'La Una', sku: 'SYRUP', name: 'Lime Syrup', kind: 'batch', stock_uom: 'L', recipe_uom: 'ml', recipe_per_stock: 1000, batch_yield: 1000, batch_lines: [{ sku: 'LIME', qty: 500 }] });
+  putRowF('hsp_inv_items', 'INV-LAU-BEER-330', { company: 'La Una', sku: 'BEER-330', name: 'Lager 33cl', kind: 'raw', stock_uom: 'Bottle', recipe_uom: 'Bottle', recipe_per_stock: 1 });
+  const gtMenu = ginMl => ({ company: 'La Una', sku: 'LAU-FRZ-GT', item: 'Frozen G&T', category: 'Cocktails', stock_mode: 'recipe_bom',
+    bom_lines: [{ stock_sku: 'GIN-700', qty: ginMl, uom: 'ml' }, { stock_sku: 'LIME', qty: 15, uom: 'g' }, { ingredient: 'Ice', qty: 1, uom: 'scoop' }] });
+  putRowF('hsp_menu', 'MNU-LAU-FRZGT', gtMenu(50));
+  putRowF('hsp_menu', 'MNU-LAU-FRZLEM', { company: 'La Una', sku: 'LAU-FRZ-LEMO', item: 'Lime Soda', category: 'Soft Drinks', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'SYRUP', qty: 40, uom: 'ml' }] });
+  putRowF('hsp_menu', 'MNU-LAU-FRZBEER', { company: 'La Una', sku: 'LAU-FRZ-BEER', item: 'Lager', category: 'Beer', stock_mode: 'direct_sku', stock_sku: 'BEER-330' });
+  // No stock mode: read as a recipe; its line is in the stock unit (Bottle), so a quarter bottle.
+  putRowF('hsp_menu', 'MNU-LAU-FRZSHOT', { company: 'La Una', sku: 'LAU-FRZ-SHOT', item: 'Gin Quarter', category: 'Spirits', bom_lines: [{ stock_sku: 'GIN-700', qty: 0.25, uom: 'Bottle' }] });
+  putRowF('hsp_menu', 'MNU-LAU-FRZENTRY', { company: 'La Una', sku: 'LAU-FRZ-ENTRY', item: 'Day Pass', category: 'Entrance' });
+  putRowF('hsp_menu', 'MNU-LAU-FRZMYST', { company: 'La Una', sku: 'LAU-FRZ-MYST', item: 'Mystery Punch', category: 'Cocktails', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'PUNCH-BASE', qty: 100, uom: 'ml' }] });
+  const frzSale = (id, day, outlet, lines) => {
+    const total = lines.reduce((a, l) => a + l.qty * l.price, 0);
+    return Object.assign(sale(id), {
+      outlet, day, num: `LAUNA-${day.replace(/-/g, '')}-77`, ts: day + 'T09:00:00.000Z', userId: 'u-frz', userName: 'Frz', rev: 1,
+      lines: lines.map(l => Object.assign({ name: l.sku, category: 'Bar', cur: 'USD' }, l)),
+      totalUSD: total, totalLBP: total * 90000, netUSD: total, netLBP: 0, tender: { usd: total, lbp: 0, changeUSD: 0, changeLBP: 0 }
+    });
+  };
+  const frzRow = (day, outlet) => d1.rows("SELECT rev, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_depletion' AND row_id LIKE ?", `HSP-DEPL-POS-LAUNA-${day.replace(/-/g, '')}-%`)
+    .map(r => Object.assign({ rowRev: r.rev }, JSON.parse(r.payload_json))).find(o => o.outlet === outlet) || null;
+  const unitsOf = (row, key, sku) => { const e = ((row && row[key]) || []).find(x => x[0] === sku); return e ? e[1] : undefined; };
+  const sameParts = (got, want) => Array.isArray(got) && got.length === want.length && want.every(([s, q], i) => got[i][0] === s && Math.abs(got[i][1] - q) < 1e-9);
+
+  const f1 = await call({ op: 'pos_sales', site: 'LAUNA', sales: [frzSale('sale-frz-0001', DAY, 'Freeze Deck', [
+    { sku: 'LAU-FRZ-GT', qty: 2, price: 14, mods: [{ name: 'Double Gin', price: 0, stockSku: 'GIN-700', stockQty: 30 }] },
+    { sku: 'LAU-FRZ-LEMO', qty: 1, price: 6 }, { sku: 'LAU-FRZ-BEER', qty: 3, price: 5 }, { sku: 'LAU-FRZ-SHOT', qty: 1, price: 12 },
+    { sku: 'LAU-FRZ-ENTRY', qty: 1, price: 20 }, { sku: 'LAU-FRZ-MYST', qty: 1, price: 9 }
+  ])] }, { key: KEY_TILL_ONLY });
+  const r1 = frzRow(DAY, 'Freeze Deck');
+  ok('idea #1: the first re-total freezes one unit of each item through its recipe, batch sub-recipe and units (G&T, batch syrup, direct SKU, stock-unit line, non-stock) and the modifier',
+    f1.status === 200 && r1
+    && sameParts(unitsOf(r1, 'recipe_units', 'LAU-FRZ-GT'), [['GIN-700', 50 / 700], ['LIME', 0.015]])
+    && sameParts(unitsOf(r1, 'recipe_units', 'LAU-FRZ-LEMO'), [['LIME', 0.02]])
+    && sameParts(unitsOf(r1, 'recipe_units', 'LAU-FRZ-BEER'), [['BEER-330', 1]])
+    && sameParts(unitsOf(r1, 'recipe_units', 'LAU-FRZ-SHOT'), [['GIN-700', 0.25]])
+    && sameParts(unitsOf(r1, 'recipe_units', 'LAU-FRZ-ENTRY'), [])
+    && sameParts(unitsOf(r1, 'mod_units', 'GIN-700'), [['GIN-700', 1 / 700]]),
+    { f1: f1.json, recipe_units: r1 && r1.recipe_units, mod_units: r1 && r1.mod_units });
+  ok('idea #1: an item whose stock item is missing is not frozen (it keeps reading today\'s setup)',
+    r1 && unitsOf(r1, 'recipe_units', 'LAU-FRZ-MYST') === undefined && r1.lines.some(l => l.sku === 'LAU-FRZ-MYST'), r1 && r1.recipe_units);
+  const ginEntry = ((r1 && r1.recipe_units) || []).find(e => e[0] === 'LAU-FRZ-GT');
+  ok('idea #1: each frozen entry carries the time it was frozen', Boolean(ginEntry && typeof ginEntry[2] === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(ginEntry[2])), ginEntry);
+
+  // Rows the Command Center reads differently from how they are stored are never frozen from: an out-of-range
+  // figure, a void flag, a row edit (WF:: patch or void edit), a voided twin in another case, two rows on one SKU.
+  putRowF('hsp_menu', 'MNU-LAU-FRZHUGE', { company: 'La Una', sku: 'LAU-FRZ-HUGE', category: 'Cocktails', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'GIN-700', qty: '1e400', uom: 'ml' }] });
+  putRowF('hsp_inv_items', 'INV-LAU-TINY', { company: 'La Una', sku: 'TINY', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1e-300 });
+  putRowF('hsp_menu', 'MNU-LAU-FRZTINY', { company: 'La Una', sku: 'LAU-FRZ-TINY', category: 'Cocktails', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'TINY', qty: 30, uom: 'Each' }] });
+  putRowF('hsp_inv_items', 'INV-LAU-NANBATCH', { company: 'La Una', sku: 'NANBATCH', kind: 'batch', stock_uom: 'L', recipe_uom: 'ml', recipe_per_stock: 1000, batch_yield: '1e400', batch_lines: [{ sku: 'LIME', qty: '1e400' }] });
+  putRowF('hsp_menu', 'MNU-LAU-FRZNAN', { company: 'La Una', sku: 'LAU-FRZ-NAN', category: 'Cocktails', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'NANBATCH', qty: 10, uom: 'ml' }] });
+  putRowF('hsp_inv_items', 'INV-LAU-SODA-330', { company: 'La Una', sku: 'SODA-330', kind: 'raw', stock_uom: 'Can', recipe_uom: 'Can', recipe_per_stock: 1 });
+  d1.db.prepare("INSERT OR REPLACE INTO industry_row_edits (edit_key, rev, voided, updated_at, payload_json) VALUES (?, 1, 0, ?, ?)")
+    .run('WF::hsp_inv_items::INV-LAU-SODA-330', nowF, JSON.stringify({ company: 'La Una', recipe_per_stock: 6 }));
+  putRowF('hsp_menu', 'MNU-LAU-FRZSODA', { company: 'La Una', sku: 'LAU-FRZ-SODA', category: 'Soft Drinks', stock_mode: 'direct_sku', stock_sku: 'SODA-330' });
+  putRowF('hsp_inv_items', 'INV-LAU-CITRUS', { company: 'La Una', sku: 'CITRUS', kind: 'raw', stock_uom: 'Kg', recipe_uom: 'g', recipe_per_stock: 1000 });
+  d1.db.prepare("INSERT OR REPLACE INTO industry_row_edits (edit_key, rev, voided, updated_at, payload_json) VALUES (?, 1, 0, ?, ?)")
+    .run('Hospitality & Resorts::Stock Items::JUNK', nowF, JSON.stringify({ company: 'La Una', voided: true, primaryId: 'inv-lau-citrus', void_snapshot: { domainTblKey: 'hsp_inv_items' } }));
+  putRowF('hsp_menu', 'MNU-LAU-FRZCIT', { company: 'La Una', sku: 'LAU-FRZ-CIT', category: 'Bar', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'CITRUS', qty: 10, uom: 'g' }] });
+  putRowF('hsp_inv_items', 'INV-LAU-OLDSYRUP', { company: 'La Una', sku: 'OLDSYRUP', kind: 'raw', stock_uom: 'L', recipe_uom: 'ml', recipe_per_stock: 1000, voided_at: nowF });
+  putRowF('hsp_menu', 'MNU-LAU-FRZOLDS', { company: 'La Una', sku: 'LAU-FRZ-OLDS', category: 'Soft Drinks', stock_mode: 'recipe_bom', bom_lines: [{ stock_sku: 'OLDSYRUP', qty: 20, uom: 'ml' }] });
+  putRowF('hsp_menu', 'MNU-LAU-FRZSCHED', { company: 'La Una', sku: 'LAU-FRZ-SCHED', category: 'Beer', stock_mode: 'direct_sku', stock_sku: 'BEER-330', _scheduleVoided: true });
+  putRowF('hsp_inv_items', 'INV-LAU-TWIN', { company: 'La Una', sku: 'TWIN', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1 });
+  d1.db.prepare("INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES ('hsp_inv_items', 'inv-lau-twin', 'La Una', 1, 1, ?, ?)")
+    .run(nowF, JSON.stringify({ id: 'inv-lau-twin', company: 'La Una', sku: 'TWIN', voided: true }));
+  putRowF('hsp_menu', 'MNU-LAU-FRZTWIN', { company: 'La Una', sku: 'LAU-FRZ-TWIN', category: 'Bar', stock_mode: 'direct_sku', stock_sku: 'TWIN' });
+  putRowF('hsp_inv_items', 'INV-LAU-DUP-A', { company: 'La Una', sku: 'DUP', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1 });
+  putRowF('hsp_inv_items', 'INV-LAU-DUP-B', { company: 'La Una', sku: 'DUP', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 12 });
+  putRowF('hsp_menu', 'MNU-LAU-FRZDUP', { company: 'La Una', sku: 'LAU-FRZ-DUP', category: 'Bar', stock_mode: 'direct_sku', stock_sku: 'DUP' });
+  putRowF('hsp_inv_items', 'INV-LAU-LOWCO', { company: 'la una', sku: 'LOWCO', kind: 'raw', stock_uom: 'Each', recipe_uom: 'Each', recipe_per_stock: 1 });
+  putRowF('hsp_menu', 'MNU-LAU-FRZLOWCO', { company: 'La Una', sku: 'LAU-FRZ-LOWCO', category: 'Bar', stock_mode: 'direct_sku', stock_sku: 'LOWCO' });
+  const oddSkus = ['LAU-FRZ-HUGE', 'LAU-FRZ-TINY', 'LAU-FRZ-NAN', 'LAU-FRZ-SODA', 'LAU-FRZ-CIT', 'LAU-FRZ-OLDS', 'LAU-FRZ-SCHED', 'LAU-FRZ-TWIN', 'LAU-FRZ-DUP', 'LAU-FRZ-LOWCO'];
+  const fOdd = await call({ op: 'pos_sales', site: 'LAUNA', sales: [frzSale('sale-frz-odd-1', DAY, 'Guard Deck', oddSkus.map(sku => ({ sku, qty: 1, price: 5 })).concat([{ sku: 'LAU-FRZ-BEER', qty: 1, price: 5 }]))] }, { key: KEY_TILL_ONLY });
+  const rOdd = frzRow(DAY, 'Guard Deck');
+  const oddFrozen = oddSkus.filter(sku => unitsOf(rOdd, 'recipe_units', sku) !== undefined);
+  ok('idea #1: an out-of-range figure, a void flag, a row edit, a voided twin or two rows on one SKU leave that item unfrozen; the sale still saves and the rest freezes',
+    fOdd.status === 200 && rOdd && rOdd.lines.length === oddSkus.length + 1 && oddFrozen.length === 0
+    && sameParts(unitsOf(rOdd, 'recipe_units', 'LAU-FRZ-BEER'), [['BEER-330', 1]])
+    && !JSON.stringify(rOdd.recipe_units).includes('null'),
+    { status: fOdd.status, oddFrozen, recipe_units: rOdd && rOdd.recipe_units });
+
+  // The recipe changes (60 ml gin) and the missing stock item is created; another sale of the same day follows.
+  putRowF('hsp_menu', 'MNU-LAU-FRZGT', gtMenu(60));
+  putRowF('hsp_inv_items', 'INV-LAU-PUNCH-BASE', { company: 'La Una', sku: 'PUNCH-BASE', name: 'Punch Base', kind: 'raw', stock_uom: 'L', recipe_uom: 'ml', recipe_per_stock: 1000 });
+  const f2 = await call({ op: 'pos_sales', site: 'LAUNA', sales: [frzSale('sale-frz-0002', DAY, 'Freeze Deck', [{ sku: 'LAU-FRZ-GT', qty: 1, price: 14 }, { sku: 'LAU-FRZ-MYST', qty: 1, price: 9 }])] }, { key: KEY_TILL_ONLY });
+  const r2 = frzRow(DAY, 'Freeze Deck');
+  ok('idea #1: a later re-total of the day keeps the frozen recipe after a recipe edit and freezes an item once it can be worked out',
+    f2.status === 200 && r2 && r2.lines.find(l => l.kind === 'sale' && l.sku === 'LAU-FRZ-GT')?.qty === 3
+    && sameParts(unitsOf(r2, 'recipe_units', 'LAU-FRZ-GT'), [['GIN-700', 50 / 700], ['LIME', 0.015]])
+    && sameParts(unitsOf(r2, 'recipe_units', 'LAU-FRZ-MYST'), [['PUNCH-BASE', 0.1]]),
+    { recipe_units: r2 && r2.recipe_units });
+  const revBefore = r2 && r2.rowRev;
+  await call({ op: 'pos_sales', site: 'LAUNA', sales: [frzSale('sale-frz-0002', DAY, 'Freeze Deck', [{ sku: 'LAU-FRZ-GT', qty: 1, price: 14 }, { sku: 'LAU-FRZ-MYST', qty: 1, price: 9 }])] }, { key: KEY_TILL_ONLY });
+  ok('idea #1: an unchanged resend does not rewrite the depletion row', frzRow(DAY, 'Freeze Deck')?.rowRev === revBefore, { before: revBefore, after: frzRow(DAY, 'Freeze Deck')?.rowRev });
+
+  // Another day's first sale freezes the recipe as it stands then (60 ml).
+  const f3 = await call({ op: 'pos_sales', site: 'LAUNA', sales: [frzSale('sale-frz-0003', DAY_PREV, 'Freeze Deck', [{ sku: 'LAU-FRZ-GT', qty: 1, price: 14 }])] }, { key: KEY_TILL_ONLY });
+  const r3 = frzRow(DAY_PREV, 'Freeze Deck');
+  ok('idea #1: a day first sold after the edit freezes the new recipe; the earlier day keeps its own',
+    f3.status === 200 && sameParts(unitsOf(r3, 'recipe_units', 'LAU-FRZ-GT'), [['GIN-700', 60 / 700], ['LIME', 0.015]])
+    && sameParts(unitsOf(frzRow(DAY, 'Freeze Deck'), 'recipe_units', 'LAU-FRZ-GT'), [['GIN-700', 50 / 700], ['LIME', 0.015]]),
+    { r3: r3 && r3.recipe_units });
+
+  // A row written before this release (no frozen recipes) is frozen the next time its day is re-totalled.
+  await call({ op: 'pos_sales', site: 'LAUNA', sales: [frzSale('sale-frz-0004', DAY_PREV, 'Legacy Deck', [{ sku: 'LAU-FRZ-GT', qty: 2, price: 14 }])] }, { key: KEY_TILL_ONLY });
+  const legacyId = frzRow(DAY_PREV, 'Legacy Deck')?.id;
+  const legacyObj = Object.assign({}, frzRow(DAY_PREV, 'Legacy Deck'));
+  delete legacyObj.recipe_units; delete legacyObj.mod_units; delete legacyObj.rowRev;
+  d1.db.prepare("UPDATE industry_custom_rows SET payload_json = ? WHERE bucket = 'hsp_inv_depletion' AND row_id = ?").run(JSON.stringify(legacyObj), legacyId);
+  putRowF('hsp_menu', 'MNU-LAU-FRZGT', gtMenu(70));
+  await call({ op: 'pos_stock_events', site: 'LAUNA', events: [{ id: 'evt-frz-legacy-1', day: DAY_PREV, resort: 'LAUNA', outlet: 'Freeze Deck', kind: 'waste', sku: 'LAU-FRZ-BEER', name: 'Lager', qty: 1, rev: 1, userId: 'u-frz' }] }, { key: KEY_TILL_ONLY });
+  const r4 = frzRow(DAY_PREV, 'Legacy Deck');
+  ok('idea #1: a depletion row stored before frozen recipes gets them at its day\'s next re-total (the recipe as it stands then)',
+    r4 && sameParts(unitsOf(r4, 'recipe_units', 'LAU-FRZ-GT'), [['GIN-700', 0.1], ['LIME', 0.015]])
+    && sameParts(unitsOf(frzRow(DAY_PREV, 'Freeze Deck'), 'recipe_units', 'LAU-FRZ-GT'), [['GIN-700', 60 / 700], ['LIME', 0.015]]),
+    { r4: r4 && r4.recipe_units });
+  putRowF('hsp_menu', 'MNU-LAU-FRZGT', gtMenu(50));
+}
+
+console.log('Phase 5 idea #2: a plain Supervisor posts or dismisses a count waiting to post, and nothing else');
+{
+  const nowS = new Date().toISOString();
+  const putRowS = (bucket, id, obj, voided = 0) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, ?, ?, ?)"
+  ).run(bucket, id, obj.company || 'La Una', voided, nowS, JSON.stringify(Object.assign({ id }, obj, voided ? { voided: true } : {})));
+  const PSUP = { id: 'u-psup', role: 'Supervisor', email: 'psup@example.test', full_name: 'Plain Supervisor', companies: 'La Una' };
+  const cnt = (id, store, extra = {}) => Object.assign({ company: 'La Una', date: DAY, store, count_point: 'close', counted_by: 'Bar', source: 'app', blind: true,
+    lines: [{ sku: 'GIN-700', full: 2, partials: [0.5] }, { sku: 'LIME', full: 1, partials: [] }] }, extra);
+  putRowS('hsp_inv_counts', 'CNT-LAU-SUP01', cnt('CNT-LAU-SUP01', 'Pool Bar'));
+  putRowS('hsp_inv_counts', 'CNT-LAU-SUP02', cnt('CNT-LAU-SUP02', 'Main Store'));
+  putRowS('hsp_inv_counts', 'CNT-LAU-SUP03', cnt('CNT-LAU-SUP03', 'Pool Bar'));
+  putRowS('hsp_inv_counts', 'CNT-LAU-SUP05', cnt('CNT-LAU-SUP05', 'Pool Bar'), 1);
+  const store = async (session, rows) => {
+    const body = { industryCustomRows: { hsp_inv_moves: rows }, industryRowEdits: {} };
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, session, body);
+    return { status: res.status, json: await res.json() };
+  };
+  const mv = id => d1.rows("SELECT voided, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND row_id = ?", id).map(r => Object.assign({ rowVoided: r.voided }, JSON.parse(r.payload_json)))[0] || null;
+  const mvStored = id => { const o = mv(id); if (o) delete o.rowVoided; return o; };
+  const ref = (tag, hex, day = DAY) => `MOV-LAU-${tag}-${day.replace(/-/g, '')}-${hex}`;
+  const adj = (over = {}) => Object.assign({ id: ref('ADJ', '5A5A0001'), company: 'La Una', date: DAY, kind: 'count_adjust', from_store: 'Pool Bar', to_store: 'Pool Bar',
+    count_id: 'CNT-LAU-SUP01', lines: [{ sku: 'GIN-700', qty: -0.4 }], total_usd: 8.6, reason: 'Blind count CNT-LAU-SUP01 posted', notes: '1 item(s)', rev: 1 }, over);
+  const bad = {
+    'another store': adj({ from_store: 'Main Store', to_store: 'Main Store' }),
+    'another date on the row': adj({ date: DAY_PREV }),
+    'a ref dated another day': adj({ id: ref('ADJ', '5A5A0001', DAY_PREV) }),
+    'a SKU the count does not hold': adj({ lines: [{ sku: 'TONIC-200', qty: -1 }] }),
+    'the same SKU twice': adj({ lines: [{ sku: 'GIN-700', qty: -0.2 }, { sku: 'gin-700', qty: -0.2 }] }),
+    'a line with a cost': adj({ lines: [{ sku: 'GIN-700', qty: -0.4, unit_cost_usd: 900 }] }),
+    'a zero quantity': adj({ lines: [{ sku: 'GIN-700', qty: 0 }] }),
+    'a text quantity': adj({ lines: [{ sku: 'GIN-700', qty: '-0.4' }] }),
+    'no lines': adj({ lines: [] }),
+    'a lowercase ref': adj({ id: ref('ADJ', '5A5A0001').toLowerCase() }),
+    'an adjustment ref on a dismissal': adj({ kind: 'count_dismiss', lines: [] }),
+    'a voided row': adj({ voided: true, void_reason: 'x' }),
+    'an unknown count': adj({ count_id: 'CNT-LAU-NOPE' }),
+    'a voided count': adj({ count_id: 'CNT-LAU-SUP05' }),
+    'a dismissal with lines': adj({ id: ref('DIS', '5A5A0009'), kind: 'count_dismiss', lines: [{ sku: 'GIN-700', qty: -1 }] }),
+    'opening stock': { id: 'MOV-LAU-OPEN-SUP1', company: 'La Una', date: DAY, kind: 'opening', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 50, unit_cost_usd: 20 }], rev: 1 },
+    'a goods received note': { id: 'MOV-LAU-GRN-SUP1', company: 'La Una', date: DAY, kind: 'grn', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 5, unit_cost_usd: 20 }], rev: 1 }
+  };
+  bad['a schedule-voided row'] = adj({ _scheduleVoided: true });
+  const badRes = {};
+  for (const [label, row] of Object.entries(bad)) badRes[label] = { status: (await store(PSUP, [row])).status, stored: Boolean(mv(row.id)) };
+  // The bucket named in another case or with spaces: the row would be stored where nothing reads it.
+  for (const bk of ['HSP_INV_MOVES', ' hsp_inv_moves']) {
+    const body = { industryCustomRows: { [bk]: [adj()] }, industryRowEdits: {} };
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, PSUP, body);
+    badRes[`bucket "${bk}"`] = { status: res.status, stored: d1.rows('SELECT COUNT(*) n FROM industry_custom_rows WHERE row_id = ?', adj().id)[0].n > 0 };
+  }
+  ok('NEGATIVE: a plain Supervisor cannot create a stock movement unless it is exactly the Post Variance / Dismiss row of a live count waiting to post',
+    Object.values(badRes).every(x => x.status === 403 && !x.stored), badRes);
+
+  const p1 = await store(PSUP, [adj()]);
+  const p2 = await store(PSUP, [adj({ id: ref('ADJ', '5A5A0002') })]);
+  const p3 = await store(PSUP, [adj({ id: ref('DIS', '5A5A0003'), kind: 'count_dismiss', lines: [] })]);
+  ok('idea #2: a plain Supervisor posts a count variance (200, stored as sent); the count is then closed to a second post or a dismissal',
+    p1.status === 200 && mv(adj().id)?.kind === 'count_adjust' && mv(adj().id)?.lines[0].qty === -0.4
+    && p2.status === 403 && !mv(ref('ADJ', '5A5A0002')) && p3.status === 403 && !mv(ref('DIS', '5A5A0003')), { p1, p2, p3 });
+
+  const dis2 = { id: ref('DIS', '5A5A0021'), company: 'La Una', date: DAY, kind: 'count_dismiss', from_store: 'Main Store', to_store: 'Main Store', count_id: 'CNT-LAU-SUP02', lines: [], total_usd: 0, rev: 1 };
+  const adj2 = Object.assign({}, dis2, { id: ref('ADJ', '5A5A0022'), kind: 'count_adjust', lines: [{ sku: 'LIME', qty: 0.5 }] });
+  const q1 = await store(PSUP, [dis2, adj2]);
+  const q2 = await store(PSUP, [dis2]);
+  ok('idea #2: one request cannot close the same count twice (refused whole); a plain Supervisor dismisses a count on its own',
+    q1.status === 403 && q2.status === 200 && mv(dis2.id)?.kind === 'count_dismiss' && !mv(adj2.id), { q1, q2 });
+
+  // The plain Supervisor voids the posted adjustment (a missing receipt was found) and posts the count again.
+  const v1 = await store(PSUP, [Object.assign({}, mvStored(adj().id), { voided: true, void_reason: 'Missing goods received', rev: 2 })]);
+  const p4 = await store(PSUP, [adj({ id: ref('ADJ', '5A5A0004'), lines: [{ sku: 'GIN-700', qty: -0.1 }] })]);
+  ok('idea #2: a plain Supervisor voids the adjustment, and the reopened count can be posted again under a new ref',
+    v1.status === 200 && Number(mv(adj().id)?.rowVoided) === 1 && p4.status === 200 && mv(ref('ADJ', '5A5A0004'))?.lines[0].qty === -0.1, { v1, p4 });
+  const e1 = await store(PSUP, [Object.assign({}, mvStored(ref('ADJ', '5A5A0004')), { lines: [{ sku: 'GIN-700', qty: -5 }], rev: 2 })]);
+  ok('NEGATIVE: a plain Supervisor cannot change a posted adjustment (only void it)', e1.status === 403 && mv(ref('ADJ', '5A5A0004'))?.lines[0].qty === -0.1, e1);
+
+  // Sync: the same exception holds on the stored-document path; anything else a plain Supervisor adds is dropped.
+  const syncBody = { op: 'patch', doc: 'mfg_web_store', patch: { mfg_web_store: { minShellVer: DEPLOYED_SHELL_VER, industryCustomRows: { hsp_inv_moves: [
+    adj({ id: ref('ADJ', '5A5A0031'), count_id: 'CNT-LAU-SUP03' }),
+    { id: 'MOV-LAU-OPEN-SUP2', company: 'La Una', date: DAY, kind: 'opening', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 50, unit_cost_usd: 20 }], rev: 1 },
+    { id: 'MOV-LAU-GRN-SUP2', company: 'La Una', date: DAY, kind: 'grn', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 5, unit_cost_usd: 20 }], rev: 1 },
+    adj({ id: ref('ADJ', '5A5A0032'), count_id: 'CNT-LAU-SUP03' })
+  ] } } } };
+  const sReq = new Request('https://example.test/app/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(syncBody) });
+  const sRes = await handleSync(sReq, env, PSUP, syncBody, {});
+  const kvMoves = (JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key='mfg_web_store'")[0]?.payload_json || '{}').industryCustomRows || {}).hsp_inv_moves || [];
+  const inDoc = id => kvMoves.some(x => x && x.id === id);
+  ok('idea #2: on sync a plain Supervisor\'s Post Variance row is kept; opening stock, a receipt and a second close of the same count are dropped',
+    sRes.status === 200 && inDoc(ref('ADJ', '5A5A0031')) && !inDoc('MOV-LAU-OPEN-SUP2') && !inDoc('MOV-LAU-GRN-SUP2') && !inDoc(ref('ADJ', '5A5A0032')),
+    { status: sRes.status, ids: kvMoves.map(x => x && x.id).filter(x => /SUP|5A5A/.test(String(x))) });
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

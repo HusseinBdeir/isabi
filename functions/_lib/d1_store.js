@@ -2024,6 +2024,7 @@ const HSP_INV_GUARD_BKTS_EDGE = ['hsp_inv_moves', 'hsp_inv_counts'];
 function makeHspInvGuardLookupEdge(db, prevDoc) {
   const icr = (prevDoc && prevDoc.industryCustomRows && typeof prevDoc.industryCustomRows === 'object') ? prevDoc.industryCustomRows : {};
   const moves = Array.isArray(icr.hsp_inv_moves) ? icr.hsp_inv_moves : [];
+  const docCounts = Array.isArray(icr.hsp_inv_counts) ? icr.hsp_inv_counts : [];
   const moveById = new Map();
   const closed = new Set();
   for (const m of moves) {
@@ -2052,8 +2053,73 @@ function makeHspInvGuardLookupEdge(db, prevDoc) {
         const r = await db.prepare("SELECT row_id FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND COALESCE(voided, 0) = 0 AND UPPER(json_extract(payload_json, '$.count_id')) = ?1 AND json_extract(payload_json, '$.kind') IN ('count_adjust', 'count_dismiss') LIMIT 1").bind(key.toUpperCase()).first();
         return Boolean(r);
       } catch (_) { return false; }
+    },
+    // A live blind count under exactly this id (the stored D1 row first, else the stored document), or null.
+    async count(id) {
+      if (typeof id !== 'string' || !id) return null;
+      if (db) {
+        try {
+          const r = await db.prepare("SELECT voided, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_counts' AND row_id = ?1").bind(id).first();
+          if (r) {
+            const obj = safeJsonParse(r.payload_json, null);
+            return (Number(r.voided || 0) || !obj || typeof obj !== 'object' || Array.isArray(obj) || obj.voided) ? null : obj;
+          }
+        } catch (_) { return null; }
+      }
+      const c = docCounts.find(x => x && typeof x === 'object' && x.id === id);
+      return (c && !c.voided) ? c : null;
     }
   };
+}
+
+// Phase 5 idea #2: a plain Supervisor approves but cannot create records, so this narrow exception lets that
+// seat create only the row Post Variance or Dismiss writes for a count still waiting to post: a new, live
+// count_adjust / count_dismiss on the button's ref (MOV-<TAG>-ADJ|DIS-<count date>-<8 to 12 hex>) naming a live
+// count, of the same resort, date and store, that nothing has closed yet (nor an earlier row of the same request).
+// An adjustment touches only SKUs that count holds (one line each, {sku, qty}, qty a non-zero number); a
+// dismissal carries no lines. Opening stock and every other movement still need a seat that can create records.
+const HSP_INV_CLOSE_NEW_REF_RE_EDGE = /^MOV-[A-Z]{3}-(ADJ|DIS)-(\d{8})-[0-9A-F]{8,12}$/;
+function hspInvSkuKeyEdge(v) {
+  return String(v === null || v === undefined ? '' : v).trim().toUpperCase().replace(/\s+/g, '-').slice(0, 40);
+}
+async function isHspInvCountCloseCreateEdge(bucket, row, look, closedThisRequest) {
+  // The bucket exactly as the stock engine and countClosed read it (rows are stored under the name as sent).
+  if (bucket !== 'hsp_inv_moves' || !look) return false;
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+  const m = typeof row.id === 'string' ? HSP_INV_CLOSE_NEW_REF_RE_EDGE.exec(row.id) : null;
+  if (!m) return false;
+  if (!((m[1] === 'ADJ' && row.kind === 'count_adjust') || (m[1] === 'DIS' && row.kind === 'count_dismiss'))) return false;
+  if (row.voided || row.voided_at || row.voidedAt || row._scheduleVoided || row._deleted) return false;
+  const countId = row.count_id;
+  if (typeof countId !== 'string' || !countId || countId.trim() !== countId) return false;
+  const ct = await look.count(countId);
+  if (!ct) return false;
+  if (await look.countClosed(countId)) return false;
+  if (closedThisRequest && closedThisRequest.has(countId.toUpperCase())) return false;
+  const ctDate = String(ct.date || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ctDate) || row.date !== ctDate || m[2] !== ctDate.replace(/-/g, '')) return false;
+  const coOf = v => String(v === null || v === undefined ? '' : v).trim().toLowerCase();
+  if (!coOf(ct.company) || coOf(row.company) !== coOf(ct.company)) return false;
+  const store = String(ct.store || 'Main Store').trim() || 'Main Store';
+  if (row.from_store !== store || row.to_store !== store) return false;
+  if (row.lines !== undefined && !Array.isArray(row.lines)) return false;
+  const lines = Array.isArray(row.lines) ? row.lines : [];
+  if (row.kind === 'count_dismiss') {
+    if (lines.length) return false;
+  } else {
+    const counted = new Set((Array.isArray(ct.lines) ? ct.lines : []).map(l => ((l && typeof l === 'object') ? hspInvSkuKeyEdge(l.sku) : '')).filter(Boolean));
+    if (!lines.length || lines.length > counted.size) return false;
+    const seen = new Set();
+    for (const l of lines) {
+      if (!l || typeof l !== 'object' || Array.isArray(l) || Object.keys(l).some(k => k !== 'sku' && k !== 'qty')) return false;
+      const k = typeof l.sku === 'string' ? hspInvSkuKeyEdge(l.sku) : '';
+      if (!k || !counted.has(k) || seen.has(k)) return false;
+      seen.add(k);
+      if (typeof l.qty !== 'number' || !Number.isFinite(l.qty) || l.qty === 0 || Math.abs(l.qty) > 1e6) return false;
+    }
+  }
+  if (closedThisRequest) closedThisRequest.add(countId.toUpperCase());
+  return true;
 }
 
 // Custom rows: a privileged stock movement (above) or a changed / voided closed count.
@@ -8937,6 +9003,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   const canDomTax = Boolean(seatLensDom && seatLensDom.tax);
   const canDomTrdRes = canManageTrdReservationsSession(session);
   const hspInvLookDom = makeHspInvGuardLookupEdge(env && env.DB, null);
+  const hspInvClosedDom = new Set();  // counts a plain Supervisor's earlier row in this request already closed
   const canDomCatMedia = canManageCatalogMediaSession(session);
   const canDomTrdPacking = canManageTrdPackingScanSession(session);
   const canDomTrdLc = canManageTrdLandedAllocSession(session);
@@ -9240,7 +9307,8 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!canDomTrdPrice && isTrdShowroomPriceMutationEdge(bucket, r, null)) {
           return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to edit Trading showroom prices.' }, 403);
         }
-        if (!perms.canEnterAny && !((isTrdResBkt && canDomTrdRes) || (isCatMediaBkt && canDomCatMedia))) {
+        if (!perms.canEnterAny && !((isTrdResBkt && canDomTrdRes) || (isCatMediaBkt && canDomCatMedia))
+          && !(canDomTrdRes && await isHspInvCountCloseCreateEdge(bucket, rawR, hspInvLookDom, hspInvClosedDom))) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot create domain records.' }, 403);
         }
         if ((hasExplicitOfficialOnlyWrite(r) || hasBookScopeMutationOnly(r, null)) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
@@ -12177,6 +12245,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
   const prev = (prevDoc && typeof prevDoc === 'object') ? prevDoc : {};
   const isReadOnly = !perms.modifyText && !perms.modifyData;
   const hspInvLookLock = makeHspInvGuardLookupEdge(db, prev);
+  const hspInvClosedLock = new Set();  // counts a plain Supervisor's earlier row in this save already closed
 
   if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
@@ -12551,7 +12620,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           continue;
         }
         if (!pr) {
-          if (!perms.canEnterAny && !allowTrdResSuper) continue;
+          if (!perms.canEnterAny && !allowTrdResSuper && !(canManageTrdRes && await isHspInvCountCloseCreateEdge(bk, ir, hspInvLookLock, hspInvClosedLock))) continue;
           let cleanedNew = Object.assign({}, ir);
           sanitizeIncomingTwinKeys(cleanedNew, null, session, perms);
           preserveBookScopeForUntaxedSeat(cleanedNew, null, session);
