@@ -6,7 +6,8 @@ would have shown. A scoped fast-track batch (it ran only its mapped gates) or an
 is no evidence. A narrow tier (Cosmetic, One industry, Cross-industry visual) is ready to go on when the log holds at
 least 15 evidence batches in all and at least 10 of that tier run in shadow, with 0 misses in that tier. Switching it
 on stays the owner's yes, and comes after the phone notice drill (`release_batch.py sweep-drill`) has a receipt with a
-phone that took it: the report prints the setting that would do it (release_scope.TIERS_DEFAULT), never changes it.
+phone that took it: the report prints the setting that would do it (release_scope.TIERS_DEFAULT); only `--switch <tier>
+--live <tiers>` writes it, on the owner's yes, after counting again (switch_tier).
 Batches of a tier already live are counted apart (Phase 5 exit: first 10 live batches with their lock time).
 
 One fleet-wide count (owner 2026-12-11): each PC logs only the batches it led and the misses its own preflights found,
@@ -668,6 +669,238 @@ def withdraw_row(row_id: str, why: str, *, room=None, by: str | None = None) -> 
     return True, f"{row_id} is withdrawn: no PC's report counts it from its next run"
 
 
+# The owner's yes for one tier, as one command (owner 2026-12-12, "#1"): `--switch <tier> --live <tiers live at the yes>`
+# counts again as the committed default reads (ISABI_TIERS unset), on the live log through the release room, and writes
+# release_scope.TIERS_DEFAULT and verify_release_tiers.OWNER_TIERS_DEFAULT, each dated, only when that tier reads ready
+# there, the drill has a receipt a phone took, the tiers live are exactly the ones the yes was given with, and main's
+# setting is this checkout's. OWNER_PHONE_DRILL is filled only from the owner's own words (--drill-word): with it empty
+# and no word given, nothing is written and the command says what to ask. It never commits or ships.
+SWITCH_SCOPE_FILE = "release_scope.py"
+SWITCH_PIN_FILE = "verify_release_tiers.py"
+SWITCH_DRILL_WORD_MAX = 200
+_LIVE_NONE_WORDS = ("", "none", "shadow", "-")
+
+
+def _pin_line(lines: list[str], name: str) -> int:
+    """The index of the one line `NAME = ...` (-1 when there is none or more than one)."""
+    hits = [i for i, ln in enumerate(lines) if ln.startswith(f"{name} = ")]
+    return hits[0] if len(hits) == 1 else -1
+
+
+def _pin_value(line: str) -> str | None:
+    """A pin line's string value, or None when it is not one plain string literal."""
+    import ast
+    try:
+        v = ast.literal_eval(line.split("=", 1)[1].strip())
+    except (ValueError, SyntaxError, IndexError):
+        return None
+    return v if isinstance(v, str) else None
+
+
+def _eol(line: str) -> str:
+    return line[len(line.rstrip("\r\n")):] or "\n"
+
+
+def _set_pin(lines: list[str], i: int, name: str, value: str, note: str) -> None:
+    """Pin line i to `value` (a double-quoted literal) with a dated comment right above it; line endings kept."""
+    eol = _eol(lines[i])
+    lines[i] = f"{name} = {json.dumps(value, ensure_ascii=False)}{eol}"
+    lines.insert(i, f"# {note}{eol}")
+
+
+def _read_lines(p: pathlib.Path) -> list[str]:
+    """The file's lines with their own endings, split at \\n, \\r\\n and \\r only (as Python reads source)."""
+    with p.open("r", encoding="utf-8", newline="") as fh:
+        return re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z", fh.read())
+
+
+def _write_lines(p: pathlib.Path, lines: list[str]) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        fh.write("".join(lines))
+    os.replace(tmp, p)
+
+
+def _main_setting(build_dir: pathlib.Path) -> tuple[str | None, str]:
+    """(TIERS_DEFAULT on origin/main after a quick fetch, or None when git cannot say; a note on how fresh it is)."""
+    import subprocess
+    root = build_dir.parent
+    note = ""
+    try:
+        f = subprocess.run(["git", "-C", str(root), "fetch", "-q", "origin", "main"], capture_output=True, text=True,
+                           timeout=45)
+        if f.returncode != 0:
+            note = "origin/main could not be fetched; read as last fetched"
+        r = subprocess.run(["git", "-C", str(root), "show", f"origin/main:build/{SWITCH_SCOPE_FILE}"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None, "git could not be run"
+    if r.returncode != 0:
+        return None, "origin/main could not be read"
+    lines = r.stdout.splitlines(keepends=True)
+    i = _pin_line(lines, "TIERS_DEFAULT")
+    return (_pin_value(lines[i]) if i >= 0 else None), note
+
+
+def _tier_words(raw: str) -> str:
+    """Tier names as the card writes them ("One industry", "Cross-industry visual") read as ISABI_TIERS words."""
+    s = re.sub(r"\s+", " ", (raw or "").strip().lower())
+    s = re.sub(r"\bone[ _-]industry\b", "one-industry", s)
+    return re.sub(r"\bcross[ _-]industry(?:[ _-]visual)?\b", "cross-industry", s)
+
+
+def _live_words(raw: str) -> frozenset[str] | None:
+    """The tiers named live at the owner's yes (`none`, or names / keys as ISABI_TIERS reads them); None for a word
+    that names no tier."""
+    s = _tier_words(raw)
+    if s in _LIVE_NONE_WORDS:
+        return frozenset()
+    mode, live = RS.parse_tiers_setting(s)
+    if mode == "on" and live:
+        return live
+    return None
+
+
+def _names(keys) -> str:
+    return ", ".join(RT.tier_display_name(t) for t in RS.NARROW_TIERS if t in keys) or "none"
+
+
+def switch_tier(tier: str, live: str, *, drill_word: str = "", build_dir: str | pathlib.Path | None = None,
+                today: str | None = None, log_path: str | pathlib.Path | None = None, fleet=None,
+                fleet_cache: str | pathlib.Path | None = None, pc: str | None = None,
+                main_setting=_main_setting) -> tuple[int, list[str]]:
+    """The owner's yes for `tier`, written to both pins (see SWITCH_* above). Returns (exit code, lines to print):
+    0 written; 2 a word that names no tier, or a --drill-word that is no answer; 3 refused; 4 waits for the owner's
+    word on the drill. Nothing is written unless 0. `fleet`/`log_path`/`fleet_cache`/`pc` are summarize_shadow_log's
+    (tests pass a stand-in room); `main_setting(build_dir)` reads main's TIERS_DEFAULT."""
+    out: list[str] = []
+    key = RS._TIER_WORDS.get(_tier_words(tier))
+    if not key:
+        return 2, [f"--switch {tier!r} names no tier that can go on: {', '.join(RT.tier_display_name(t) for t in RS.NARROW_TIERS)}"
+                   " (cosmetic, one-industry, cross-industry). Shared core always runs everything."]
+    name = RT.tier_display_name(key)
+    named_live = _live_words(live)
+    if named_live is None:
+        return 2, [f"--live {live!r} names no tier: give the tiers the card read live at the owner's yes, or none"]
+    bdir = pathlib.Path(build_dir) if build_dir else BUILD_ROOT
+    scope_p, pin_p = bdir / SWITCH_SCOPE_FILE, bdir / SWITCH_PIN_FILE
+    try:
+        scope_lines, pin_lines = _read_lines(scope_p), _read_lines(pin_p)
+    except OSError as exc:
+        return 3, [f"Refused: {_short(exc)}"]
+    i_s, i_o, i_d = (_pin_line(scope_lines, "TIERS_DEFAULT"), _pin_line(pin_lines, "OWNER_TIERS_DEFAULT"),
+                     _pin_line(pin_lines, "OWNER_PHONE_DRILL"))
+    if min(i_s, i_o, i_d) < 0:
+        return 3, ["Refused: build/release_scope.py needs one TIERS_DEFAULT line and build/verify_release_tiers.py one "
+                   "OWNER_TIERS_DEFAULT and one OWNER_PHONE_DRILL line; this checkout does not have them as such"]
+    cur, owner_cur, drill_cur = _pin_value(scope_lines[i_s]), _pin_value(pin_lines[i_o]), _pin_value(pin_lines[i_d])
+    if cur is None or owner_cur is None or drill_cur is None:
+        return 3, ["Refused: TIERS_DEFAULT, OWNER_TIERS_DEFAULT and OWNER_PHONE_DRILL must each be one plain string"]
+    if cur != owner_cur:
+        return 3, [f"Refused: the two pins disagree (TIERS_DEFAULT = {cur!r}, OWNER_TIERS_DEFAULT = {owner_cur!r}); "
+                   "this checkout was edited by hand. Nothing written."]
+    mode_now, live_now = RS.parse_tiers_setting(cur)
+    if mode_now == "off" or (mode_now == "shadow" and cur.strip().lower() not in ("", "shadow")):
+        return 3, [f"Refused: TIERS_DEFAULT = {cur!r} is not shadow or a list of live tiers. Nothing written."]
+    if key in live_now:
+        return 3, [f"{name} is live already (TIERS_DEFAULT = {cur!r}): this yes was given before, nothing to write."]
+    if live_now != named_live:
+        return 3, [f"Refused: live now by this checkout's setting: {_names(live_now)}; the yes was given with "
+                   f"{_names(named_live)} live. Ask the owner again with the card as it reads now. Nothing written."]
+    on_main, main_note = main_setting(bdir)
+    if on_main is not None and on_main != cur:
+        return 3, [f"Refused: main reads TIERS_DEFAULT = {on_main!r} and this checkout {cur!r}. Rebase onto main, then "
+                   "check the card again with the owner. Nothing written."]
+    if on_main is None or main_note:
+        out.append(f"Note: main's setting not checked ({main_note or 'no answer'}); the tools lane replays the change onto main.")
+
+    # The count, as the committed default reads it: a PC's own ISABI_TIERS never becomes the owner's yes.
+    env_saved = os.environ.pop(RS.TIERS_ENV, None)
+    try:
+        rep = summarize_shadow_log(log_path, fleet=fleet, fleet_cache=fleet_cache, pc=pc)
+    finally:
+        if env_saved is not None:
+            os.environ[RS.TIERS_ENV] = env_saved
+    if env_saved is not None and env_saved.strip():
+        out.append(f"Note: ISABI_TIERS={env_saved!r} in this shell was left out of the count.")
+    f = rep.get("fleet") or {}
+    if not RT.is_live_shadow_log(rep["logPath"]) or f.get("mode") != "room":
+        return 3, out + [f"Refused: the switch counts the live log through the release room ({rep['logPath']} counted "
+                         f"{'through the room' if f.get('mode') == 'room' else 'alone'}). Unset ISABI_TIER_SHADOW_LOG, "
+                         "ISABI_RELEASE_BATCH_LOG and ISABI_TIER_FLEET, and run it on a PC with the release room."]
+    if not f.get("offers"):
+        return 3, out + [f"Refused: the count is not one every PC is in ({f.get('error') or 'the release room was not read'}). "
+                         "Nothing written; run it again once the card's Fleet count row is gone."]
+    d = rep["tiers"][key]
+    if not d["ready"]:
+        why = (f"{d['misses']} miss{'es' if d['misses'] != 1 else ''} in {name}" if d["misses"]
+               else f"{d['shadowBatches']} of {MIN_TIER_BATCHES} {name} batches in shadow, "
+                    f"{rep['evidenceBatches']} of {MIN_BATCHES} full runs that shipped")
+        return 3, out + [f"Refused: {name} does not read ready on this count ({why}). Nothing written."]
+    drill = rep.get("phoneDrill") or None
+    if not drill or int(drill.get("ok") or 0) <= 0:
+        return 3, out + ["Refused: the phone notice drill has no receipt a phone took (python build/release_batch.py "
+                         "sweep-drill comes first). Nothing written."]
+    day = today or dt.date.today().isoformat()
+    drill_txt = (f"drill {drill.get('key')} sent {drill.get('sentAt')}{' from ' + str(drill['pc']) if drill.get('pc') else ''}, "
+                 f"pushed to {drill.get('ok')} of {drill.get('devices')} THEO device(s)")
+    word_said = "".join(ch for ch in re.sub(r"\s+", " ", drill_word or "") if ch.isprintable()).strip()
+    new_drill = None
+    if not drill_cur.strip():
+        if not word_said:
+            return 4, out + [
+                f"Not written yet: OWNER_PHONE_DRILL is empty, and only the owner's word fills it. Ask the owner whether "
+                f"the phone notice drill reached their phone ({drill_txt}). Then run this again with "
+                f"--drill-word \"<the owner's words>\", quoted as said. Nothing written."]
+        if len(word_said) < 2 or re.fullmatch(r"<[^>]*>|\.\.\.|x+", word_said, re.I):
+            return 2, out + [f"--drill-word {drill_word!r} is not the owner's words: ask the owner and quote the answer"]
+        new_drill = f"{day}: {drill_txt}; the owner's word: \"{word_said[:SWITCH_DRILL_WORD_MAX]}\""
+    elif word_said:
+        out.append("Note: OWNER_PHONE_DRILL is recorded already; --drill-word was not used.")
+
+    setting = ",".join(t for t in RS.NARROW_TIERS if t in live_now or t == key)
+    check_mode, check_live = RS.parse_tiers_setting(setting)
+    if check_mode != "on" or check_live != live_now | {key}:
+        return 3, out + [f"Refused: {setting!r} would not read back as {_names(live_now | {key})}. Nothing written."]
+    evidence = (f"{d['shadowBatches']} {name} batches in shadow, {rep['evidenceBatches']} full runs that shipped, "
+                f"0 misses, counted on every PC")
+    new_scope, new_pin = list(scope_lines), list(pin_lines)
+    _set_pin(new_scope, i_s, "TIERS_DEFAULT", setting,
+             f"{day}: {name} on, on the owner's yes (tier_shadow_report.py --switch; pinned in verify_release_tiers.py).")
+    edits = [(i_o, "OWNER_TIERS_DEFAULT", setting, f"{day}: the owner's yes for {name} ({evidence}).")]
+    if new_drill is not None:
+        edits.append((i_d, "OWNER_PHONE_DRILL", new_drill, f"{day}: the phone notice drill, on the owner's word."))
+    for i, pin, value, note in sorted(edits, reverse=True):   # the lower line last: an insert never moves the other
+        _set_pin(new_pin, i, pin, value, note)
+    try:
+        _write_lines(pin_p, new_pin)
+        try:
+            _write_lines(scope_p, new_scope)
+        except OSError:
+            _write_lines(pin_p, pin_lines)   # both or neither
+            raise
+    except OSError as exc:
+        return 3, out + [f"Refused: could not write the pins ({_short(exc)}). Nothing written."]
+    # Read back as written: each pin one line, the values as meant.
+    back_s, back_p = _read_lines(scope_p), _read_lines(pin_p)
+    vs = _pin_value(back_s[_pin_line(back_s, "TIERS_DEFAULT")]) if _pin_line(back_s, "TIERS_DEFAULT") >= 0 else None
+    vo = _pin_value(back_p[_pin_line(back_p, "OWNER_TIERS_DEFAULT")]) if _pin_line(back_p, "OWNER_TIERS_DEFAULT") >= 0 else None
+    vd = _pin_value(back_p[_pin_line(back_p, "OWNER_PHONE_DRILL")]) if _pin_line(back_p, "OWNER_PHONE_DRILL") >= 0 else None
+    if vs != setting or vo != setting or not (vd or "").strip():
+        _write_lines(pin_p, pin_lines)
+        _write_lines(scope_p, scope_lines)
+        return 3, out + ["Refused: the pins did not read back as written; both files are as they were."]
+    out += [
+        f"Written: TIERS_DEFAULT = \"{setting}\" (build/release_scope.py) and OWNER_TIERS_DEFAULT = \"{setting}\" "
+        f"(build/verify_release_tiers.py), dated {day}: {name} goes on ({evidence}); live with it: {_names(live_now)}.",
+        ("OWNER_PHONE_DRILL filled from the owner's word." if new_drill is not None else "OWNER_PHONE_DRILL kept as recorded."),
+        "Next: python build/verify_release_tiers.py, commit both files in one change, then ship it through the tools "
+        "lane (python build/release_batch.py ship ... --gate \"isabi: python build/verify_release_tiers.py\"). If "
+        "TIERS_DEFAULT changes on main before it ships, stop and ask the owner.",
+    ]
+    return 0, out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Summarize ISABI tier telemetry toward the Phase 5 switch, tier by tier.")
     ap.add_argument("--log-path", default="", help="Override ~/.theo/isabi-tier-shadow.jsonl path")
@@ -679,7 +912,27 @@ def main(argv: list[str] | None = None) -> int:
                     help="only on the owner's word: a row (a false miss, its id as the report prints it) no longer counts "
                          "on any PC")
     ap.add_argument("--why", default="", help="with --withdraw: why it no longer counts (kept in the room)")
+    ap.add_argument("--switch", default="", metavar="TIER",
+                    help="only on the owner's yes: count again with ISABI_TIERS unset and, when TIER still reads ready, "
+                         "write TIERS_DEFAULT and OWNER_TIERS_DEFAULT dated (never commits or ships)")
+    ap.add_argument("--live", default=None, metavar="TIERS",
+                    help="with --switch: the tiers the card read live at the owner's yes (none, or e.g. cosmetic); "
+                         "refused when this checkout's setting differs")
+    ap.add_argument("--drill-word", default="", metavar="WORDS",
+                    help="with --switch: the owner's own answer that the phone notice drill reached their phone, quoted "
+                         "as said; fills OWNER_PHONE_DRILL while it is empty")
     args = ap.parse_args(argv)
+    if args.switch or args.live is not None or args.drill_word:
+        if not args.switch or args.live is None:
+            print("--switch <tier> needs --live <the tiers live at the owner's yes, or none> (and --drill-word only with them)")
+            return 2
+        if args.log_path or args.local or args.drill_receipt or args.json or args.withdraw:
+            print("--switch counts the live log through the release room as it is: no --log-path, --local, "
+                  "--drill-receipt, --json or --withdraw with it")
+            return 2
+        code, lines = switch_tier(args.switch, args.live, drill_word=args.drill_word)
+        print("\n".join(lines))
+        return code
     if args.withdraw:
         if not args.why.strip():
             print("--withdraw needs --why \"<the owner's reason>\"")
