@@ -12,6 +12,7 @@ import { deflateRawSync } from 'node:zlib';
 import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
 import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
 import { ensureTenantProxySecret, signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
+import { validateAggregatorClaimUpdate } from '../functions/_lib/client_aggregators.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const APP_SRC = [
@@ -1757,6 +1758,266 @@ check(
     && !(delAgg1.json?.statements || []).some(s => s.id === 'alpha_north::2026-09::aggregator_a'),
   'Aggregator endpoints enforce Viewer 403, scoped entity 403, cross-tenant 403, Demo 401, and single-batch DELETE',
   JSON.stringify({ vwPost: vwAggPost.status, vwDel: vwAggDel.status, scSouth: scopedPostSouth.status, scAll: scopedDelAll.status, cross: crossTenantAgg.status, demo: demoAgg.status, del: delAgg1.status })
+);
+
+// Aggregator claims lifecycle: POST /aggregators/claims (fail-closed CSRF, Viewer 403, scoped Executive 403,
+// cross-tenant 403, unknown statement 404, status and settlement validation, claim state in GETs, delete cascades)
+const CLAIM_N = 'alpha_north::2026-09::aggregator_a'; // 1000 gross, 25% vs 20% cap + 20 payout gap = 70.00 ALP (2 dp)
+const CLAIM_S = 'alpha_south::2026-09::aggregator_b'; // 1000 gross, 30% vs 22% cap = 80.000 BET (3 dp)
+const admCkHdr = { Cookie: `${admAggCk.name}=${admAggCk.value}` };
+const claimNorthUp = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'std_agg.csv', fileBase64: stdAggB64, replaceExisting: true, dryRun: false },
+  headers: admMutHeaders,
+});
+const claimSouthUp = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'south_claim.csv', fileBase64: Buffer.from('Period,Platform,Store,Gross Sales,Base Commission\n2026-09,Aggregator B,South Harbor,1000,300', 'utf8').toString('base64'), replaceExisting: true, dryRun: false },
+  headers: admMutHeaders,
+});
+const claimPost = (headers, body) => callApi('client/tenant_alpha/aggregators/claims', { method: 'POST', body, headers });
+const snapBeforeClaims = await callApi('client/tenant_alpha/snapshot', { headers: admCkHdr });
+const getBeforeClaims = await callApi('client/tenant_alpha/aggregators', { headers: admCkHdr });
+const stmtById = (res, id) => (res.json?.statements || res.json?.aggregatorStatements || []).find(s => s.id === id) || null;
+const okOrigin = { Origin: 'https://isabisystems.com' };
+const cEvil = await claimPost({ ...admCkHdr, Origin: 'https://evil.example' }, { statementId: CLAIM_N, status: 'submitted' });
+const cViewer = await claimPost({ Cookie: `${vwAggCk.name}=${vwAggCk.value}`, ...okOrigin }, { statementId: CLAIM_N, status: 'submitted' });
+const cScopedSouth = await claimPost({ Cookie: `${leadCk1.name}=${leadCk1.value}`, ...okOrigin }, { statementId: CLAIM_S, status: 'submitted' });
+const cCross = await callApi('client/tenant_beta/aggregators/claims', {
+  method: 'POST',
+  body: { statementId: CLAIM_N, status: 'submitted' },
+  headers: { Cookie: `isabi_client_sess=${admAggCk.value}`, ...okOrigin },
+});
+const cDemo = await claimPost({ ...admMutHeaders, 'X-ISABI-Demo': '1' }, { statementId: CLAIM_N, status: 'submitted' });
+const cGet = await callApi('client/tenant_alpha/aggregators/claims', { headers: admCkHdr });
+const cUnknown = await claimPost(admMutHeaders, { statementId: 'alpha_north::2026-01::nobody', status: 'submitted' });
+const cNoId = await claimPost(admMutHeaders, { status: 'submitted' });
+const cBadStatus = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'paid' });
+const cNoRef = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'credit_note_received', settledAmount: 50 });
+const cZero = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'credit_note_received', settledAmount: 0, creditNoteRef: 'CN-1' });
+const cNeg = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'credit_note_received', settledAmount: -5, creditNoteRef: 'CN-1' });
+const cText = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'credit_note_received', settledAmount: 'abc', creditNoteRef: 'CN-1' });
+const cBool = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'credit_note_received', settledAmount: true, creditNoteRef: 'CN-1' });
+const infReq = new Request('https://isabisystems.com/app/api/client/tenant_alpha/aggregators/claims', {
+  method: 'POST',
+  headers: { ...admMutHeaders, 'CF-Connecting-IP': '10.20.30.40', 'Content-Type': 'application/json' },
+  body: `{"statementId":"${CLAIM_N}","status":"credit_note_received","settledAmount":1e400,"creditNoteRef":"CN-1"}`,
+});
+const cInfRes = await onApiRequest({ request: infReq, env, params: { route: ['client', 'tenant_alpha', 'aggregators', 'claims'] } });
+const cInfJson = await cInfRes.json().catch(() => ({}));
+const cOver = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'credit_note_received', settledAmount: 70.02, creditNoteRef: 'CN-1' });
+const cScopedNorth = await claimPost({ Cookie: `${leadCk1.name}=${leadCk1.value}`, ...okOrigin }, { statementId: CLAIM_N, status: 'submitted' });
+const cEdgeMinor = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'credit_note_received', settledAmount: '70.01', creditNoteRef: '=CN-2026-0917', note: 'Full settlement' });
+const cSouthOver = await claimPost(admMutHeaders, { statementId: CLAIM_S, status: 'credit_note_received', settledAmount: 80.002, creditNoteRef: 'CN-S-1' });
+const cSouthPartial = await claimPost(admMutHeaders, { statementId: CLAIM_S, status: 'credit_note_received', settledAmount: 50.5, creditNoteRef: 'CN-S-1' });
+const cNorthWriteOff = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'written_off', note: 'Platform refused the dispute' });
+const snapAfterClaims = await callApi('client/tenant_alpha/snapshot', { headers: admCkHdr });
+const scopedAfterClaims = await callApi('client/tenant_alpha/aggregators', { headers: { Cookie: `${leadCk1.name}=${leadCk1.value}` } });
+const nAfter = stmtById(snapAfterClaims, CLAIM_N)?.claim || {};
+const sAfter = stmtById(snapAfterClaims, CLAIM_S)?.claim || {};
+const errCode = (r) => r.json?.code || '';
+check(
+  claimNorthUp.status === 200 && claimSouthUp.status === 200
+    && stmtById(getBeforeClaims, CLAIM_N) && stmtById(getBeforeClaims, CLAIM_N).claim === null
+    && stmtById(getBeforeClaims, CLAIM_S) && stmtById(getBeforeClaims, CLAIM_S).claim === null
+    && cEvil.status === 403 && cViewer.status === 403 && cScopedSouth.status === 403
+    && cCross.status === 403 && cDemo.status === 401 && cGet.status === 405
+    && cUnknown.status === 404 && cNoId.status === 400,
+  'POST /aggregators/claims: unchanged batches read as Open Claim (claim null); cross-origin 403, Viewer 403, scoped Executive on a sibling entity 403, cross-tenant 403, Demo 401, GET 405, unknown statement 404, missing id 400',
+  JSON.stringify({ up: [claimNorthUp.status, claimSouthUp.status], evil: cEvil.status, vw: cViewer.status, scS: cScopedSouth.status, cross: cCross.status, demo: cDemo.status, get: cGet.status, unk: cUnknown.status, noId: cNoId.status })
+);
+check(
+  cBadStatus.status === 400 && errCode(cBadStatus) === 'invalid_status'
+    && cNoRef.status === 422 && errCode(cNoRef) === 'credit_note_ref_required'
+    && [cZero, cNeg, cText, cBool].every(r => r.status === 422 && errCode(r) === 'invalid_settled_amount')
+    && cInfRes.status === 422 && cInfJson.code === 'invalid_settled_amount'
+    && cOver.status === 422 && errCode(cOver) === 'settled_exceeds_claim'
+    && cSouthOver.status === 422 && errCode(cSouthOver) === 'settled_exceeds_claim'
+    && cScopedNorth.status === 200 && cScopedNorth.json?.claim?.status === 'submitted'
+    && cEdgeMinor.status === 200 && cEdgeMinor.json?.claimAmount === 70 && cEdgeMinor.json?.claim?.settledAmount === 70
+    && (cEdgeMinor.json?.claim?.history || []).slice(-1)[0]?.settledAmount === 70
+    && cEdgeMinor.json?.claim?.creditNoteRef === 'CN-2026-0917'
+    && cSouthPartial.status === 200 && cSouthPartial.json?.claimAmount === 80 && cSouthPartial.json?.claim?.settledAmount === 50.5,
+  'Claim validation: unknown status 400; Credit Note Received needs a reference and a settled amount above 0 (0, negative, text, boolean, 1e400 rejected 422) and at most the claim + 1 minor unit (70.01 of 70.00 ALP accepted but stored and logged as 70.00, 70.02 and 80.002 of 80.000 BET rejected); partial settlement accepted; formula prefix stripped from the reference',
+  JSON.stringify({ bad: cBadStatus.status, noRef: errCode(cNoRef), zero: cZero.status, neg: cNeg.status, txt: cText.status, bool: cBool.status, inf: cInfRes.status, over: errCode(cOver), sOver: errCode(cSouthOver), scN: cScopedNorth.status, edge: cEdgeMinor.json?.claim, sPart: cSouthPartial.json?.claim?.settledAmount })
+);
+check(
+  cNorthWriteOff.status === 200
+    && nAfter.status === 'written_off' && nAfter.settledAmount === 0 && nAfter.creditNoteRef === '' && nAfter.note === 'Platform refused the dispute'
+    && Array.isArray(nAfter.history) && nAfter.history.length === 3
+    && nAfter.history.map(h => h.to).join(',') === 'submitted,credit_note_received,written_off'
+    && nAfter.history[0].from === 'open_claim' && nAfter.history[2].from === 'credit_note_received'
+    && sAfter.status === 'credit_note_received' && sAfter.currency === 'BET' && sAfter.entityKey === 'alpha_south'
+    && (snapAfterClaims.headers.get('ETag') || '') !== (snapBeforeClaims.headers.get('ETag') || '')
+    && scopedAfterClaims.status === 200
+    && (scopedAfterClaims.json?.statements || []).every(s => s.entity_key === 'alpha_north')
+    && !scopedAfterClaims.text.includes('CN-S-1'),
+  'Claim state rides on every statement in GET /snapshot and GET /aggregators (status, settlement, reference, note, transition history), advances the snapshot ETag, and a scoped seat never sees a sibling entity claim',
+  JSON.stringify({ wo: cNorthWriteOff.status, nAfter: { st: nAfter.status, h: (nAfter.history || []).length }, s: sAfter.status, etagMoved: (snapAfterClaims.headers.get('ETag') || '') !== (snapBeforeClaims.headers.get('ETag') || '') })
+);
+
+// Parity: the Edge and server.py validators answer the same cases the same way
+const claimCases = [
+  [{ status: 'submitted' }, 70, 2],
+  [{ status: 'written_off', note: 'x' }, 70, 2],
+  [{ status: 'Paid' }, 70, 2],
+  [{ status: 'submitted' }, 0, 2],
+  [{ status: 'credit_note_received', settledAmount: 70.01, creditNoteRef: 'A' }, 70, 2],
+  [{ status: 'credit_note_received', settledAmount: 70.011, creditNoteRef: 'A' }, 70, 2],
+  [{ status: 'credit_note_received', settledAmount: 70.02, creditNoteRef: 'A' }, 70, 2],
+  [{ status: 'credit_note_received', settledAmount: 80.001, creditNoteRef: 'B' }, 80, 3],
+  [{ status: 'credit_note_received', settledAmount: 80.002, creditNoteRef: 'B' }, 80, 3],
+  [{ status: 'credit_note_received', settledAmount: '12.5', creditNoteRef: ' B ' }, 80, 3],
+  [{ status: 'credit_note_received', settledAmount: 0.0004, creditNoteRef: 'B' }, 80, 3],
+  [{ status: 'credit_note_received', settledAmount: 10, creditNoteRef: 12 }, 80, 3],
+  [{ status: 'credit_note_received', settledAmount: '1e3', creditNoteRef: 'B' }, 80, 3],
+  [{ status: ['submitted'] }, 80, 3],
+  [{ status: 'credit_note_received', settledAmount: '٢٥٠', creditNoteRef: 'B' }, 80, 3],
+  [{ status: 'credit_note_received', settledAmount: 1e308, creditNoteRef: 'B' }, 80, 3],
+  [{ status: 'credit_note_received', settledAmount: ' 12.5', creditNoteRef: 'B' }, 80, 3],
+];
+const edgeClaimOut = claimCases.map(([b, amt, dec]) => {
+  const r = validateAggregatorClaimUpdate(b, { claimAmount: amt, decimals: dec });
+  return r.ok ? { ok: true, v: r.value } : { ok: false, code: r.code, status: r.status };
+});
+// Parity is a real comparison or a failure: without the isabi-app source (server.py) this check fails, never passes
+let claimParityOk = false;
+let claimParityDetail = 'NOT COMPARED: isabi-app source with server.py not found (set ISABI_APP_SRC)';
+if (APP_SRC && fs.existsSync(path.join(APP_SRC, 'server.py'))) {
+  const pyBin = ['C:\\Users\\hbdei\\.local\\python312\\python.exe', 'C:\\Python314\\python.exe', 'python'].find(p => p === 'python' || fs.existsSync(p));
+  const pyClaimOut = JSON.parse(execFileSync(pyBin, ['-c', `
+import json, sys
+sys.path.insert(0, r'${APP_SRC}')
+import server as S
+out = []
+for b, amt, dec in json.loads(sys.argv[1]):
+    r = S.MfgHandler._validate_aggregator_claim_update(b, amt, dec)
+    out.append({"ok": True, "v": r["value"]} if r.get("ok") else {"ok": False, "code": r.get("code"), "status": r.get("status")})
+print(json.dumps(out))
+`, JSON.stringify(claimCases)], { encoding: 'utf8' }));
+  const norm = (o) => JSON.stringify(o.ok ? { ok: true, v: Object.fromEntries(Object.keys(o.v).sort().map(k => [k, o.v[k]])) } : o);
+  claimParityOk = pyClaimOut.length === edgeClaimOut.length && pyClaimOut.every((o, i) => norm(o) === norm(edgeClaimOut[i]));
+  claimParityDetail = claimParityOk ? `${pyClaimOut.length} cases` : JSON.stringify({ py: pyClaimOut, edge: edgeClaimOut });
+}
+check(
+  claimParityOk
+    && edgeClaimOut[4].ok && edgeClaimOut[4].v.settledAmount === 70
+    && edgeClaimOut[5].ok && edgeClaimOut[5].v.settledAmount === 70
+    && !edgeClaimOut[6].ok && edgeClaimOut[7].ok && edgeClaimOut[7].v.settledAmount === 80 && !edgeClaimOut[8].ok
+    && edgeClaimOut[9].ok && edgeClaimOut[9].v.settledAmount === 12.5 && edgeClaimOut[9].v.creditNoteRef === 'B'
+    && !edgeClaimOut[10].ok && !edgeClaimOut[11].ok && !edgeClaimOut[12].ok && edgeClaimOut[3].code === 'no_recoverable_claim'
+    && edgeClaimOut[13].code === 'invalid_status' && edgeClaimOut[14].code === 'invalid_settled_amount' && edgeClaimOut[15].code === 'settled_exceeds_claim'
+    && edgeClaimOut[16].code === 'invalid_settled_amount',
+  'Claim validator parity: Edge and server.py agree on status (string only), minor-unit ceiling with the stored settlement capped at the claim, ASCII-digit string amounts, sub-minor and overflowing amounts, non-string references and zero-claim batches',
+  claimParityDetail
+);
+
+// Deleting a statement deletes its claim row; clearing all statements deletes every claim row of the tenant
+const claimRowCount = (id) => d1.db.prepare('SELECT COUNT(*) AS n FROM client_aggregator_claims WHERE tenant_slug = ? AND (? = \'\' OR statement_id = ?)').get('tenant_alpha', id, id).n;
+const claimRowsBeforeDel = claimRowCount('');
+const delSouthStmt = await callApi(`client/tenant_alpha/aggregators?id=${encodeURIComponent(CLAIM_S)}`, { method: 'DELETE', headers: admMutHeaders });
+const southRowsAfterDel = claimRowCount(CLAIM_S);
+const northRowsAfterDel = claimRowCount(CLAIM_N);
+const reupSouth = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'south_claim.csv', fileBase64: Buffer.from('Period,Platform,Store,Gross Sales,Base Commission\n2026-09,Aggregator B,South Harbor,1000,300', 'utf8').toString('base64'), replaceExisting: true, dryRun: false },
+  headers: admMutHeaders,
+});
+const reupSouthClaim = stmtById(reupSouth, CLAIM_S);
+
+// Optimistic concurrency: expectedUpdatedAt must match the row the caller read ('' before any row exists)
+const occFirst = await claimPost(admMutHeaders, { statementId: CLAIM_S, status: 'submitted', expectedUpdatedAt: '' });
+const occStale = await claimPost(admMutHeaders, { statementId: CLAIM_S, status: 'written_off', expectedUpdatedAt: '2000-01-01T00:00:00.000Z' });
+const occEmptyOnRow = await claimPost(admMutHeaders, { statementId: CLAIM_S, status: 'written_off', expectedUpdatedAt: '' });
+const occFresh = await claimPost(admMutHeaders, { statementId: CLAIM_S, status: 'written_off', note: 'Dispute closed', expectedUpdatedAt: occFirst.json?.claim?.updatedAt || 'x' });
+const occAfter = stmtById(occFresh, CLAIM_S)?.claim || {};
+check(
+  occFirst.status === 200
+    && occStale.status === 409 && occStale.json?.code === 'claim_conflict' && stmtById(occStale, CLAIM_S)?.claim?.status === 'submitted'
+    && occEmptyOnRow.status === 409 && occEmptyOnRow.json?.code === 'claim_conflict'
+    && occFresh.status === 200 && occAfter.status === 'written_off'
+    && (occAfter.history || []).map(h => h.to).join(',') === 'submitted,written_off',
+  'Claim writes are optimistic: a stale or missing expectedUpdatedAt answers 409 claim_conflict with the latest statements and leaves the row and its history untouched',
+  JSON.stringify({ first: occFirst.status, stale: occStale.status, empty: occEmptyOnRow.status, fresh: occFresh.status, hist: (occAfter.history || []).length })
+);
+
+// Replacing a batch with a different file restarts its claim; an identical re-upload keeps it
+const sameSouth = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'south_claim.csv', fileBase64: Buffer.from('Period,Platform,Store,Gross Sales,Base Commission\n2026-09,Aggregator B,South Harbor,1000,300', 'utf8').toString('base64'), replaceExisting: true, dryRun: false },
+  headers: admMutHeaders,
+});
+const sRowsAfterSame = claimRowCount(CLAIM_S);
+const northReplaced = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'std_agg_v2.csv', fileBase64: updatedStdB64, replaceExisting: true, dryRun: false },
+  headers: admMutHeaders,
+});
+const nRowsAfterReplace = claimRowCount(CLAIM_N);
+// One file carrying both batches: only the batch whose claim changes (South 80.000 to 100.000 BET) restarts; North
+// (20.00 ALP before and after) keeps its status and history although the whole file hash changed
+const northResubmit = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'submitted', expectedUpdatedAt: '' });
+const twoBatchCsv = [
+  'Period,Platform,Store,Gross Sales,Base Commission,Promo Co-Funding,Net Payout',
+  '2026-09,Aggregator A,North Plaza,1200,260,40,900',
+  '2026-09,Aggregator B,South Harbor,1000,320,,',
+].join('\n');
+const twoBatchUp = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'both_entities.csv', fileBase64: Buffer.from(twoBatchCsv, 'utf8').toString('base64'), replaceExisting: true, dryRun: false },
+  headers: admMutHeaders,
+});
+const nAfterTwo = stmtById(twoBatchUp, CLAIM_N);
+const sAfterTwo = stmtById(twoBatchUp, CLAIM_S);
+check(
+  sameSouth.status === 200 && stmtById(sameSouth, CLAIM_S)?.claim?.status === 'written_off' && sRowsAfterSame === 1
+    && northReplaced.status === 200 && stmtById(northReplaced, CLAIM_N) && stmtById(northReplaced, CLAIM_N).claim === null
+    && nRowsAfterReplace === 0
+    && northResubmit.status === 200
+    && twoBatchUp.status === 200 && nAfterTwo?.summary?.recoverableClaim === 20 && sAfterTwo?.summary?.recoverableClaim === 100
+    && nAfterTwo?.claim?.status === 'submitted' && sAfterTwo && sAfterTwo.claim === null
+    && claimRowCount(CLAIM_N) === 1 && claimRowCount(CLAIM_S) === 0,
+  'Replacing statements resets only batches whose recoverable claim changed (a two-batch file keeps the unchanged batch claim); re-uploading the identical file keeps every claim',
+  JSON.stringify({ same: sameSouth.status, nReplaced: northReplaced.status, two: twoBatchUp.status, nClaim: nAfterTwo?.claim?.status, sClaim: sAfterTwo?.claim, nAmt: nAfterTwo?.summary?.recoverableClaim, sAmt: sAfterTwo?.summary?.recoverableClaim })
+);
+
+// Race: the claim row is deleted (statement replaced or removed) between the handler's read and its write; the guarded
+// write must not resurrect it
+const origD1Prepare = d1.prepare.bind(d1);
+d1.prepare = (sql) => {
+  if (/^\s*INSERT INTO client_aggregator_claims/.test(sql)) {
+    d1.db.prepare("DELETE FROM client_aggregator_claims WHERE tenant_slug = 'tenant_alpha' AND statement_id = ?").run(CLAIM_N);
+  }
+  return origD1Prepare(sql);
+};
+const raceRes = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'written_off', expectedUpdatedAt: nAfterTwo?.claim?.updatedAt || '' });
+d1.prepare = origD1Prepare;
+// Race: the same file bytes are re-mapped between the read and the write (sha256 unchanged, claim figures changed)
+d1.prepare = (sql) => {
+  if (/^\s*INSERT INTO client_aggregator_claims/.test(sql)) {
+    d1.db.prepare("UPDATE client_aggregator_statements SET summary_json = '{\"recoverableClaim\":1}' WHERE tenant_slug = 'tenant_alpha' AND id = ?").run(CLAIM_S);
+  }
+  return origD1Prepare(sql);
+};
+const raceSummaryRes = await claimPost(admMutHeaders, { statementId: CLAIM_S, status: 'credit_note_received', settledAmount: 100, creditNoteRef: 'CN-RACE', expectedUpdatedAt: '' });
+d1.prepare = origD1Prepare;
+check(
+  raceRes.status === 409 && raceRes.json?.code === 'claim_conflict' && claimRowCount(CLAIM_N) === 0
+    && raceSummaryRes.status === 409 && raceSummaryRes.json?.code === 'claim_conflict' && claimRowCount(CLAIM_S) === 0,
+  'Guarded claim write: a row deleted between read and write is not recreated, and a statement re-mapped in between (same hash, new figures) is not settled against the old claim (409, 0 rows)',
+  JSON.stringify({ st: raceRes.status, rows: claimRowCount(CLAIM_N), sumSt: raceSummaryRes.status, sRows: claimRowCount(CLAIM_S) })
+);
+const delAllStmts = await callApi('client/tenant_alpha/aggregators?all=1', { method: 'DELETE', headers: admMutHeaders });
+const claimRowsAfterAll = claimRowCount('');
+const claimAfterAll = await claimPost(admMutHeaders, { statementId: CLAIM_N, status: 'submitted' });
+check(
+  claimRowsBeforeDel === 2
+    && delSouthStmt.status === 200 && southRowsAfterDel === 0 && northRowsAfterDel === 1
+    && reupSouth.status === 200 && reupSouthClaim && reupSouthClaim.claim === null
+    && delAllStmts.status === 200 && claimRowsAfterAll === 0
+    && claimAfterAll.status === 404,
+  'Statement DELETE removes its claim row (a re-upload starts again as Open Claim); DELETE ?all=1 removes every claim row of the tenant; a claim for a removed statement is 404',
+  JSON.stringify({ before: claimRowsBeforeDel, delS: delSouthStmt.status, sRows: southRowsAfterDel, nRows: northRowsAfterDel, reup: reupSouthClaim && reupSouthClaim.claim, all: claimRowsAfterAll, after: claimAfterAll.status })
 );
 
 const semi3DecCsv = [

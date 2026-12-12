@@ -1078,3 +1078,21 @@ CREATE TABLE IF NOT EXISTS client_aggregator_statements (
   PRIMARY KEY (tenant_slug, id)
 );
 CREATE INDEX IF NOT EXISTS idx_client_agg_stmts_scope ON client_aggregator_statements (tenant_slug, entity_key, period DESC);
+
+-- Claim lifecycle of one uploaded statement batch (one row per statement once its status is changed;
+-- no row means Open Claim). settled_amount is in the statement currency. Deleting the statement deletes this row.
+CREATE TABLE IF NOT EXISTS client_aggregator_claims (
+  tenant_slug TEXT NOT NULL,
+  statement_id TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open_claim',
+  currency TEXT NOT NULL DEFAULT '',
+  settled_amount REAL NOT NULL DEFAULT 0,
+  credit_note_ref TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  history_json TEXT NOT NULL DEFAULT '[]',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, statement_id)
+);
+CREATE INDEX IF NOT EXISTS idx_client_agg_claims_scope ON client_aggregator_claims (tenant_slug, entity_key, status);
