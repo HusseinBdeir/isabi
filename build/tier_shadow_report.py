@@ -6,7 +6,8 @@ would have shown. A scoped fast-track batch (it ran only its mapped gates) or an
 is no evidence. A narrow tier (Cosmetic, One industry, Cross-industry visual) is ready to go on when the log holds at
 least 15 evidence batches in all and at least 10 of that tier run in shadow, with 0 misses in that tier. Switching it
 on stays the owner's yes, and comes after the phone notice drill (`release_batch.py sweep-drill`) has a receipt with a
-phone that took it: the report prints the setting that would do it (release_scope.TIERS_DEFAULT), never changes it.
+phone that took it: the report prints the setting that would do it (release_scope.TIERS_DEFAULT); only `--switch <tier>
+--live <tiers>` writes it, on the owner's yes, after counting again (switch_tier).
 Batches of a tier already live are counted apart (Phase 5 exit: first 10 live batches with their lock time).
 
 One fleet-wide count (owner 2026-12-11): each PC logs only the batches it led and the misses its own preflights found,
@@ -24,6 +25,13 @@ the release room as a `drill` row (never a batch, never a miss), and every PC co
 any PC. A PC's newest drill stands for that PC: one no device took replaces its older ones (run it again there), while
 a drill another PC's phone took still counts and is named. A drill row can be withdrawn like any row. Why a count is
 not one every PC is in goes out as `fleet.held` (one entry per reason, in the order found), so THEO's card can say it.
+
+A PC THEO pairs counts as part of the fleet too (owner 2026-12-12, "#1"): a PC with no row in the room and no word was
+not counted at all, while the report still said "counted on every PC". THEO's host service writes the PCs its fleet saw
+within 14 days (~/.theo/isabi-tier-known-pcs.json, theo-hub unsaved-work.js writeReleaseTiersKnownPcs), and the live
+log's count waits for each of them to say its word like a PC with rows: one that never said a word holds it (`unheard`),
+and one THEO still sees is never counted as retired. A list THEO has not renewed within a day, or none, holds the count
+too (`paired`): the fleet could not be read.
 """
 from __future__ import annotations
 
@@ -63,6 +71,11 @@ FLEET_ADD_MAX_CALLS = 40      # 2,000 of this PC's rows sent in one run (a first
 # unchecked (it may hold a row it could not send); one silent for 14 days counts as retired and is named, not waited for.
 FLEET_PC_STALE_S = 24 * 3600
 FLEET_PC_RETIRED_S = 14 * 24 * 3600
+# THEO's list of the PCs it pairs (theo-hub unsaved-work.js RELEASE_TIERS_KNOWN_NAME, written by its host service):
+# {"v": 1, "at": when THEO last read its fleet, "pcs": [{"pc": the PC's name in the room, "seenAt": when THEO last saw it}]}.
+FLEET_KNOWN_ENV = "ISABI_TIER_FLEET_KNOWN"
+FLEET_KNOWN_NAME = "isabi-tier-known-pcs.json"
+FLEET_KNOWN_MAX_PCS = 64
 
 
 def _is_evidence(b: dict) -> bool:
@@ -238,10 +251,52 @@ def _room_base(room) -> str:
 
 
 def _held(kind: str, pc: str = "", at: str = "", n: int = 0) -> dict:
-    """One reason the count is not one every PC is in (THEO's card words it): `kind` room, own, stale, newer, unsent,
-    behind, silent (sync_fleet) or one-pc (summarize_shadow_log); the PC it waits for, the time it waits since (its
-    last word, or its newest row) and a count where one applies."""
+    """One reason the count is not one every PC is in (THEO's card words it): `kind` room, own, paired, stale, newer,
+    unsent, behind, silent, unheard (sync_fleet) or one-pc (summarize_shadow_log); the PC it waits for, the time it
+    waits since (its last word, or its newest row) and a count where one applies."""
     return {"kind": kind, "pc": pc[:64], "at": at[:32], "n": max(0, int(n))}
+
+
+def known_pcs_path(override: str | pathlib.Path | None = None) -> pathlib.Path:
+    if override:
+        return pathlib.Path(override)
+    env_p = (os.environ.get(FLEET_KNOWN_ENV) or "").strip()
+    return pathlib.Path(env_p) if env_p else pathlib.Path.home() / ".theo" / FLEET_KNOWN_NAME
+
+
+def read_known_pcs(source: str | pathlib.Path | list | None = None, *,
+                   now_ms: int | None = None) -> tuple[list[dict] | None, str]:
+    """The PCs THEO pairs: ([{"pc", "seenAt" (ms)}], "") from a list of those or from THEO's file (None: its default
+    path), or (None, why it could not be read). THEO's file must be its own shape and renewed within a day (by this
+    PC's clock: THEO wrote it here). The 14-day cut on `seenAt` is sync_fleet's, on the room's clock."""
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    if isinstance(source, list):
+        items = source
+    else:
+        p = known_pcs_path(source)
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None, "THEO has not written its list of paired PCs on this PC (its host service writes it)"
+        except (OSError, ValueError) as exc:
+            return None, f"THEO's list of paired PCs could not be read ({_short(exc)})"
+        if not isinstance(doc, dict) or doc.get("v") != 1 or not isinstance(doc.get("pcs"), list):
+            return None, "THEO's list of paired PCs is not in a shape this report reads"
+        at_ms = _parse_iso_ms(str(doc.get("at") or ""))
+        if not at_ms or now - at_ms > FLEET_PC_STALE_S * 1000:
+            age = f"{(now - at_ms) / 3_600_000:.0f} h old" if at_ms else "undated"
+            return None, f"THEO's list of paired PCs is {age} (THEO's host service renews it while it reads its fleet)"
+        items = doc["pcs"]
+    best: dict[str, int] = {}
+    for it in items[:FLEET_KNOWN_MAX_PCS * 2]:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("pc") or "")
+        seen = it.get("seenAt")
+        seen_ms = _as_int(seen) if isinstance(seen, int) else _parse_iso_ms(str(seen or ""))
+        if RT.FLEET_PC_RE.match(name) and seen_ms > 0:
+            best[name] = max(best.get(name, 0), seen_ms)
+    return [{"pc": k, "seenAt": v} for k, v in sorted(best.items())][:FLEET_KNOWN_MAX_PCS], ""
 
 
 def _iso_of_ms(ms: int) -> str:
@@ -252,14 +307,16 @@ def _iso_of_ms(ms: int) -> str:
 
 
 def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path: pathlib.Path,
-               drill: dict | None = None) -> tuple[list[dict], set[str], dict]:
+               drill: dict | None = None,
+               known: tuple[list[dict] | None, str] | None = None) -> tuple[list[dict], set[str], dict]:
     """Send this PC's rows the release room lacks (its drill receipt's row, `drill`, among them), read every row added
     since the last read, and say this PC's word.
 
     Returns (every PC's rows as last read, the ids withdrawn in the room, info). `info["checked"]` is True only when the
     room was read to its end, holds every row of this PC's log the report counts, and every other PC that reported in
     the last 14 days said within a day that the room holds all of its rows. `info["held"]` says why not, one entry per
-    reason (_held)."""
+    reason (_held). `known` is read_known_pcs()'s answer (None: no list is checked): every PC THEO saw within 14 days
+    must have said its word as well, rows or none, and is never counted as retired; a list not read holds the count."""
     c = _read_fleet_cache(cache_path)
     base = _room_base(room)
     if base and c.base and c.base != base:   # this PC now reads another room: nothing cached is that room's
@@ -337,6 +394,17 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
             problems.append(f"this PC's word did not reach the release room ({_short(exc)})")
             held.append(_held("own", pc))
         now_ms = server_ms or int(time.time() * 1000)
+        # The PCs THEO pairs, seen within 14 days (by the room's clock: THEO stamps them on its store's), less this one.
+        known_seen: dict[str, int] = {}
+        if known is not None:
+            known_list, known_err = known
+            if known_list is None:
+                problems.append(known_err or "THEO's list of paired PCs could not be read")
+                held.append(_held("paired"))
+            else:
+                known_seen = {str(k["pc"]): _as_int(k.get("seenAt")) for k in known_list
+                              if str(k.get("pc") or "") != pc and now_ms - _as_int(k.get("seenAt")) <= FLEET_PC_RETIRED_S * 1000}
+            info["known"] = sorted(known_seen) if known_list is not None else None
         # Each other PC's newest row here (its own clock): a PC still adding rows is never retired, and one whose rows
         # are newer than its last word (by more than an hour of clock drift) has not said they are all here.
         newest_at: dict[str, str] = {}
@@ -353,8 +421,8 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
             age = max(0, now_ms - said_ms) / 1000
             row_ms = _parse_iso_ms(newest_at.get(ppc, ""))
             rows_age = max(0, now_ms - row_ms) / 1000 if row_ms else None
-            if age > FLEET_PC_RETIRED_S and (rows_age is None or rows_age > FLEET_PC_RETIRED_S):
-                state = "retired"
+            if age > FLEET_PC_RETIRED_S and (rows_age is None or rows_age > FLEET_PC_RETIRED_S) and ppc not in known_seen:
+                state = "retired"   # a PC THEO still sees is never retired: its word is only stale
             elif age > FLEET_PC_STALE_S:
                 state = "stale"
             elif row_ms and row_ms > said_ms + 3600 * 1000:
@@ -387,12 +455,18 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
         # not all be here. One whose newest row is 14 days old counts as retired.
         for rp, at in sorted((k, v) for k, v in newest_at.items() if k not in said):
             at_ms = _parse_iso_ms(at)
-            if at_ms and now_ms - at_ms > FLEET_PC_RETIRED_S * 1000:
+            if at_ms and now_ms - at_ms > FLEET_PC_RETIRED_S * 1000 and rp not in known_seen:
                 info["reports"].append({"pc": rp, "state": "retired", "hoursAgo": round((now_ms - at_ms) / 3_600_000, 1), "unsent": 0})
                 continue
             info["reports"].append({"pc": rp, "state": "silent", "hoursAgo": None, "unsent": 0})
             problems.append(f"{rp} has rows here but never said it sent them all")
             held.append(_held("silent", rp, at))
+        # A PC THEO pairs with no row here and no word (owner 2026-12-12, "#1"): its THEO service runs no tier report
+        # that reads the room (none, or an older one), so any batch it led or miss it found is not in this count.
+        for kp in sorted(k for k in known_seen if k not in said and k not in newest_at):
+            info["reports"].append({"pc": kp, "state": "unheard", "hoursAgo": None, "unsent": 0})
+            problems.append(f"{kp} is paired with THEO but never said a word to the release room")
+            held.append(_held("unheard", kp))
     except Exception as exc:   # noqa: BLE001 - any failure leaves the count unchecked, never a crash
         problems.append(_short(exc))
         held.insert(0, _held("room"))   # the room not read (or read only in part): the first reason
@@ -421,12 +495,14 @@ def summarize_shadow_log(
     fleet=None,
     fleet_cache: str | pathlib.Path | None = None,
     pc: str | None = None,
+    known_pcs: str | pathlib.Path | list | None = None,
 ) -> dict:
     """The Phase 5 report. `fleet`: None decides by itself (the live log counts every PC's rows through the release
     room; any other log, or ISABI_TIER_FLEET=off, this log alone); False, this log alone; or a room object with
     `pull(after)` / `add(rows)` / `report(pc, unsent, newest)` (release_tiers.FleetRoom; tests pass a stand-in).
     The switch is offered on the live log only from a count every PC is in; a test's or a named log offers it on its
-    own rows, as before."""
+    own rows, as before. `known_pcs`: the PCs THEO pairs (read_known_pcs: a list, or a path to THEO's file); None reads
+    THEO's own file for the live log's count through the room and no list anywhere else (a test's stand-in room)."""
     p = RT.shadow_log_path(path)
     local = _read_log_lines(p)
     me = RT.fleet_pc(pc)
@@ -465,8 +541,11 @@ def summarize_shadow_log(
             fleet_info["withdrawn"] = sorted(({"id": k, **v} for k, v in cached.tombs.items()),
                                              key=lambda w: str(w.get("at") or ""), reverse=True)[:10]
         else:
+            # Every PC THEO pairs (owner 2026-12-12, "#1"): read for the live log's own count, or as a caller names it.
+            known = (read_known_pcs(known_pcs) if known_pcs is not None
+                     else read_known_pcs() if (fleet is None and live_log) else None)
             fleet_rows, withdrawn, got = sync_fleet(local, room=room, pc=me, cache_path=fleet_cache_path(fleet_cache),
-                                                    drill=send_drill)
+                                                    drill=send_drill, known=known)
             fleet_info.update(got)
             by_id.update({r["id"]: r for r in fleet_rows})
     elif live_log:   # --local or ISABI_TIER_FLEET=off on the live log: one PC's count, offered nowhere
@@ -569,8 +648,11 @@ def _fleet_line(rep: dict) -> str:
     mode = f.get("mode")
     retired = [r["pc"] for r in (f.get("reports") or []) if r.get("state") == "retired"]
     retired_txt = f" ({', '.join(retired)} silent 14 days: counted as retired)" if retired else ""
+    known = f.get("known")
+    paired_txt = (f"; THEO's other paired PCs said their word: {', '.join(known)}" if known
+                  else "; THEO pairs no other PC" if known is not None else "")
     if mode == "room" and f.get("checked"):
-        return f"  Counted on every PC through the release room: {pcs or 'no batch yet'}{retired_txt}"
+        return f"  Counted on every PC through the release room: {pcs or 'no batch yet'}{retired_txt}{paired_txt}"
     if mode == "room":
         return (f"  Fleet count NOT checked ({f.get('error') or 'the release room was not read'}): the counts below may "
                 f"lack another PC's batches or misses, so no tier is offered until it is. Counted: {pcs or 'nothing'}")
@@ -668,6 +750,318 @@ def withdraw_row(row_id: str, why: str, *, room=None, by: str | None = None) -> 
     return True, f"{row_id} is withdrawn: no PC's report counts it from its next run"
 
 
+# The owner's yes for one tier, as one command (owner 2026-12-12, "#1"): `--switch <tier> --live <tiers live at the yes>`
+# counts again as the committed default reads (ISABI_TIERS unset), on the live log through the release room, and writes
+# release_scope.TIERS_DEFAULT and verify_release_tiers.OWNER_TIERS_DEFAULT, each dated, only when that tier reads ready
+# there, the drill has a receipt a phone took, the tiers live are exactly the ones the yes was given with, the two pin
+# files hold no uncommitted edits, and main (fetched now) reads this checkout's setting. OWNER_PHONE_DRILL is filled
+# only from the owner's own words that the push reached their phone (--drill-word, never a no or a maybe) about the
+# drill named (--drill-key): with it empty and no word given, nothing is written and the command says what to ask. It
+# never commits or ships.
+SWITCH_SCOPE_FILE = "release_scope.py"
+SWITCH_PIN_FILE = "verify_release_tiers.py"
+SWITCH_DRILL_WORD_MAX = 200
+_LIVE_NONE_WORDS = ("", "none", "shadow", "-")
+
+
+def _pin_line(lines: list[str], name: str) -> int:
+    """The index of the one line `NAME = ...` (-1 when there is none or more than one)."""
+    hits = [i for i, ln in enumerate(lines) if ln.startswith(f"{name} = ")]
+    return hits[0] if len(hits) == 1 else -1
+
+
+def _pin_value(line: str) -> str | None:
+    """A pin line's string value, or None when it is not one plain string literal."""
+    import ast
+    try:
+        v = ast.literal_eval(line.split("=", 1)[1].strip())
+    except (ValueError, SyntaxError, IndexError):
+        return None
+    return v if isinstance(v, str) else None
+
+
+def _eol(line: str) -> str:
+    return line[len(line.rstrip("\r\n")):] or "\n"
+
+
+def _set_pin(lines: list[str], i: int, name: str, value: str, note: str) -> None:
+    """Pin line i to `value` (a double-quoted literal) with a dated comment right above it; line endings kept."""
+    eol = _eol(lines[i])
+    lines[i] = f"{name} = {json.dumps(value, ensure_ascii=False)}{eol}"
+    lines.insert(i, f"# {note}{eol}")
+
+
+def _read_lines(p: pathlib.Path) -> list[str]:
+    """The file's lines with their own endings, split at \\n, \\r\\n and \\r only (as Python reads source)."""
+    with p.open("r", encoding="utf-8", newline="") as fh:
+        return re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z", fh.read())
+
+
+def _write_lines(p: pathlib.Path, lines: list[str]) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(lines))
+        os.replace(tmp, p)
+    except BaseException:
+        try:   # never a stray .tmp left in build/ (red-team round 2, Low)
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _git_state(build_dir: pathlib.Path) -> dict:
+    """What git says about this checkout before a switch: `main` (TIERS_DEFAULT on origin/main just fetched, or None
+    when git cannot say), `note` (why main could not be read fresh; "" when it was) and `dirty` (the two pin files'
+    uncommitted changes as `git status --porcelain` lists them, or None when git cannot say)."""
+    import subprocess
+    root = build_dir.parent
+    out: dict = {"main": None, "note": "", "dirty": None}
+
+    def git(*args: str, timeout: int = 30):
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout)
+    try:
+        st = git("status", "--porcelain", "--", f"build/{SWITCH_SCOPE_FILE}", f"build/{SWITCH_PIN_FILE}")
+        if st.returncode == 0:
+            out["dirty"] = [ln for ln in st.stdout.splitlines() if ln.strip()]
+        f = git("fetch", "-q", "origin", "main", timeout=45)
+        if f.returncode != 0:
+            out["note"] = "origin/main could not be fetched"
+            return out
+        r = git("show", f"origin/main:build/{SWITCH_SCOPE_FILE}")
+    except (OSError, subprocess.SubprocessError):
+        out["note"] = "git could not be run"
+        return out
+    if r.returncode != 0:
+        out["note"] = "origin/main could not be read"
+        return out
+    lines = r.stdout.splitlines(keepends=True)
+    i = _pin_line(lines, "TIERS_DEFAULT")
+    out["main"] = _pin_value(lines[i]) if i >= 0 else None
+    if out["main"] is None:
+        out["note"] = "origin/main has no TIERS_DEFAULT line to read"
+    return out
+
+
+# An answer that says the drill did not arrive, or is unsure, never fills OWNER_PHONE_DRILL (red-team 2026-12-12, High:
+# "No, nothing came through" passed as the owner's word and switched the tier on). Whole words, English, French, Arabic.
+_DRILL_WORD_NO_RE = re.compile(
+    r"(?:^|[^\w'])(?:no|nope|nah|not|never|nothing|none|nowhere|unsure|maybe|perhaps|idk|dunno|negative|\w+n't|"
+    r"(?:did|does|do|has|have|had|was|were|is|are|ca|could|wo|would|should)nt|cant|wont|check|"
+    r"non|pas|rien|jamais|aucune?|ma|mesh|mish|msh|la2|lae|"
+    r"لا|لم|ما|مش|مو)(?=$|[^\w'])", re.I)
+# ...and it must say yes (red-team round 2: "idk", "let me check" or "Which drill?" carried no no-word): one of these,
+# whole words, after the no-words above are ruled out (so "ma wosel" stays a no).
+_DRILL_WORD_YES_RE = re.compile(
+    r"(?:^|[^\w'])(?:yes|yeah|yea|yep|yup|ok|okay|sure|got|received|arrived|reached|came|showed|buzzed|did|confirmed|"
+    r"oui|reçu|recu|arrivé|arrivée|eh|ee|aywa|wosel|wesel|wasal|"
+    r"نعم|اي|ايه|إيه|أجل|وصل|وصلت|تمام)(?=$|[^\w'])", re.I)
+
+
+def _drill_word_refusal(word: str) -> str:
+    """Why a --drill-word cannot stand as the owner's word that the drill reached their phone ("" when it can)."""
+    w = word.replace("’", "'")
+    if len(w) < 2 or re.fullmatch(r"<[^>]*>|\.\.\.|x+", w, re.I):
+        return "is no answer: ask the owner and quote what they said"
+    # A question back ("Did it?", "اي تمرين؟") is no answer, whatever words it holds (red-team round 3, Low).
+    if "?" in w or "؟" in w or _DRILL_WORD_NO_RE.search(w) or not _DRILL_WORD_YES_RE.search(w):
+        return ("does not read as a plain yes. Only an answer that the push reached the owner's phone fills "
+                "OWNER_PHONE_DRILL (ask again if it was unclear); if it did not, run python build/release_batch.py "
+                "sweep-drill again and ask once a phone took it")
+    return ""
+
+
+def _tier_words(raw: str) -> str:
+    """Tier names as the card writes them ("One industry", "Cross-industry visual") read as ISABI_TIERS words."""
+    s = re.sub(r"\s+", " ", (raw or "").strip().lower())
+    s = re.sub(r"\bone[ _-]industry\b", "one-industry", s)
+    return re.sub(r"\bcross[ _-]industry(?:[ _-]visual)?\b", "cross-industry", s)
+
+
+def _live_words(raw: str) -> frozenset[str] | None:
+    """The tiers named live at the owner's yes (`none`, or names / keys as ISABI_TIERS reads them); None for a word
+    that names no tier."""
+    s = _tier_words(raw)
+    if s in _LIVE_NONE_WORDS:
+        return frozenset()
+    mode, live = RS.parse_tiers_setting(s)
+    if mode == "on" and live:
+        return live
+    return None
+
+
+def _names(keys) -> str:
+    return ", ".join(RT.tier_display_name(t) for t in RS.NARROW_TIERS if t in keys) or "none"
+
+
+def switch_tier(tier: str, live: str, *, drill_word: str = "", drill_key: str = "",
+                build_dir: str | pathlib.Path | None = None, today: str | None = None,
+                log_path: str | pathlib.Path | None = None, fleet=None, fleet_cache: str | pathlib.Path | None = None,
+                pc: str | None = None, git_state=_git_state) -> tuple[int, list[str]]:
+    """The owner's yes for `tier`, written to both pins (see SWITCH_* above). Returns (exit code, lines to print):
+    0 written; 2 a word that names no tier, or a --drill-word that is no yes or comes without --drill-key; 3 refused;
+    4 waits for the owner's word on the drill. Nothing is written unless 0. `fleet`/`log_path`/`fleet_cache`/`pc` are
+    summarize_shadow_log's (tests pass a stand-in room); `git_state(build_dir)` is _git_state's answer."""
+    out: list[str] = []
+    key = RS._TIER_WORDS.get(_tier_words(tier))
+    if not key:
+        return 2, [f"--switch {tier!r} names no tier that can go on: {', '.join(RT.tier_display_name(t) for t in RS.NARROW_TIERS)}"
+                   " (cosmetic, one-industry, cross-industry). Shared core always runs everything."]
+    name = RT.tier_display_name(key)
+    named_live = _live_words(live)
+    if named_live is None:
+        return 2, [f"--live {live!r} names no tier: give the tiers the card read live at the owner's yes, or none"]
+    bdir = pathlib.Path(build_dir) if build_dir else BUILD_ROOT
+    scope_p, pin_p = bdir / SWITCH_SCOPE_FILE, bdir / SWITCH_PIN_FILE
+    try:
+        scope_lines, pin_lines = _read_lines(scope_p), _read_lines(pin_p)
+    except OSError as exc:
+        return 3, [f"Refused: {_short(exc)}"]
+    i_s, i_o, i_d = (_pin_line(scope_lines, "TIERS_DEFAULT"), _pin_line(pin_lines, "OWNER_TIERS_DEFAULT"),
+                     _pin_line(pin_lines, "OWNER_PHONE_DRILL"))
+    if min(i_s, i_o, i_d) < 0:
+        return 3, ["Refused: build/release_scope.py needs one TIERS_DEFAULT line and build/verify_release_tiers.py one "
+                   "OWNER_TIERS_DEFAULT and one OWNER_PHONE_DRILL line; this checkout does not have them as such"]
+    cur, owner_cur, drill_cur = _pin_value(scope_lines[i_s]), _pin_value(pin_lines[i_o]), _pin_value(pin_lines[i_d])
+    if cur is None or owner_cur is None or drill_cur is None:
+        return 3, ["Refused: TIERS_DEFAULT, OWNER_TIERS_DEFAULT and OWNER_PHONE_DRILL must each be one plain string"]
+    if cur != owner_cur:
+        return 3, [f"Refused: the two pins disagree (TIERS_DEFAULT = {cur!r}, OWNER_TIERS_DEFAULT = {owner_cur!r}); "
+                   "this checkout was edited by hand. Nothing written."]
+    mode_now, live_now = RS.parse_tiers_setting(cur)
+    if mode_now == "off" or (mode_now == "shadow" and cur.strip().lower() not in ("", "shadow")):
+        return 3, [f"Refused: TIERS_DEFAULT = {cur!r} is not shadow or a list of live tiers. Nothing written."]
+    if key in live_now:
+        return 3, [f"{name} is live already (TIERS_DEFAULT = {cur!r}): this yes was given before, nothing to write."]
+    if live_now != named_live:
+        return 3, [f"Refused: live now by this checkout's setting: {_names(live_now)}; the yes was given with "
+                   f"{_names(named_live)} live. Ask the owner again with the card as it reads now. Nothing written."]
+    g = git_state(bdir) or {}
+    if g.get("dirty") is None:
+        return 3, ["Refused: git could not say whether build/release_scope.py and build/verify_release_tiers.py hold "
+                   "uncommitted edits. Run it in an isabi checkout. Nothing written."]
+    if g["dirty"]:
+        return 3, [f"Refused: the pin files hold uncommitted edits ({'; '.join(g['dirty'])[:200]}); the switch must be "
+                   "its own change. Commit or set them aside first. Nothing written."]
+    if g.get("main") is None or g.get("note"):
+        return 3, [f"Refused: main's setting could not be read fresh ({g.get('note') or 'no answer'}), so this checkout "
+                   "may be behind it. Run it again once origin can be fetched. Nothing written."]
+    if g["main"] != cur:
+        return 3, [f"Refused: main reads TIERS_DEFAULT = {g['main']!r} and this checkout {cur!r}. Rebase onto main, then "
+                   "check the card again with the owner. Nothing written."]
+
+    # The count, as the committed default reads it: a PC's own ISABI_TIERS never becomes the owner's yes.
+    env_saved = os.environ.pop(RS.TIERS_ENV, None)
+    try:
+        rep = summarize_shadow_log(log_path, fleet=fleet, fleet_cache=fleet_cache, pc=pc)
+    finally:
+        if env_saved is not None:
+            os.environ[RS.TIERS_ENV] = env_saved
+    if env_saved is not None and env_saved.strip():
+        out.append(f"Note: ISABI_TIERS={env_saved!r} in this shell was left out of the count.")
+    f = rep.get("fleet") or {}
+    if not RT.is_live_shadow_log(rep["logPath"]) or f.get("mode") != "room":
+        return 3, out + [f"Refused: the switch counts the live log through the release room ({rep['logPath']} counted "
+                         f"{'through the room' if f.get('mode') == 'room' else 'alone'}). Unset ISABI_TIER_SHADOW_LOG, "
+                         "ISABI_RELEASE_BATCH_LOG and ISABI_TIER_FLEET, and run it on a PC with the release room."]
+    if not f.get("offers"):
+        return 3, out + [f"Refused: the count is not one every PC is in ({f.get('error') or 'the release room was not read'}). "
+                         "Nothing written; run it again once the card's Fleet count row is gone."]
+    d = rep["tiers"][key]
+    if not d["ready"]:
+        why = (f"{d['misses']} miss{'es' if d['misses'] != 1 else ''} in {name}" if d["misses"]
+               else f"{d['shadowBatches']} of {MIN_TIER_BATCHES} {name} batches in shadow, "
+                    f"{rep['evidenceBatches']} of {MIN_BATCHES} full runs that shipped")
+        return 3, out + [f"Refused: {name} does not read ready on this count ({why}). Nothing written."]
+    drill = rep.get("phoneDrill") or None
+    if not drill or int(drill.get("ok") or 0) <= 0:
+        return 3, out + ["Refused: the phone notice drill has no receipt a phone took (python build/release_batch.py "
+                         "sweep-drill comes first). Nothing written."]
+    day = today or dt.date.today().isoformat()
+    drill_txt = (f"drill {drill.get('key')} sent {drill.get('sentAt')}{' from ' + str(drill['pc']) if drill.get('pc') else ''}, "
+                 f"pushed to {drill.get('ok')} of {drill.get('devices')} THEO device(s)")
+    word_said = "".join(ch for ch in re.sub(r"\s+", " ", drill_word or "") if ch.isprintable()).strip()
+    new_drill = None
+    if not drill_cur.strip():
+        if not word_said:
+            live_arg = ",".join(t for t in RS.NARROW_TIERS if t in live_now) or "none"
+            return 4, out + [
+                f"Not written yet: OWNER_PHONE_DRILL is empty, and only the owner's word fills it. Ask the owner whether "
+                f"the phone notice drill reached their phone ({drill_txt}). Only if they say it did, run: python "
+                f"build/tier_shadow_report.py --switch {key} --live {live_arg} --drill-key {drill.get('key')} "
+                f"--drill-word \"<their words, quoted as said>\". If it did not, stop: python build/release_batch.py "
+                f"sweep-drill runs again first. Nothing written."]
+        why_not = _drill_word_refusal(word_said)
+        if why_not:
+            return 2, out + [f"--drill-word {word_said!r} {why_not}. Nothing written."]
+        if not drill_key:
+            return 2, out + [f"--drill-word needs --drill-key {drill.get('key')}: the drill the owner was asked about. "
+                             "Nothing written."]
+        if drill_key != drill.get("key"):
+            return 3, out + [f"Refused: the owner was asked about drill {drill_key}, but the drill that counts now is "
+                             f"{drill.get('key')} ({drill_txt}). Ask the owner about that one. Nothing written."]
+        new_drill = f"{day}: {drill_txt}; the owner's word: \"{word_said[:SWITCH_DRILL_WORD_MAX]}\""
+    elif word_said:
+        out.append("Note: OWNER_PHONE_DRILL is recorded already; --drill-word was not used.")
+
+    setting = ",".join(t for t in RS.NARROW_TIERS if t in live_now or t == key)
+    check_mode, check_live = RS.parse_tiers_setting(setting)
+    if check_mode != "on" or check_live != live_now | {key}:
+        return 3, out + [f"Refused: {setting!r} would not read back as {_names(live_now | {key})}. Nothing written."]
+    evidence = (f"{d['shadowBatches']} {name} batches in shadow, {rep['evidenceBatches']} full runs that shipped, "
+                f"0 misses, counted on every PC")
+    new_scope, new_pin = list(scope_lines), list(pin_lines)
+    _set_pin(new_scope, i_s, "TIERS_DEFAULT", setting,
+             f"{day}: {name} on, on the owner's yes (tier_shadow_report.py --switch; pinned in verify_release_tiers.py).")
+    edits = [(i_o, "OWNER_TIERS_DEFAULT", setting, f"{day}: the owner's yes for {name} ({evidence}).")]
+    if new_drill is not None:
+        edits.append((i_d, "OWNER_PHONE_DRILL", new_drill, f"{day}: the phone notice drill, on the owner's word."))
+    for i, pin, value, note in sorted(edits, reverse=True):   # the lower line last: an insert never moves the other
+        _set_pin(new_pin, i, pin, value, note)
+    undo = "git checkout -- build/release_scope.py build/verify_release_tiers.py"
+
+    def put_back() -> str:
+        """Both files as they were; "" when that worked, else what to run by hand (red-team Low: never claim it)."""
+        try:
+            _write_lines(pin_p, pin_lines)
+            _write_lines(scope_p, scope_lines)
+            return ""
+        except OSError as exc2:
+            return f" They could not be put back ({_short(exc2)}): one may hold the new values; run {undo}."
+    try:
+        _write_lines(pin_p, new_pin)
+    except OSError as exc:
+        return 3, out + [f"Refused: could not write build/verify_release_tiers.py ({_short(exc)}). Nothing written."]
+    try:
+        _write_lines(scope_p, new_scope)
+    except OSError as exc:
+        left = put_back()
+        return 3, out + [f"Refused: could not write build/release_scope.py ({_short(exc)})."
+                         + (left or " Both files are as they were.")]
+    # Read back as written: each pin one line, the values as meant.
+    try:
+        back_s, back_p = _read_lines(scope_p), _read_lines(pin_p)
+    except OSError:
+        back_s, back_p = [], []
+    vs = _pin_value(back_s[_pin_line(back_s, "TIERS_DEFAULT")]) if _pin_line(back_s, "TIERS_DEFAULT") >= 0 else None
+    vo = _pin_value(back_p[_pin_line(back_p, "OWNER_TIERS_DEFAULT")]) if _pin_line(back_p, "OWNER_TIERS_DEFAULT") >= 0 else None
+    vd = _pin_value(back_p[_pin_line(back_p, "OWNER_PHONE_DRILL")]) if _pin_line(back_p, "OWNER_PHONE_DRILL") >= 0 else None
+    if vs != setting or vo != setting or not (vd or "").strip():
+        left = put_back()
+        return 3, out + ["Refused: the pins did not read back as written." + (left or " Both files are as they were.")]
+    out += [
+        f"Written: TIERS_DEFAULT = \"{setting}\" (build/release_scope.py) and OWNER_TIERS_DEFAULT = \"{setting}\" "
+        f"(build/verify_release_tiers.py), dated {day}: {name} goes on ({evidence}); live with it: {_names(live_now)}.",
+        ("OWNER_PHONE_DRILL filled from the owner's word." if new_drill is not None else "OWNER_PHONE_DRILL kept as recorded."),
+        "Next: python build/verify_release_tiers.py, commit both files in one change, then ship it through the tools "
+        "lane (python build/release_batch.py ship ... --gate \"isabi: python build/verify_release_tiers.py\"). If "
+        "TIERS_DEFAULT changes on main before it ships, stop and ask the owner.",
+    ]
+    return 0, out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Summarize ISABI tier telemetry toward the Phase 5 switch, tier by tier.")
     ap.add_argument("--log-path", default="", help="Override ~/.theo/isabi-tier-shadow.jsonl path")
@@ -679,7 +1073,35 @@ def main(argv: list[str] | None = None) -> int:
                     help="only on the owner's word: a row (a false miss, its id as the report prints it) no longer counts "
                          "on any PC")
     ap.add_argument("--why", default="", help="with --withdraw: why it no longer counts (kept in the room)")
+    ap.add_argument("--switch", default="", metavar="TIER",
+                    help="only on the owner's yes: count again with ISABI_TIERS unset and, when TIER still reads ready, "
+                         "write TIERS_DEFAULT and OWNER_TIERS_DEFAULT dated (never commits or ships). Exit 0 written, "
+                         "2 bad words, 3 refused, 4 waits for the owner's word on the drill")
+    ap.add_argument("--live", default=None, metavar="TIERS",
+                    help="with --switch: the tiers the card read live at the owner's yes (none, or e.g. cosmetic); "
+                         "refused when this checkout's setting differs")
+    ap.add_argument("--drill-word", default="", metavar="WORDS",
+                    help="with --switch: the owner's own answer that the phone notice drill reached their phone, quoted "
+                         "as said (only a yes); fills OWNER_PHONE_DRILL while it is empty")
+    ap.add_argument("--drill-key", default="", metavar="KEY",
+                    help="with --drill-word: the drill the owner was asked about, as --switch printed it")
     args = ap.parse_args(argv)
+    if args.switch or args.live is not None or args.drill_word or args.drill_key:
+        if not args.switch or args.live is None:
+            print("--switch <tier> needs --live <the tiers live at the owner's yes, or none> (and --drill-word / "
+                  "--drill-key only with them)")
+            return 2
+        if args.log_path or args.local or args.drill_receipt or args.json or args.withdraw:
+            print("--switch counts the live log through the release room as it is: no --log-path, --local, "
+                  "--drill-receipt, --json or --withdraw with it")
+            return 2
+        try:   # an Arabic answer echoed back never crashes a cp1252 console (red-team round 2, Low)
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+        code, lines = switch_tier(args.switch, args.live, drill_word=args.drill_word, drill_key=args.drill_key)
+        print("\n".join(lines))
+        return code
     if args.withdraw:
         if not args.why.strip():
             print("--withdraw needs --why \"<the owner's reason>\"")

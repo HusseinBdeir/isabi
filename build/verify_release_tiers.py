@@ -383,6 +383,200 @@ def at_least(fp: dict, kind: str) -> bool:
     return RANK[fp["kind"]] >= RANK[kind]
 
 
+def _switch_checks(room_cls, frow, write_log) -> None:
+    """4s. The owner's yes as one command (owner 2026-12-12, "#1"): tier_shadow_report.py --switch <tier> --live <tiers>
+    counts again with ISABI_TIERS unset, on the live log through the release room, and writes both pins dated only when
+    the tier reads ready, the drill has a receipt a phone took, the live tiers are as named and main reads the same
+    setting; OWNER_PHONE_DRILL only from the owner's word. Run on copies of this checkout's two files."""
+    import release_tiers as RT
+    import tier_shadow_report as TSR
+
+    print("4s. the owner's yes as one command (tier_shadow_report.py --switch)")
+    s_dir = Path(tempfile.mkdtemp(prefix="isabi-tier-switch-"))
+    b_dir = s_dir / "build"
+    b_dir.mkdir()
+    scope_src, pin_src = (BUILD / "release_scope.py").read_bytes(), (BUILD / "verify_release_tiers.py").read_bytes()
+    # The pins as they read before any yes (this checkout's may hold one already): shadow, no drill recorded.
+    pin_shadow = re.sub(rb'(?m)^OWNER_TIERS_DEFAULT = "[^"\r\n]*"', b'OWNER_TIERS_DEFAULT = "shadow"', pin_src, count=1)
+    pin_shadow = re.sub(rb"(?m)^OWNER_PHONE_DRILL = [^\r\n]*", b'OWNER_PHONE_DRILL = ""', pin_shadow, count=1)
+    scope_shadow = re.sub(rb'(?m)^TIERS_DEFAULT = "[^"\r\n]*"', b'TIERS_DEFAULT = "shadow"', scope_src, count=1)
+
+    def reset(scope: bytes = scope_shadow, pin: bytes = pin_shadow) -> None:
+        (b_dir / "release_scope.py").write_bytes(scope)
+        (b_dir / "verify_release_tiers.py").write_bytes(pin)
+
+    def files() -> tuple[bytes, bytes]:
+        return (b_dir / "release_scope.py").read_bytes(), (b_dir / "verify_release_tiers.py").read_bytes()
+
+    def pins() -> tuple[str | None, str | None, str | None]:
+        s_l = TSR._read_lines(b_dir / "release_scope.py")
+        p_l = TSR._read_lines(b_dir / "verify_release_tiers.py")
+        return (TSR._pin_value(s_l[TSR._pin_line(s_l, "TIERS_DEFAULT")]),
+                TSR._pin_value(p_l[TSR._pin_line(p_l, "OWNER_TIERS_DEFAULT")]),
+                TSR._pin_value(p_l[TSR._pin_line(p_l, "OWNER_PHONE_DRILL")]))
+
+    live_log = s_dir / "live.jsonl"
+    rows = [frow(300 + i, "cosmetic", f"2026-12-12T01:{i:02d}:00Z") for i in range(10)]
+    rows += [frow(320 + i, "shared", f"2026-12-12T02:{i:02d}:00Z") for i in range(5)]
+    write_log(live_log, rows)
+    sweep = s_dir / "sweep"
+    sweep.mkdir()
+    receipt = sweep / TSR.DRILL_RECEIPT_FILE
+    dkey = "isabi-rel-sweep-drill-20261212T030000Z-abcdef"
+
+    def git_ok(main_now: str = "shadow"):
+        return lambda _b: {"main": main_now, "note": "", "dirty": []}   # main reads as given, the pin files clean
+    main_ok = git_ok()
+    saved_env = {k: os.environ.get(k) for k in (RS.TIERS_ENV, TSR.POST_SWEEP_DIR_ENV, RT.FLEET_ENV)}
+    saved_live = RT.DEFAULT_SHADOW_LOG
+    try:
+        RT.DEFAULT_SHADOW_LOG = live_log
+        os.environ[TSR.POST_SWEEP_DIR_ENV] = str(sweep)
+        os.environ.pop(RT.FLEET_ENV, None)
+        os.environ.pop(RS.TIERS_ENV, None)
+        n_cache = [0]
+
+        def sw(tier: str, live: str, *, word: str = "", key: str = dkey, room=None, log=None, main=main_ok):
+            n_cache[0] += 1
+            return TSR.switch_tier(tier, live, drill_word=word, drill_key=key if word else "", build_dir=b_dir,
+                                   today="2026-12-12", log_path=log or live_log,
+                                   fleet=room or room_cls(room_id=f"room-s{n_cache[0]}"),
+                                   fleet_cache=s_dir / f"cache-{n_cache[0]}.json", pc="PcS", git_state=main)
+
+        reset()
+        before = files()
+        bad = [sw("shared", "none")[0], sw("bogus", "none")[0], sw("cosmetic", "cosmetic,nope")[0]]
+        check(bad == [2, 2, 2] and files() == before,
+              f"4s.1 a word that names no tier that can go on (Shared core, a typo, a bad --live) writes nothing ({bad})")
+        c_nod, t_nod = sw("cosmetic", "none")
+        check(c_nod == 3 and "drill" in " ".join(t_nod) and files() == before,
+              f"4s.2 no drill receipt a phone took: refused, nothing written ({c_nod}: {t_nod[-1:]})")
+        receipt.write_text(json.dumps({"v": 1, "key": "isabi-rel-sweep-drill-20261212T030000Z-abcdef",
+                                       "sentAt": "2026-12-12T03:00:05Z", "devices": 2, "ok": 2}), encoding="utf-8")
+        c_ask, t_ask = sw("cosmetic", "none")
+        c_ph, _t_ph = sw("cosmetic", "none", word="<the owner's words>")
+        check(c_ask == 4 and "Ask the owner whether the phone notice drill reached their phone" in " ".join(t_ask)
+              and f"Only if they say it did, run: python build/tier_shadow_report.py --switch cosmetic --live none "
+                  f"--drill-key {dkey} --drill-word" in " ".join(t_ask)
+              and "sweep-drill runs again first" in " ".join(t_ask) and c_ph == 2 and files() == before,
+              f"4s.3 OWNER_PHONE_DRILL empty: without the owner's word (or with the placeholder) nothing is written, and "
+              f"it says what to ask and the exact run for a yes ({c_ask}, {c_ph})")
+        # Red-team 2026-12-12 (High): the owner's no or maybe never fills the drill pin.
+        nos = [sw("cosmetic", "none", word=w)[0] for w in ("No, nothing came through", "no", "nope", "It didn't come",
+                                                            "It didn’t come", "didnt arrive", "not sure", "maybe",
+                                                            "pas reçu", "لا", "لم يصل", "I never got it")]
+        c_nokey, _ = sw("cosmetic", "none", word="Yes, it came", key="")
+        c_oldkey, t_oldkey = sw("cosmetic", "none", word="Yes, it came", key="isabi-rel-sweep-drill-20261211T030000Z-abcdef")
+        check(nos == [2] * 12 and c_nokey == 2 and c_oldkey == 3 and "Ask the owner about that one" in " ".join(t_oldkey)
+              and files() == before,
+              f"4s.3b a drill word that reads as a no or a maybe (English, French, Arabic), one without --drill-key, or "
+              f"one about another drill fills nothing ({nos}, {c_nokey}, {c_oldkey})")
+        # Red-team round 2: Arabizi noes and non-answers are no yes either; a plain yes in each language is.
+        not_yes = [w for w in ("ma wosel", "Ma wosel", "la2", "mesh wasel", "idk", "let me check", "I will check later",
+                               "Which drill?", "hmm", "Negative", "Did it?", "eh?", "اي تمرين؟")
+                   if not TSR._drill_word_refusal(w)]
+        yes_ok = [w for w in ("eh wosel", "Oui, reçu", "نعم وصل", "Yes, it reached my phone", "It arrived", "Got it")
+                  if TSR._drill_word_refusal(w)]
+        check(not not_yes and not yes_ok,
+              f"4s.3c Arabizi noes and non-answers are refused, a plain yes in English, French, Arabic or Arabizi is taken "
+              f"(taken wrongly: {not_yes}; refused wrongly: {yes_ok})")
+        c_live, t_live = sw("cosmetic", "cosmetic", word="it came through")
+        c_main, t_main = sw("cosmetic", "none", word="it came through", main=git_ok("cosmetic"))
+        c_nofetch, t_nofetch = sw("cosmetic", "none", word="it came through",
+                                  main=lambda _b: {"main": None, "note": "origin/main could not be fetched", "dirty": []})
+        c_nogit, _ = sw("cosmetic", "none", word="it came through", main=lambda _b: {"main": None, "note": "git could not be run", "dirty": None})
+        c_dirty, t_dirty = sw("cosmetic", "none", word="it came through",
+                              main=lambda _b: {"main": "shadow", "note": "", "dirty": [" M build/release_scope.py"]})
+        check(c_live == 3 and "the yes was given with Cosmetic live" in " ".join(t_live) and c_main == 3
+              and "main reads TIERS_DEFAULT = 'cosmetic'" in " ".join(t_main) and c_nofetch == 3
+              and "could not be read fresh" in " ".join(t_nofetch) and c_nogit == 3 and c_dirty == 3
+              and "uncommitted edits" in " ".join(t_dirty) and files() == before,
+              "4s.4 a yes given with other tiers live, a checkout behind main's setting, main not readable fresh, git "
+              "silent, or pin files with uncommitted edits: refused, nothing written")
+        other_log = s_dir / "named.jsonl"
+        write_log(other_log, rows)
+        c_named, _ = sw("cosmetic", "none", word="it came through", log=other_log)
+        down = room_cls(room_id="room-down")
+        down.fail_pull = True
+        c_down, t_down = sw("cosmetic", "none", word="it came through", room=down)
+        check(c_named == 3 and c_down == 3 and "not one every PC is in" in " ".join(t_down) and files() == before,
+              "4s.5 only the live log counted through the release room can say yes: a named log, or a room not read, "
+              "writes nothing")
+        os.environ[RS.TIERS_ENV] = "cosmetic"   # this shell's own setting: never the owner's default
+        c_ok, t_ok = sw("Cosmetic", "None", word="  Yes, it reached my phone  ")
+        env_after = os.environ.get(RS.TIERS_ENV)
+        os.environ.pop(RS.TIERS_ENV, None)
+        s_after, p_after = files()
+        vs, vo, vd = pins()
+        lines_s = s_after.decode("utf-8").splitlines()
+        lines_p = p_after.decode("utf-8").splitlines()
+        i_s, i_o = lines_s.index('TIERS_DEFAULT = "cosmetic"'), lines_p.index('OWNER_TIERS_DEFAULT = "cosmetic"')
+        check(c_ok == 0 and vs == vo == "cosmetic" and env_after == "cosmetic" and "ISABI_TIERS='cosmetic'" in " ".join(t_ok)
+              and vd == ("2026-12-12: drill isabi-rel-sweep-drill-20261212T030000Z-abcdef sent 2026-12-12T03:00:05Z from PcS, "
+                         "pushed to 2 of 2 THEO device(s); the owner's word: \"Yes, it reached my phone\"")
+              and lines_s[i_s - 1].startswith("# 2026-12-12: Cosmetic on, on the owner's yes")
+              and lines_p[i_o - 1].startswith("# 2026-12-12: the owner's yes for Cosmetic (10 Cosmetic batches in shadow, 15 full")
+              and len(lines_s) == len(before[0].decode("utf-8").splitlines()) + 1
+              and len(lines_p) == len(before[1].decode("utf-8").splitlines()) + 2
+              and RS.parse_tiers_setting(vs) == ("on", frozenset({"cosmetic"})),
+              f"4s.6 with the owner's word: both pins read \"cosmetic\", each dated, OWNER_PHONE_DRILL holds the drill and "
+              f"the word as said; this shell's ISABI_TIERS is left out of the count and as it was ({c_ok}: {t_ok[-3:-2]})")
+        after_yes = files()
+        c_again, t_again = sw("cosmetic", "none", word="again")
+        c_two, _ = sw("one-industry", "none")
+        c_loc, t_loc = sw("One industry", "cosmetic", main=git_ok("cosmetic"))
+        check(c_again == 3 and "live already" in " ".join(t_again) and c_two == 3 and c_loc == 3
+              and "One industry does not read ready" in " ".join(t_loc) and files() == after_yes,
+              "4s.7 a second yes for a live tier, a yes given before Cosmetic went live, and a tier not ready are each "
+              "refused: the first yes stays as written")
+        # A tier switched on beside a live one keeps it; the drill already recorded needs no new word.
+        rows_l = rows + [frow(340 + i, "local", f"2026-12-12T04:{i:02d}:00Z") for i in range(10)]
+        write_log(live_log, rows_l)
+        c_l2, t_l2 = sw("one-industry", "cosmetic", word="unused", main=git_ok("cosmetic"))
+        vs2, vo2, vd2 = pins()
+        check(c_l2 == 0 and vs2 == vo2 == "cosmetic,local" and vd2 == vd and "kept as recorded" in " ".join(t_l2)
+              and "--drill-word was not used" in " ".join(t_l2),
+              f"4s.8 the next tier's yes keeps the live one (\"cosmetic,local\") and the drill as recorded ({c_l2})")
+        write_log(live_log, rows)
+        # The pins disagree (edited by hand): refused. CRLF files keep their line endings.
+        reset(pin=pin_shadow.replace(b'OWNER_TIERS_DEFAULT = "shadow"', b'OWNER_TIERS_DEFAULT = "cosmetic"', 1))
+        hand = files()
+        c_dis, _ = sw("cosmetic", "none", word="it came through")
+        check(c_dis == 3 and files() == hand, "4s.9 pins that disagree (one edited by hand) are refused: nothing written")
+        crlf = lambda b: re.sub(rb"\r?\n", b"\r\n", b)   # noqa: E731
+        reset(crlf(scope_shadow), crlf(pin_shadow))
+        c_cr, _ = sw("cosmetic", "none", word="it came through")
+        cr_s, cr_p = files()
+        check(c_cr == 0 and b"\r\n" in cr_s and not re.search(rb"(?<!\r)\n", cr_s + cr_p) and pins()[0] == "cosmetic",
+              "4s.10 a checkout with CRLF line endings keeps them on every line it writes")
+        reset()
+        argv_codes = [TSR.main(["--switch", "cosmetic"]), TSR.main(["--live", "none"]),
+                      TSR.main(["--switch", "cosmetic", "--live", "none", "--local"]),
+                      TSR.main(["--switch", "cosmetic", "--live", "none", "--log-path", str(other_log)])]
+        check(argv_codes == [2, 2, 2, 2] and files() == before,
+              f"4s.11 --switch needs --live and takes no --local / --log-path: the yes counts the live log only ({argv_codes})")
+        # The real git reading (red-team round 2): a repo with no origin cannot read main fresh (refused); pin files
+        # with changes git has not committed are listed.
+        g_dir = s_dir / "repo"
+        (g_dir / "build").mkdir(parents=True)
+        (g_dir / "build" / "release_scope.py").write_text('TIERS_DEFAULT = "shadow"\n', encoding="utf-8")
+        (g_dir / "build" / "verify_release_tiers.py").write_text('OWNER_TIERS_DEFAULT = "shadow"\n', encoding="utf-8")
+        init = subprocess.run(["git", "-C", str(g_dir), "init", "-q"], capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(g_dir), "add", "-A"], capture_output=True, text=True)
+        gs = TSR._git_state(g_dir / "build")
+        check(init.returncode == 0 and gs["main"] is None and gs["note"] == "origin/main could not be fetched"
+              and isinstance(gs["dirty"], list) and len(gs["dirty"]) == 2
+              and any("release_scope.py" in ln for ln in gs["dirty"]),
+              f"4s.12 the real git reading: no origin to fetch is a refusal note, uncommitted pin files are listed ({gs})")
+    finally:
+        RT.DEFAULT_SHADOW_LOG = saved_live
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def main() -> int:
     t_start = time.time()
     os.environ.pop(RS.TIERS_ENV, None)
@@ -1097,7 +1291,8 @@ def main() -> int:
     drill_p = Path(_TMP_CACHE) / "drill-notice-receipt.json"
     tsr_saved = os.environ.get(RS.TIERS_ENV)
     try:
-        os.environ.pop(RS.TIERS_ENV, None)
+        # No tier live, said outright: once the owner's yes puts one on by default, these checks still read shadow.
+        os.environ[RS.TIERS_ENV] = "shadow"
         r_nine = TSR.summarize_shadow_log(rep_p, drill_receipt=drill_p)
         with rep_p.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(_row(9, "cosmetic")) + "\n")
@@ -1250,7 +1445,7 @@ def main() -> int:
     room = FakeRoom()
     fl_saved = {k: os.environ.get(k) for k in (RS.TIERS_ENV, TSR.RT.FLEET_ENV, "ISABI_RELEASE_BACKEND")}
     try:
-        os.environ.pop(RS.TIERS_ENV, None)
+        os.environ[RS.TIERS_ENV] = "shadow"   # no tier live, as before any yes (4c above)
         os.environ.pop(TSR.RT.FLEET_ENV, None)
         # No row written here may reach the real room: with no stand-in, the room client sees a git backend (none).
         os.environ["ISABI_RELEASE_BACKEND"] = "git"
@@ -1690,12 +1885,145 @@ def main() -> int:
               and f_forged["phoneDrill"]["ok"] == 2,
               "4e.8 a row marked drill that carries a miss or no drill's key is no drill (its miss still counts); a phone "
               "count above the devices pushed to is held to them")
+
+        # ------------------------------------------------------------- 4f. every PC THEO pairs is in the count
+        # Owner 2026-12-12 ("#1"): a PC with no row in the room and no word was not counted at all, while the report
+        # said "counted on every PC". THEO's list of the PCs it pairs makes each of them say its word too.
+        print("4f. every PC THEO pairs is in the fleet count")
+        k_dir = fl_dir / "known"
+        k_dir.mkdir(parents=True, exist_ok=True)
+        log_ka = k_dir / "a.jsonl"
+        _write_log(log_ka, [_frow(300 + i, "cosmetic", f"2026-12-11T01:{10 + i}:00Z") for i in range(10)]
+                   + [_frow(320 + i, "shared", f"2026-12-11T02:{10 + i}:00Z") for i in range(5)])
+        room_k = FakeRoom(room_id="room-k")
+        hour = 3600 * 1000
+
+        def rep_k(known, cache: str = "a-cache.json", rm=None) -> dict:
+            return TSR.summarize_shadow_log(log_ka, drill_receipt=drill_ok_p, fleet=rm or room_k,
+                                            fleet_cache=k_dir / cache, pc="PcA", known_pcs=known)
+
+        def _ks(f: dict) -> list[tuple[str, str]]:
+            return [(h["kind"], h["pc"]) for h in f["fleet"]["held"]]
+
+        k_none = rep_k([])
+        k_q = rep_k([{"pc": "PcQ", "seenAt": room_now - hour}])
+        t_kq = TSR.format_report(k_q)
+        room_k.report("PcQ", 0, "")
+        k_q_said = rep_k([{"pc": "PcQ", "seenAt": room_now - hour}])
+        check(k_none["fleet"]["checked"] and k_none["switchSetting"] == "cosmetic" and k_none["fleet"]["known"] == []
+              and "THEO pairs no other PC" in TSR.format_report(k_none)
+              and not k_q["fleet"]["checked"] and k_q["switchSetting"] == "" and k_q["switchWaitsForFleet"]
+              and _ks(k_q) == [("unheard", "PcQ")] and k_q["fleet"]["held"][0]["at"] == ""
+              and {"pc": "PcQ", "state": "unheard", "hoursAgo": None, "unsent": 0} in k_q["fleet"]["reports"]
+              and "PcQ is paired with THEO but never said a word to the release room" in t_kq
+              and k_q_said["fleet"]["checked"] and k_q_said["switchSetting"] == "cosmetic" and _ks(k_q_said) == []
+              and "THEO's other paired PCs said their word: PcQ" in TSR.format_report(k_q_said),
+              "4f.1 a PC THEO pairs with no row and no word holds the count (unheard, named, no tier offered) until it "
+              f"says its word, rows or none ({_ks(k_q)})")
+        del room_k.pcs["PcQ"]
+        k_old_seen = rep_k([{"pc": "PcQ", "seenAt": room_now - 15 * 24 * hour}])
+        k_self = rep_k([{"pc": "PcA", "seenAt": room_now}])
+        k_dup = rep_k([{"pc": "PcQ", "seenAt": room_now - 15 * 24 * hour}, {"pc": "PcQ", "seenAt": room_now - hour},
+                       {"pc": "bad/name", "seenAt": room_now}, {"pc": "PcU"}, "x"])
+        check(k_old_seen["fleet"]["checked"] and k_old_seen["fleet"]["known"] == []
+              and k_self["fleet"]["checked"] and k_self["fleet"]["known"] == []
+              and _ks(k_dup) == [("unheard", "PcQ")] and k_dup["fleet"]["known"] == ["PcQ"],
+              "4f.2 a PC THEO has not seen for 14 days is not waited for, this PC's own name is not another PC, and a "
+              "name the room would not take or a PC with no time seen is no paired PC (the newest sighting counts)")
+
+        # A PC THEO still sees is never retired: its old word is stale, its old rows with no word are silent.
+        room_k.report("PcQ", 0, "")
+        room_k._insert("t-" + "e" * 32, "PcR", {"id": "t-" + "e" * 32, "pc": "PcR", "n": 0, "at": "2026-12-11T06:00:00Z",
+                                               "source": "lead", "lockId": "lk-r", "releaseScope": "full", "releaseTier": "shared"})
+        room_k.now_ms = room_now + 15 * 24 * hour   # 15 days on: Q's word and R's row are both 15 days old
+        seen_now = [{"pc": "PcQ", "seenAt": room_k.now_ms - hour}, {"pc": "PcR", "seenAt": room_k.now_ms - hour}]
+        k_unknown = rep_k([])
+        k_known = rep_k(seen_now)
+        room_k.now_ms = room_now
+        check(k_unknown["fleet"]["checked"] and "PcQ, PcR silent 14 days: counted as retired" in TSR.format_report(k_unknown)
+              and not k_known["fleet"]["checked"] and _ks(k_known) == [("stale", "PcQ"), ("silent", "PcR")]
+              and not any(r["state"] == "retired" for r in k_known["fleet"]["reports"]),
+              "4f.3 a PC THEO still sees is never counted as retired: its 15-day-old word reads stale and its 15-day-old "
+              f"rows with no word read silent ({_ks(k_known)})")
+
+        # THEO's file: read for the live log's own count; none, an old one or a bad one holds it (paired).
+        kf = k_dir / "known-pcs.json"
+
+        def _kfile(at_ms: int, pcs: list, v: int = 1) -> None:
+            kf.write_text(json.dumps({"v": v, "at": TSR._iso_of_ms(at_ms), "pcs": pcs}), encoding="utf-8")
+
+        real_now = int(time.time() * 1000)
+        _kfile(real_now - hour, [{"pc": "PcS", "seenAt": TSR._iso_of_ms(room_now - hour)}])
+        kf_fresh = TSR.read_known_pcs(kf)
+        _kfile(real_now - 30 * hour, [{"pc": "PcS", "seenAt": TSR._iso_of_ms(room_now - hour)}])
+        kf_old = TSR.read_known_pcs(kf)
+        _kfile(real_now, [], v=2)
+        kf_shape = TSR.read_known_pcs(kf)
+        kf_missing = TSR.read_known_pcs(k_dir / "none.json")
+        kf.write_text("{not json", encoding="utf-8")
+        kf_bad = TSR.read_known_pcs(kf)
+        check(kf_fresh == ([{"pc": "PcS", "seenAt": room_now - hour}], "") and kf_old[0] is None and "30 h old" in kf_old[1]
+              and kf_shape[0] is None and kf_missing[0] is None and "has not written" in kf_missing[1]
+              and kf_bad[0] is None and "could not be read" in kf_bad[1],
+              "4f.4 THEO's list is read only in its own shape, renewed within a day: an old, missing, unreadable or "
+              f"other-shaped list is no list ({kf_old[1][:60]})")
+        k_live = k_dir / "live.jsonl"
+        _write_log(k_live, [_frow(340 + i, "cosmetic", f"2026-12-11T01:{10 + i}:00Z") for i in range(10)]
+                   + [_frow(360 + i, "shared", f"2026-12-11T02:{10 + i}:00Z") for i in range(5)])
+        room_l = FakeRoom(room_id="room-l")
+
+        class _RoomL:
+            @staticmethod
+            def available() -> bool:
+                return True
+
+            def __new__(cls, *a, **k):
+                return room_l
+
+        saved_room_cls_k, saved_live_k = TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG
+        saved_known_env = os.environ.get(TSR.FLEET_KNOWN_ENV)
+        saved_backend_k = os.environ.pop("ISABI_RELEASE_BACKEND", None)
+        try:
+            TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG = _RoomL, k_live
+            os.environ[TSR.FLEET_KNOWN_ENV] = str(k_dir / "none.json")
+            l_missing = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet_cache=k_dir / "l-cache.json", pc="PcA")
+            _kfile(real_now - 30 * hour, [])
+            os.environ[TSR.FLEET_KNOWN_ENV] = str(kf)
+            l_old = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet_cache=k_dir / "l-cache.json", pc="PcA")
+            _kfile(real_now, [{"pc": "PcS", "seenAt": TSR._iso_of_ms(room_now - hour)}])
+            l_unheard = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet_cache=k_dir / "l-cache.json", pc="PcA")
+            room_l.report("PcS", 0, "")
+            l_ok = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet_cache=k_dir / "l-cache.json", pc="PcA")
+            l_named = TSR.summarize_shadow_log(log_ka, drill_receipt=drill_ok_p, fleet_cache=k_dir / "n-cache.json", pc="PcA")
+            del room_l.pcs["PcS"]
+            l_stand_in = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet=room_l,
+                                                  fleet_cache=k_dir / "s-cache.json", pc="PcA")
+        finally:
+            TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG = saved_room_cls_k, saved_live_k
+            if saved_known_env is None:
+                os.environ.pop(TSR.FLEET_KNOWN_ENV, None)
+            else:
+                os.environ[TSR.FLEET_KNOWN_ENV] = saved_known_env
+            if saved_backend_k is not None:
+                os.environ["ISABI_RELEASE_BACKEND"] = saved_backend_k
+        check(_ks(l_missing) == [("paired", "")] and not l_missing["fleet"]["checked"] and l_missing["switchSetting"] == ""
+              and "has not written its list of paired PCs" in l_missing["fleet"]["error"]
+              and _ks(l_old) == [("paired", "")] and "30 h old" in l_old["fleet"]["error"]
+              and _ks(l_unheard) == [("unheard", "PcS")] and l_unheard["switchSetting"] == ""
+              and l_ok["fleet"]["checked"] and l_ok["switchSetting"] == "cosmetic" and l_ok["fleet"]["known"] == ["PcS"]
+              and l_named["fleet"]["mode"] == "local" and l_named["switchSetting"] == "cosmetic"
+              and l_stand_in["fleet"]["checked"] and "known" not in l_stand_in["fleet"],
+              "4f.5 the live log's own count reads THEO's list (ISABI_TIER_FLEET_KNOWN or ~/.theo): none or a day-old one "
+              "holds it (paired), a paired PC with no word holds it (unheard); a named log and a caller's own room read "
+              f"no list ({_ks(l_missing)}, {_ks(l_old)})")
     finally:
         for k, v in fl_saved.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+    _switch_checks(FakeRoom, _frow, _write_log)
 
     # ---------------------------------------------------------------------------- 5. the real js/app.js
     print("5. real isabi-app js/app.js and css/app.css")
