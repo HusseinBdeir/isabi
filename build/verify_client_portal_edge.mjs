@@ -2358,8 +2358,8 @@ check(
       && a0[0].origin === 'roadmap' && a0[0].rev === '' && a0[0].metric.kind === 'rate' && a0[0].metric.targetValue === 5 && a0[0].source.expectedImpact === '-2% cost'
       && a0[1].dueText === 'Ongoing' && a0[1].status === 'in_progress'
       && (s0Exec.json?.actions || []).map(a => a.id).join(',') === 'rm_north_food'
-      && (s0Exec.json?.snapshot?.actionPlan || []).length === 1 && (s0Exec.json?.snapshot?.actionPlan || []).every(r => r.entity_key === 'alpha_north'),
-    'Advisory: the snapshot carries the roadmap actions of the seed (rows of an unknown entity dropped), scoped per seat, and no notes',
+      && !('actionPlan' in (s0Adm.json?.snapshot || {})) && !('actionPlan' in (s0Exec.json?.snapshot || {})) && s0Adm.json?.actionsUnavailable === false,
+    'Advisory: the snapshot carries the roadmap actions of the seed as the merged list only (rows of an unknown entity dropped, the raw seed plan never sent), scoped per seat, and no notes',
     JSON.stringify({ n: a0.length, exec: (s0Exec.json?.actions || []).map(a => a.id) })
   );
 
@@ -2648,6 +2648,8 @@ check(
   d1.prepare = (sql) => { if (/FROM client_actions WHERE tenant_slug = \?1 ORDER BY/.test(sql)) throw new Error('D1 down'); return realPrepare(sql); };
   let readFail = null;
   try { readFail = await actGet(hAdm); } catch (e) { readFail = { status: 500, thrown: true }; }
+  let snapFail = null;
+  try { snapFail = await snap(hAdm); } catch (e) { snapFail = { status: 500 }; }
   d1.prepare = realPrepare;
   const ownBulk = (await actGet(hOwner)).json?.actions || [];
   const northBulk = ownBulk.find(a => a.id === 'rm_north_food') || { events: [] };
@@ -2662,8 +2664,9 @@ check(
       && addedBulk.events.length >= 5
       && goneRestore.status === 200 && goneRestoreAgain.status === 200 && admRestored.archived === false && admRestored.title === 'Reopen the lease talks'
       && admRestored.status === 'done' && evAfterRestore === evBeforeRestore + 1
-      && readFail.status >= 500 && !(readFail.json && readFail.json.actions),
-    'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat until the owner restores it (it is then his own, one event); each action returns its own newest 30 events; a failed read of the stored actions is an error, never the seed alone',
+      && readFail.status >= 500 && !(readFail.json && readFail.json.actions)
+      && snapFail.status === 200 && snapFail.json?.actions === null && snapFail.json?.actionsUnavailable === true && Boolean(snapFail.json?.snapshot?.stores),
+    'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat until the owner restores it (it is then his own, one event); each action returns its own newest 30 events; a failed read of the stored actions is an error on the actions route and an "unavailable" flag on the snapshot (the rest of the portal still loads), never the seed alone',
     JSON.stringify({ save: southSave.status, title: southAfter.title, gone: [admGone.map(a => a.id), ownGone.filter(a => a.archived).map(a => a.id)], bulk: [northBulk.events.length, northBulk.events[0]?.note], added: addedBulk.events.length })
   );
 

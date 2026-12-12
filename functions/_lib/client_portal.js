@@ -2276,6 +2276,9 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
   const nowIso = new Date().toISOString();
   const actor = String(access.email || access.userId || '');
   const rev = advisoryRev();
+  // Only archive and restore write the archived flag: an action served archived because the seed dropped it
+  // keeps its stored flag through a status change or an edit
+  const storedArchived = (op === 'archive' || op === 'restore') ? Boolean(next.archived) : Boolean(row && Number(row.archived || 0) === 1);
   const fromStatus = current ? current.status : '';
   const statusMoved = Boolean(current) && ACTION_STATUSES.includes(next.status) && next.status !== current.status;
   // The change and the event that records it land together or not at all: the event is written only when
@@ -2304,7 +2307,7 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
        WHERE client_actions.rev = ?16`
     ).bind(
       tenantSlug, next.id, next.entityKey, next.origin, next.title, next.track, next.ownerRole, next.dueDate, next.status,
-      next.findingCode, JSON.stringify(next.metric || {}), next.archived ? 1 : 0, actor, nowIso, rev, prevRev,
+      next.findingCode, JSON.stringify(next.metric || {}), storedArchived ? 1 : 0, actor, nowIso, rev, prevRev,
       // Only an owner save that changes the definition makes the row the action's definition: a status, a note,
       // an archive or a restore leave the seed in charge
       ((op === 'save' && (!current || evChanges.some(c => c !== 'status')))
@@ -2326,7 +2329,8 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
   if (!applied) {
     return actionConflict();
   }
-  return jsonResponse({ ok: true, tenantSlug, id: next.id, actions: await listTenantActions(env, tenantSlug, access, loaded.doc) });
+  // The change is stored: a failed refresh of the list must not read as a failed save
+  return jsonResponse({ ok: true, tenantSlug, id: next.id, actions: await listTenantActions(env, tenantSlug, access, loaded.doc).catch(() => null) });
 }
 
 /**
@@ -2373,8 +2377,9 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
     listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities),
     listTenantAdvisoryNotes(env, tenantSlug, access),
-    listTenantActions(env, tenantSlug, access, loaded.doc)
+    listTenantActions(env, tenantSlug, access, loaded.doc).catch(() => null)
   ]);
+  const actionsUnavailable = actions === null;
   // Stamped from exactly what this caller is sent, so a draft the client cannot read never moves its ETag
   const advStamp = (await sha256Hex(JSON.stringify([advisoryNotes, actions]))).slice(0, 16);
   const presetsStamp = presets.length ? presets.map(p => `${p.id}:${p.updatedAt}`).join(',') : '0';
@@ -2401,17 +2406,22 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     });
   }
   const scopedDoc = scopeClientSnapshotForAccess(loaded.doc, access.allowedEntities);
+  // The seed's action plan is the server's base layer; the portal is sent the merged `actions` only (never the
+  // seed wording of an action the owner edited or archived)
+  const outDoc = (scopedDoc && typeof scopedDoc === 'object') ? Object.assign({}, scopedDoc) : scopedDoc;
+  if (outDoc && typeof outDoc === 'object') delete outDoc.actionPlan;
   return jsonResponse({
     ok: true,
     tenantSlug,
     access: publicAccessInfo(access),
-    snapshot: scopedDoc,
+    snapshot: outDoc,
     presets,
     pinOverrides,
     aggregatorStatements,
     aggregatorMappings,
     advisoryNotes,
     actions,
+    actionsUnavailable,
     workbook: scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities),
     etag
   }, 200, {
