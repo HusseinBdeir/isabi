@@ -672,9 +672,11 @@ def withdraw_row(row_id: str, why: str, *, room=None, by: str | None = None) -> 
 # The owner's yes for one tier, as one command (owner 2026-12-12, "#1"): `--switch <tier> --live <tiers live at the yes>`
 # counts again as the committed default reads (ISABI_TIERS unset), on the live log through the release room, and writes
 # release_scope.TIERS_DEFAULT and verify_release_tiers.OWNER_TIERS_DEFAULT, each dated, only when that tier reads ready
-# there, the drill has a receipt a phone took, the tiers live are exactly the ones the yes was given with, and main's
-# setting is this checkout's. OWNER_PHONE_DRILL is filled only from the owner's own words (--drill-word): with it empty
-# and no word given, nothing is written and the command says what to ask. It never commits or ships.
+# there, the drill has a receipt a phone took, the tiers live are exactly the ones the yes was given with, the two pin
+# files hold no uncommitted edits, and main (fetched now) reads this checkout's setting. OWNER_PHONE_DRILL is filled
+# only from the owner's own words that the push reached their phone (--drill-word, never a no or a maybe) about the
+# drill named (--drill-key): with it empty and no word given, nothing is written and the command says what to ask. It
+# never commits or ships.
 SWITCH_SCOPE_FILE = "release_scope.py"
 SWITCH_PIN_FILE = "verify_release_tiers.py"
 SWITCH_DRILL_WORD_MAX = 200
@@ -721,25 +723,57 @@ def _write_lines(p: pathlib.Path, lines: list[str]) -> None:
     os.replace(tmp, p)
 
 
-def _main_setting(build_dir: pathlib.Path) -> tuple[str | None, str]:
-    """(TIERS_DEFAULT on origin/main after a quick fetch, or None when git cannot say; a note on how fresh it is)."""
+def _git_state(build_dir: pathlib.Path) -> dict:
+    """What git says about this checkout before a switch: `main` (TIERS_DEFAULT on origin/main just fetched, or None
+    when git cannot say), `note` (why main could not be read fresh; "" when it was) and `dirty` (the two pin files'
+    uncommitted changes as `git status --porcelain` lists them, or None when git cannot say)."""
     import subprocess
     root = build_dir.parent
-    note = ""
+    out: dict = {"main": None, "note": "", "dirty": None}
+
+    def git(*args: str, timeout: int = 30):
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout)
     try:
-        f = subprocess.run(["git", "-C", str(root), "fetch", "-q", "origin", "main"], capture_output=True, text=True,
-                           timeout=45)
+        st = git("status", "--porcelain", "--", f"build/{SWITCH_SCOPE_FILE}", f"build/{SWITCH_PIN_FILE}")
+        if st.returncode == 0:
+            out["dirty"] = [ln for ln in st.stdout.splitlines() if ln.strip()]
+        f = git("fetch", "-q", "origin", "main", timeout=45)
         if f.returncode != 0:
-            note = "origin/main could not be fetched; read as last fetched"
-        r = subprocess.run(["git", "-C", str(root), "show", f"origin/main:build/{SWITCH_SCOPE_FILE}"], capture_output=True,
-                           text=True, encoding="utf-8", errors="replace", timeout=30)
+            out["note"] = "origin/main could not be fetched"
+            return out
+        r = git("show", f"origin/main:build/{SWITCH_SCOPE_FILE}")
     except (OSError, subprocess.SubprocessError):
-        return None, "git could not be run"
+        out["note"] = "git could not be run"
+        return out
     if r.returncode != 0:
-        return None, "origin/main could not be read"
+        out["note"] = "origin/main could not be read"
+        return out
     lines = r.stdout.splitlines(keepends=True)
     i = _pin_line(lines, "TIERS_DEFAULT")
-    return (_pin_value(lines[i]) if i >= 0 else None), note
+    out["main"] = _pin_value(lines[i]) if i >= 0 else None
+    if out["main"] is None:
+        out["note"] = "origin/main has no TIERS_DEFAULT line to read"
+    return out
+
+
+# An answer that says the drill did not arrive, or is unsure, never fills OWNER_PHONE_DRILL (red-team 2026-12-12, High:
+# "No, nothing came through" passed as the owner's word and switched the tier on). Whole words, English, French, Arabic.
+_DRILL_WORD_NO_RE = re.compile(
+    r"(?:^|[^\w'])(?:no|nope|nah|not|never|nothing|none|nowhere|unsure|maybe|perhaps|\w+n't|"
+    r"(?:did|does|do|has|have|had|was|were|is|are|ca|could|wo|would|should)nt|cant|wont|"
+    r"non|pas|rien|jamais|aucune?|لا|لم|ما|مش|مو)(?=$|[^\w'])", re.I)
+
+
+def _drill_word_refusal(word: str) -> str:
+    """Why a --drill-word cannot stand as the owner's word that the drill reached their phone ("" when it can)."""
+    w = word.replace("’", "'")
+    if len(w) < 2 or re.fullmatch(r"<[^>]*>|\.\.\.|x+", w, re.I):
+        return "is no answer: ask the owner and quote what they said"
+    if _DRILL_WORD_NO_RE.search(w):
+        return ("reads as a no or a maybe. Only an answer that the push reached the owner's phone fills OWNER_PHONE_DRILL; "
+                "if it did not, run python build/release_batch.py sweep-drill again and ask again once a phone took it")
+    return ""
 
 
 def _tier_words(raw: str) -> str:
@@ -765,14 +799,14 @@ def _names(keys) -> str:
     return ", ".join(RT.tier_display_name(t) for t in RS.NARROW_TIERS if t in keys) or "none"
 
 
-def switch_tier(tier: str, live: str, *, drill_word: str = "", build_dir: str | pathlib.Path | None = None,
-                today: str | None = None, log_path: str | pathlib.Path | None = None, fleet=None,
-                fleet_cache: str | pathlib.Path | None = None, pc: str | None = None,
-                main_setting=_main_setting) -> tuple[int, list[str]]:
+def switch_tier(tier: str, live: str, *, drill_word: str = "", drill_key: str = "",
+                build_dir: str | pathlib.Path | None = None, today: str | None = None,
+                log_path: str | pathlib.Path | None = None, fleet=None, fleet_cache: str | pathlib.Path | None = None,
+                pc: str | None = None, git_state=_git_state) -> tuple[int, list[str]]:
     """The owner's yes for `tier`, written to both pins (see SWITCH_* above). Returns (exit code, lines to print):
-    0 written; 2 a word that names no tier, or a --drill-word that is no answer; 3 refused; 4 waits for the owner's
-    word on the drill. Nothing is written unless 0. `fleet`/`log_path`/`fleet_cache`/`pc` are summarize_shadow_log's
-    (tests pass a stand-in room); `main_setting(build_dir)` reads main's TIERS_DEFAULT."""
+    0 written; 2 a word that names no tier, or a --drill-word that is no yes or comes without --drill-key; 3 refused;
+    4 waits for the owner's word on the drill. Nothing is written unless 0. `fleet`/`log_path`/`fleet_cache`/`pc` are
+    summarize_shadow_log's (tests pass a stand-in room); `git_state(build_dir)` is _git_state's answer."""
     out: list[str] = []
     key = RS._TIER_WORDS.get(_tier_words(tier))
     if not key:
@@ -807,12 +841,19 @@ def switch_tier(tier: str, live: str, *, drill_word: str = "", build_dir: str | 
     if live_now != named_live:
         return 3, [f"Refused: live now by this checkout's setting: {_names(live_now)}; the yes was given with "
                    f"{_names(named_live)} live. Ask the owner again with the card as it reads now. Nothing written."]
-    on_main, main_note = main_setting(bdir)
-    if on_main is not None and on_main != cur:
-        return 3, [f"Refused: main reads TIERS_DEFAULT = {on_main!r} and this checkout {cur!r}. Rebase onto main, then "
+    g = git_state(bdir) or {}
+    if g.get("dirty") is None:
+        return 3, ["Refused: git could not say whether build/release_scope.py and build/verify_release_tiers.py hold "
+                   "uncommitted edits. Run it in an isabi checkout. Nothing written."]
+    if g["dirty"]:
+        return 3, [f"Refused: the pin files hold uncommitted edits ({'; '.join(g['dirty'])[:200]}); the switch must be "
+                   "its own change. Commit or set them aside first. Nothing written."]
+    if g.get("main") is None or g.get("note"):
+        return 3, [f"Refused: main's setting could not be read fresh ({g.get('note') or 'no answer'}), so this checkout "
+                   "may be behind it. Run it again once origin can be fetched. Nothing written."]
+    if g["main"] != cur:
+        return 3, [f"Refused: main reads TIERS_DEFAULT = {g['main']!r} and this checkout {cur!r}. Rebase onto main, then "
                    "check the card again with the owner. Nothing written."]
-    if on_main is None or main_note:
-        out.append(f"Note: main's setting not checked ({main_note or 'no answer'}); the tools lane replays the change onto main.")
 
     # The count, as the committed default reads it: a PC's own ISABI_TIERS never becomes the owner's yes.
     env_saved = os.environ.pop(RS.TIERS_ENV, None)
@@ -848,12 +889,22 @@ def switch_tier(tier: str, live: str, *, drill_word: str = "", build_dir: str | 
     new_drill = None
     if not drill_cur.strip():
         if not word_said:
+            live_arg = ",".join(t for t in RS.NARROW_TIERS if t in live_now) or "none"
             return 4, out + [
                 f"Not written yet: OWNER_PHONE_DRILL is empty, and only the owner's word fills it. Ask the owner whether "
-                f"the phone notice drill reached their phone ({drill_txt}). Then run this again with "
-                f"--drill-word \"<the owner's words>\", quoted as said. Nothing written."]
-        if len(word_said) < 2 or re.fullmatch(r"<[^>]*>|\.\.\.|x+", word_said, re.I):
-            return 2, out + [f"--drill-word {drill_word!r} is not the owner's words: ask the owner and quote the answer"]
+                f"the phone notice drill reached their phone ({drill_txt}). Only if they say it did, run: python "
+                f"build/tier_shadow_report.py --switch {key} --live {live_arg} --drill-key {drill.get('key')} "
+                f"--drill-word \"<their words, quoted as said>\". If it did not, stop: python build/release_batch.py "
+                f"sweep-drill runs again first. Nothing written."]
+        why_not = _drill_word_refusal(word_said)
+        if why_not:
+            return 2, out + [f"--drill-word {word_said!r} {why_not}. Nothing written."]
+        if not drill_key:
+            return 2, out + [f"--drill-word needs --drill-key {drill.get('key')}: the drill the owner was asked about. "
+                             "Nothing written."]
+        if drill_key != drill.get("key"):
+            return 3, out + [f"Refused: the owner was asked about drill {drill_key}, but the drill that counts now is "
+                             f"{drill.get('key')} ({drill_txt}). Ask the owner about that one. Nothing written."]
         new_drill = f"{day}: {drill_txt}; the owner's word: \"{word_said[:SWITCH_DRILL_WORD_MAX]}\""
     elif word_said:
         out.append("Note: OWNER_PHONE_DRILL is recorded already; --drill-word was not used.")
@@ -872,24 +923,37 @@ def switch_tier(tier: str, live: str, *, drill_word: str = "", build_dir: str | 
         edits.append((i_d, "OWNER_PHONE_DRILL", new_drill, f"{day}: the phone notice drill, on the owner's word."))
     for i, pin, value, note in sorted(edits, reverse=True):   # the lower line last: an insert never moves the other
         _set_pin(new_pin, i, pin, value, note)
+    undo = "git checkout -- build/release_scope.py build/verify_release_tiers.py"
+
+    def put_back() -> str:
+        """Both files as they were; "" when that worked, else what to run by hand (red-team Low: never claim it)."""
+        try:
+            _write_lines(pin_p, pin_lines)
+            _write_lines(scope_p, scope_lines)
+            return ""
+        except OSError as exc2:
+            return f" They could not be put back ({_short(exc2)}): one may hold the new values; run {undo}."
     try:
         _write_lines(pin_p, new_pin)
-        try:
-            _write_lines(scope_p, new_scope)
-        except OSError:
-            _write_lines(pin_p, pin_lines)   # both or neither
-            raise
     except OSError as exc:
-        return 3, out + [f"Refused: could not write the pins ({_short(exc)}). Nothing written."]
+        return 3, out + [f"Refused: could not write build/verify_release_tiers.py ({_short(exc)}). Nothing written."]
+    try:
+        _write_lines(scope_p, new_scope)
+    except OSError as exc:
+        left = put_back()
+        return 3, out + [f"Refused: could not write build/release_scope.py ({_short(exc)})."
+                         + (left or " Both files are as they were.")]
     # Read back as written: each pin one line, the values as meant.
-    back_s, back_p = _read_lines(scope_p), _read_lines(pin_p)
+    try:
+        back_s, back_p = _read_lines(scope_p), _read_lines(pin_p)
+    except OSError:
+        back_s, back_p = [], []
     vs = _pin_value(back_s[_pin_line(back_s, "TIERS_DEFAULT")]) if _pin_line(back_s, "TIERS_DEFAULT") >= 0 else None
     vo = _pin_value(back_p[_pin_line(back_p, "OWNER_TIERS_DEFAULT")]) if _pin_line(back_p, "OWNER_TIERS_DEFAULT") >= 0 else None
     vd = _pin_value(back_p[_pin_line(back_p, "OWNER_PHONE_DRILL")]) if _pin_line(back_p, "OWNER_PHONE_DRILL") >= 0 else None
     if vs != setting or vo != setting or not (vd or "").strip():
-        _write_lines(pin_p, pin_lines)
-        _write_lines(scope_p, scope_lines)
-        return 3, out + ["Refused: the pins did not read back as written; both files are as they were."]
+        left = put_back()
+        return 3, out + ["Refused: the pins did not read back as written." + (left or " Both files are as they were.")]
     out += [
         f"Written: TIERS_DEFAULT = \"{setting}\" (build/release_scope.py) and OWNER_TIERS_DEFAULT = \"{setting}\" "
         f"(build/verify_release_tiers.py), dated {day}: {name} goes on ({evidence}); live with it: {_names(live_now)}.",
@@ -914,23 +978,27 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--why", default="", help="with --withdraw: why it no longer counts (kept in the room)")
     ap.add_argument("--switch", default="", metavar="TIER",
                     help="only on the owner's yes: count again with ISABI_TIERS unset and, when TIER still reads ready, "
-                         "write TIERS_DEFAULT and OWNER_TIERS_DEFAULT dated (never commits or ships)")
+                         "write TIERS_DEFAULT and OWNER_TIERS_DEFAULT dated (never commits or ships). Exit 0 written, "
+                         "2 bad words, 3 refused, 4 waits for the owner's word on the drill")
     ap.add_argument("--live", default=None, metavar="TIERS",
                     help="with --switch: the tiers the card read live at the owner's yes (none, or e.g. cosmetic); "
                          "refused when this checkout's setting differs")
     ap.add_argument("--drill-word", default="", metavar="WORDS",
                     help="with --switch: the owner's own answer that the phone notice drill reached their phone, quoted "
-                         "as said; fills OWNER_PHONE_DRILL while it is empty")
+                         "as said (only a yes); fills OWNER_PHONE_DRILL while it is empty")
+    ap.add_argument("--drill-key", default="", metavar="KEY",
+                    help="with --drill-word: the drill the owner was asked about, as --switch printed it")
     args = ap.parse_args(argv)
-    if args.switch or args.live is not None or args.drill_word:
+    if args.switch or args.live is not None or args.drill_word or args.drill_key:
         if not args.switch or args.live is None:
-            print("--switch <tier> needs --live <the tiers live at the owner's yes, or none> (and --drill-word only with them)")
+            print("--switch <tier> needs --live <the tiers live at the owner's yes, or none> (and --drill-word / "
+                  "--drill-key only with them)")
             return 2
         if args.log_path or args.local or args.drill_receipt or args.json or args.withdraw:
             print("--switch counts the live log through the release room as it is: no --log-path, --local, "
                   "--drill-receipt, --json or --withdraw with it")
             return 2
-        code, lines = switch_tier(args.switch, args.live, drill_word=args.drill_word)
+        code, lines = switch_tier(args.switch, args.live, drill_word=args.drill_word, drill_key=args.drill_key)
         print("\n".join(lines))
         return code
     if args.withdraw:

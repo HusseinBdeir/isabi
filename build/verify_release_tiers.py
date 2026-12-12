@@ -422,7 +422,11 @@ def _switch_checks(room_cls, frow, write_log) -> None:
     sweep = s_dir / "sweep"
     sweep.mkdir()
     receipt = sweep / TSR.DRILL_RECEIPT_FILE
-    main_ok = lambda _b: ("shadow", "")   # noqa: E731 - main reads as this checkout
+    dkey = "isabi-rel-sweep-drill-20261212T030000Z-abcdef"
+
+    def git_ok(main_now: str = "shadow"):
+        return lambda _b: {"main": main_now, "note": "", "dirty": []}   # main reads as given, the pin files clean
+    main_ok = git_ok()
     saved_env = {k: os.environ.get(k) for k in (RS.TIERS_ENV, TSR.POST_SWEEP_DIR_ENV, RT.FLEET_ENV)}
     saved_live = RT.DEFAULT_SHADOW_LOG
     try:
@@ -432,11 +436,12 @@ def _switch_checks(room_cls, frow, write_log) -> None:
         os.environ.pop(RS.TIERS_ENV, None)
         n_cache = [0]
 
-        def sw(tier: str, live: str, *, word: str = "", room=None, log=None, main=main_ok):
+        def sw(tier: str, live: str, *, word: str = "", key: str = dkey, room=None, log=None, main=main_ok):
             n_cache[0] += 1
-            return TSR.switch_tier(tier, live, drill_word=word, build_dir=b_dir, today="2026-12-12",
-                                   log_path=log or live_log, fleet=room or room_cls(room_id=f"room-s{n_cache[0]}"),
-                                   fleet_cache=s_dir / f"cache-{n_cache[0]}.json", pc="PcS", main_setting=main)
+            return TSR.switch_tier(tier, live, drill_word=word, drill_key=key if word else "", build_dir=b_dir,
+                                   today="2026-12-12", log_path=log or live_log,
+                                   fleet=room or room_cls(room_id=f"room-s{n_cache[0]}"),
+                                   fleet_cache=s_dir / f"cache-{n_cache[0]}.json", pc="PcS", git_state=main)
 
         reset()
         before = files()
@@ -451,14 +456,34 @@ def _switch_checks(room_cls, frow, write_log) -> None:
         c_ask, t_ask = sw("cosmetic", "none")
         c_ph, _t_ph = sw("cosmetic", "none", word="<the owner's words>")
         check(c_ask == 4 and "Ask the owner whether the phone notice drill reached their phone" in " ".join(t_ask)
-              and "isabi-rel-sweep-drill-20261212T030000Z-abcdef" in " ".join(t_ask) and c_ph == 2 and files() == before,
+              and f"Only if they say it did, run: python build/tier_shadow_report.py --switch cosmetic --live none "
+                  f"--drill-key {dkey} --drill-word" in " ".join(t_ask)
+              and "sweep-drill runs again first" in " ".join(t_ask) and c_ph == 2 and files() == before,
               f"4s.3 OWNER_PHONE_DRILL empty: without the owner's word (or with the placeholder) nothing is written, and "
-              f"it says what to ask ({c_ask}, {c_ph})")
+              f"it says what to ask and the exact run for a yes ({c_ask}, {c_ph})")
+        # Red-team 2026-12-12 (High): the owner's no or maybe never fills the drill pin.
+        nos = [sw("cosmetic", "none", word=w)[0] for w in ("No, nothing came through", "no", "nope", "It didn't come",
+                                                            "It didn’t come", "didnt arrive", "not sure", "maybe",
+                                                            "pas reçu", "لا", "لم يصل", "I never got it")]
+        c_nokey, _ = sw("cosmetic", "none", word="Yes, it came", key="")
+        c_oldkey, t_oldkey = sw("cosmetic", "none", word="Yes, it came", key="isabi-rel-sweep-drill-20261211T030000Z-abcdef")
+        check(nos == [2] * 12 and c_nokey == 2 and c_oldkey == 3 and "Ask the owner about that one" in " ".join(t_oldkey)
+              and files() == before,
+              f"4s.3b a drill word that reads as a no or a maybe (English, French, Arabic), one without --drill-key, or "
+              f"one about another drill fills nothing ({nos}, {c_nokey}, {c_oldkey})")
         c_live, t_live = sw("cosmetic", "cosmetic", word="it came through")
-        c_main, t_main = sw("cosmetic", "none", word="it came through", main=lambda _b: ("cosmetic", ""))
+        c_main, t_main = sw("cosmetic", "none", word="it came through", main=git_ok("cosmetic"))
+        c_nofetch, t_nofetch = sw("cosmetic", "none", word="it came through",
+                                  main=lambda _b: {"main": None, "note": "origin/main could not be fetched", "dirty": []})
+        c_nogit, _ = sw("cosmetic", "none", word="it came through", main=lambda _b: {"main": None, "note": "git could not be run", "dirty": None})
+        c_dirty, t_dirty = sw("cosmetic", "none", word="it came through",
+                              main=lambda _b: {"main": "shadow", "note": "", "dirty": [" M build/release_scope.py"]})
         check(c_live == 3 and "the yes was given with Cosmetic live" in " ".join(t_live) and c_main == 3
-              and "main reads TIERS_DEFAULT = 'cosmetic'" in " ".join(t_main) and files() == before,
-              "4s.4 a yes given with other tiers live, or a checkout behind main's setting, is refused: nothing written")
+              and "main reads TIERS_DEFAULT = 'cosmetic'" in " ".join(t_main) and c_nofetch == 3
+              and "could not be read fresh" in " ".join(t_nofetch) and c_nogit == 3 and c_dirty == 3
+              and "uncommitted edits" in " ".join(t_dirty) and files() == before,
+              "4s.4 a yes given with other tiers live, a checkout behind main's setting, main not readable fresh, git "
+              "silent, or pin files with uncommitted edits: refused, nothing written")
         other_log = s_dir / "named.jsonl"
         write_log(other_log, rows)
         c_named, _ = sw("cosmetic", "none", word="it came through", log=other_log)
@@ -490,7 +515,7 @@ def _switch_checks(room_cls, frow, write_log) -> None:
         after_yes = files()
         c_again, t_again = sw("cosmetic", "none", word="again")
         c_two, _ = sw("one-industry", "none")
-        c_loc, t_loc = sw("One industry", "cosmetic", main=lambda _b: ("cosmetic", ""))
+        c_loc, t_loc = sw("One industry", "cosmetic", main=git_ok("cosmetic"))
         check(c_again == 3 and "live already" in " ".join(t_again) and c_two == 3 and c_loc == 3
               and "One industry does not read ready" in " ".join(t_loc) and files() == after_yes,
               "4s.7 a second yes for a live tier, a yes given before Cosmetic went live, and a tier not ready are each "
@@ -498,7 +523,7 @@ def _switch_checks(room_cls, frow, write_log) -> None:
         # A tier switched on beside a live one keeps it; the drill already recorded needs no new word.
         rows_l = rows + [frow(340 + i, "local", f"2026-12-12T04:{i:02d}:00Z") for i in range(10)]
         write_log(live_log, rows_l)
-        c_l2, t_l2 = sw("one-industry", "cosmetic", word="unused", main=lambda _b: ("cosmetic", ""))
+        c_l2, t_l2 = sw("one-industry", "cosmetic", word="unused", main=git_ok("cosmetic"))
         vs2, vo2, vd2 = pins()
         check(c_l2 == 0 and vs2 == vo2 == "cosmetic,local" and vd2 == vd and "kept as recorded" in " ".join(t_l2)
               and "--drill-word was not used" in " ".join(t_l2),
