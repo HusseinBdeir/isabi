@@ -2019,6 +2019,17 @@ const HSP_INV_OPENING_REFUSED_EDGE = 'Owner or Supervisor + Entry permission req
 const HSP_INV_GUARD_REFUSED_EDGE = 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.';
 // The Command Center drops a stock movement or a count that carries any of these three, not only `voided`, so a
 // seat that may edit text must not hide a guarded row by setting a void date or a schedule void instead.
+// A sync map (customRecords, industryCustomRows, industryRowEdits) is an object keyed by table, bucket or edit key.
+// Anything else in its place (null, text, a number, a list) is read as missing, so the stored copy stands: a list
+// would pass a bare typeof test, take the stored tables as properties and be saved as an empty list.
+function isSyncMapEdge(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+// The key is missing, or holds something that is not a map: the stored map stands; with none stored the key is dropped.
+function restoreSyncMapEdge(incomingDoc, prev, key) {
+  if (isSyncMapEdge(prev[key])) incomingDoc[key] = prev[key];
+  else delete incomingDoc[key];
+}
 function hspInvVoidedEdge(o) {
   return Boolean(o && (o.voided || o.voided_at || o._scheduleVoided));
 }
@@ -9277,6 +9288,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         }
         if (exRev > incRev && !(incVoid && !exVoid)) continue;
         if (hspInvGuardRow && await isHspInvGuardedRowMutationEdge(bucket, rawR, safeJsonParse(ex.payload_json, null), hspInvLookDom, canDomTrdRes)) {
+          // An older copy (a void made before another seat restored the row) is not this seat's to apply: left
+          // unwritten like any out-of-date copy, so the rest of the save goes through.
+          if (exRev > incRev) continue;
           return jsonResponse({ ok: false, error: hspInvRefusedDom }, 403);
         }
         if ((hasExplicitOfficialOnlyWrite(r, exObj) || hasBookScopeMutationOnly(r, exObj) || (hasBookScopeDeltaForDomain(exObj, r) && !(Boolean(exVoid) !== Boolean(incVoid)))) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
@@ -9448,10 +9462,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     const incVoid = ev.voided ? 1 : 0;
     const incTs = String(ev.updated_at || ev.updatedAt || '');
     const ex = await env.DB.prepare('SELECT rev, voided, updated_at, payload_json FROM industry_row_edits WHERE edit_key = ?1').bind(ek).first();
-    // The stored edit is read too: an incoming edit naming no guarded bucket may still overwrite a guarded one.
-    if (!canDomHspOpening && await isHspInvGuardedEditEdge(ek, rawEv, ex ? safeJsonParse(ex.payload_json, null) : null, hspInvLookDom, canDomTrdRes)) {
-      return jsonResponse({ ok: false, error: hspInvRefusedDom }, 403);
-    }
+    // The stock guard is checked further down, only on an edit this request would write (as for rows).
     let editToWrite = Object.assign({}, ev);
     const serverEditVoidNow = new Date().toISOString();
     if (ex) {
@@ -9482,6 +9493,11 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       }
       if (exVoid && !incVoid && exRev >= incRev) continue;
       if (exRev > incRev && !(incVoid && !exVoid)) continue;
+      // The stored edit is read too: an incoming edit naming no guarded bucket may still overwrite a guarded one.
+      if (!canDomHspOpening && await isHspInvGuardedEditEdge(ek, rawEv, safeJsonParse(ex.payload_json, null), hspInvLookDom, canDomTrdRes)) {
+        if (exRev > incRev) continue;  // an out-of-date copy: left unwritten, not refused
+        return jsonResponse({ ok: false, error: hspInvRefusedDom }, 403);
+      }
       if (isGuardedMark) {
         const markErr = guardedWorkflowMarkError(ek, Object.assign({}, exObj, { voided: Boolean(exVoid) }), ev, perms);
         if (markErr) { refusedMarks.push({ key: ek, error: markErr }); continue; }
@@ -9553,6 +9569,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (ev) pendingDomainGeoAudits.push(ev);
       }
     } else {
+      if (!canDomHspOpening && await isHspInvGuardedEditEdge(ek, rawEv, null, hspInvLookDom, canDomTrdRes)) {
+        return jsonResponse({ ok: false, error: hspInvRefusedDom }, 403);
+      }
       if (!canDomTrdPacking && isTrdPackingScanMutationEdge(ek, ev, null)) {
         return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required for Packing List and VIN batch updates.' }, 403);
       }
@@ -10821,7 +10840,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
   }
 
   // 2. Protect cross-entity & universal records in mfg_web_store.customRecords
-  if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
+  if (isSyncMapEdge(incomingDoc.customRecords)) {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
     const allKeys = Array.from(new Set([...Object.keys(prevCr), ...Object.keys(incomingDoc.customRecords)]));
     for (const k of allKeys) {
@@ -10930,8 +10949,8 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       }
       incomingDoc.customRecords[k] = outList;
     }
-  } else if (prev.customRecords && typeof prev.customRecords === 'object') {  // missing, or present but not an object (null): the stored copy stands
-    incomingDoc.customRecords = prev.customRecords;
+  } else {
+    restoreSyncMapEdge(incomingDoc, prev, 'customRecords');
   }
 
   // 2b. Protect _purgedOverrideIds against cross-BU deletion or non-legacy ID injection
@@ -10971,7 +10990,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
   else delete incomingDoc._purgedOverrideIds;
 
   // 3. Protect industryCustomRows & industryRowEdits
-  if (incomingDoc.industryCustomRows && typeof incomingDoc.industryCustomRows === 'object') {
+  if (isSyncMapEdge(incomingDoc.industryCustomRows)) {
     const prevIcr = (prev.industryCustomRows && typeof prev.industryCustomRows === 'object') ? prev.industryCustomRows : {};
     const incIcr = incomingDoc.industryCustomRows;
     const safeIcr = {};
@@ -11042,11 +11061,11 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       safeIcr[bk] = outB;
     }
     incomingDoc.industryCustomRows = safeIcr;
-  } else if (prev.industryCustomRows && typeof prev.industryCustomRows === 'object') {  // missing, or present but not an object (null): the stored copy stands
-    incomingDoc.industryCustomRows = prev.industryCustomRows;
+  } else {
+    restoreSyncMapEdge(incomingDoc, prev, 'industryCustomRows');
   }
 
-  if (incomingDoc.industryRowEdits && typeof incomingDoc.industryRowEdits === 'object') {
+  if (isSyncMapEdge(incomingDoc.industryRowEdits)) {
     const prevIre = (prev.industryRowEdits && typeof prev.industryRowEdits === 'object') ? prev.industryRowEdits : {};
     const incIre = incomingDoc.industryRowEdits;
     const safeIre = {};
@@ -11081,8 +11100,8 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       if (iCo && canAccessCompany(session, iCo) && (!iInd || canAccessGeoIndustrySession(session, iInd))) safeIre[ek] = iv;
     }
     incomingDoc.industryRowEdits = safeIre;
-  } else if (prev.industryRowEdits && typeof prev.industryRowEdits === 'object') {  // missing, or present but not an object (null): the stored copy stands
-    incomingDoc.industryRowEdits = prev.industryRowEdits;
+  } else {
+    restoreSyncMapEdge(incomingDoc, prev, 'industryRowEdits');
   }
 
   // 4. Protect kioskPunches, sentinelReviews, staffBiometrics, alertRules, workSchedules
@@ -12295,7 +12314,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
   const canSetHspOpening = canSetHspInvOpeningSession(session);  // else a plain Supervisor (canManageTrdRes) is guarded on opening stock only
   const hspInvClosedLock = new Set();  // counts a plain Supervisor's earlier row in this save already closed
 
-  if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
+  if (isSyncMapEdge(incomingDoc.customRecords)) {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
     for (const k of new Set([...Object.keys(prevCr), ...Object.keys(incomingDoc.customRecords)])) {
       if (!Object.prototype.hasOwnProperty.call(incomingDoc.customRecords, k)) {
@@ -12578,11 +12597,11 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       }
       incomingDoc.customRecords[k] = outList;
     }
-  } else if (!isFullSyncWriteSeat && prev.customRecords && typeof prev.customRecords === 'object') {  // missing, or present but not an object (null): the stored copy stands
-    incomingDoc.customRecords = prev.customRecords;
+  } else {
+    restoreSyncMapEdge(incomingDoc, prev, 'customRecords');
   }
 
-  if (incomingDoc.industryCustomRows && typeof incomingDoc.industryCustomRows === 'object') {
+  if (isSyncMapEdge(incomingDoc.industryCustomRows)) {
     const prevIcr = (prev.industryCustomRows && typeof prev.industryCustomRows === 'object') ? prev.industryCustomRows : {};
     const incIcr = incomingDoc.industryCustomRows;
     const safeIcr = {};
@@ -12776,11 +12795,11 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       safeIcr[bk] = outB;
     }
     incomingDoc.industryCustomRows = safeIcr;
-  } else if (!isFullSyncWriteSeat && prev.industryCustomRows && typeof prev.industryCustomRows === 'object') {  // missing, or present but not an object (null): the stored copy stands
-    incomingDoc.industryCustomRows = prev.industryCustomRows;
+  } else {
+    restoreSyncMapEdge(incomingDoc, prev, 'industryCustomRows');
   }
 
-  if (incomingDoc.industryRowEdits && typeof incomingDoc.industryRowEdits === 'object') {
+  if (isSyncMapEdge(incomingDoc.industryRowEdits)) {
     const prevIre = (prev.industryRowEdits && typeof prev.industryRowEdits === 'object') ? prev.industryRowEdits : {};
     const incIre = incomingDoc.industryRowEdits;
     const d1IreMap = new Map();
@@ -13007,8 +13026,8 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       }
     }
     incomingDoc.industryRowEdits = safeIre;
-  } else if (!isFullSyncWriteSeat && prev.industryRowEdits && typeof prev.industryRowEdits === 'object') {  // missing, or present but not an object (null): the stored copy stands
-    incomingDoc.industryRowEdits = prev.industryRowEdits;
+  } else {
+    restoreSyncMapEdge(incomingDoc, prev, 'industryRowEdits');
   }
 }
 
