@@ -107,6 +107,9 @@ EDGE_RUNTIME_TABLES = {
     "client_aggregator_mappings",
     "client_aggregator_statements",
     "client_aggregator_claims",
+    "client_advisory_notes",
+    "client_actions",
+    "client_action_events",
 }
 
 MULTI_INDUSTRY_COMPANIES = (

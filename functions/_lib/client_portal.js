@@ -33,6 +33,7 @@ import {
 import {
   decodeBase32,
   generateTotpSecret,
+  handleTotpApi,
   verifyTotpWindow
 } from './totp.js';
 import {
@@ -42,6 +43,7 @@ import {
   decodeCborFirst,
   derEcdsaToP1363,
   formatAaguid,
+  hasFreshStepUpReceipt,
   resolveWebAuthnRp,
   sanitizeDeviceLabel,
   u8ToB64Url
@@ -65,6 +67,20 @@ import {
   validateAggregatorClaimUpdate
 } from './client_aggregators.js';
 import { proxyBillingUpstream } from './owner_billing.js';
+import {
+  ACTION_STATUSES,
+  ADVISER_ROLE,
+  MAX_ACTIONS_PER_TENANT,
+  MAX_NOTES_PER_TENANT,
+  actionFromRow,
+  changedActionFields,
+  mergeActions,
+  scopeAdvisoryNotes,
+  seedActionPlan,
+  validateActionProgress,
+  validateActionSave,
+  validateNoteSave
+} from './client_advisory.js';
 
 const CLIENT_SESSION_TTL_SEC = 60 * 60 * 24 * 14;
 const CLIENT_STEPUP_TTL_MS = 5 * 60 * 1000;
@@ -940,6 +956,79 @@ async function ensureClientAuthSchema(db) {
   await db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_client_agg_claims_scope ON client_aggregator_claims (tenant_slug, entity_key, status)'
   ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_advisory_notes (
+       tenant_slug TEXT NOT NULL,
+       id TEXT NOT NULL,
+       kind TEXT NOT NULL DEFAULT 'letter',
+       entity_key TEXT NOT NULL DEFAULT '*',
+       period TEXT NOT NULL DEFAULT '',
+       target_key TEXT NOT NULL DEFAULT '',
+       title TEXT NOT NULL DEFAULT '',
+       body TEXT NOT NULL DEFAULT '',
+       lang TEXT NOT NULL DEFAULT 'en',
+       pub_title TEXT NOT NULL DEFAULT '',
+       pub_body TEXT NOT NULL DEFAULT '',
+       pub_lang TEXT NOT NULL DEFAULT '',
+       published_at TEXT NOT NULL DEFAULT '',
+       author_role TEXT NOT NULL DEFAULT 'adviser',
+       created_by TEXT NOT NULL DEFAULT '',
+       created_at TEXT NOT NULL DEFAULT '',
+       updated_by TEXT NOT NULL DEFAULT '',
+       updated_at TEXT NOT NULL DEFAULT '',
+       rev TEXT NOT NULL DEFAULT '',
+       PRIMARY KEY (tenant_slug, id)
+     )`
+  ).run();
+  await db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_client_adv_notes_scope ON client_advisory_notes (tenant_slug, entity_key, kind, period DESC)'
+  ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_actions (
+       tenant_slug TEXT NOT NULL,
+       id TEXT NOT NULL,
+       entity_key TEXT NOT NULL,
+       origin TEXT NOT NULL DEFAULT 'adviser',
+       title TEXT NOT NULL DEFAULT '',
+       track TEXT NOT NULL DEFAULT '',
+       owner_role TEXT NOT NULL DEFAULT '',
+       due_date TEXT NOT NULL DEFAULT '',
+       status TEXT NOT NULL DEFAULT 'not_started',
+       finding_code TEXT NOT NULL DEFAULT '',
+       metric_json TEXT NOT NULL DEFAULT '{}',
+       archived INTEGER NOT NULL DEFAULT 0,
+       created_by TEXT NOT NULL DEFAULT '',
+       created_at TEXT NOT NULL DEFAULT '',
+       updated_by TEXT NOT NULL DEFAULT '',
+       updated_at TEXT NOT NULL DEFAULT '',
+       rev TEXT NOT NULL DEFAULT '',
+       PRIMARY KEY (tenant_slug, id)
+     )`
+  ).run();
+  await db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_client_actions_scope ON client_actions (tenant_slug, entity_key, status)'
+  ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_action_events (
+       tenant_slug TEXT NOT NULL,
+       id TEXT NOT NULL,
+       action_id TEXT NOT NULL,
+       entity_key TEXT NOT NULL,
+       kind TEXT NOT NULL DEFAULT '',
+       from_status TEXT NOT NULL DEFAULT '',
+       to_status TEXT NOT NULL DEFAULT '',
+       note TEXT NOT NULL DEFAULT '',
+       changes_json TEXT NOT NULL DEFAULT '[]',
+       actor TEXT NOT NULL DEFAULT '',
+       actor_name TEXT NOT NULL DEFAULT '',
+       actor_role TEXT NOT NULL DEFAULT '',
+       at TEXT NOT NULL DEFAULT '',
+       PRIMARY KEY (tenant_slug, id)
+     )`
+  ).run();
+  await db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_client_action_events_action ON client_action_events (tenant_slug, action_id, at DESC)'
+  ).run();
   _clientAuthSchemaDbs.add(db);
 }
 
@@ -1459,7 +1548,7 @@ async function handleClientLogout(request, env, tenantSlug, url, ctx = null) {
 }
 
 // Baseline-only reference tables (audited statements, feasibility studies, store groups, operating
-// statistics, source coverage, diagnostic thresholds). A workbook upload never supplies them.
+// statistics, source coverage, diagnostic thresholds, the roadmap action plan). A workbook upload never supplies them.
 const BASELINE_REFERENCE_KEYS = [
   'feasibilityAds',
   'storeGroups',
@@ -1467,6 +1556,7 @@ const BASELINE_REFERENCE_KEYS = [
   'operatingStats',
   'diagnosticConfig',
   'sourceCoverage',
+  'actionPlan',
 ];
 
 async function loadTenantBaselineSeed(env, tenantSlug) {
@@ -1877,17 +1967,400 @@ async function handleClientAggregatorClaim(request, env, tenantSlug, access, bod
   });
 }
 
+// ---- Advisory layer: adviser commentary and tracked actions -------------------------------------------
+// Rules live in client_advisory.js (pure). Commentary is written by the platform owner only; a client seat is
+// sent the published copy of notes inside its entities and never a working copy. Actions are the roadmap
+// actions of the baseline seed overlaid by client_actions rows; every change writes a client_action_events row
+// in the same batch as the change it records.
+
+function advisoryScope(access) {
+  const allowed = Array.isArray(access && access.allowedEntities) ? access.allowedEntities : [];
+  return {
+    allowAll: allowed.includes('*'),
+    allowedSet: new Set(allowed),
+    forOwner: Boolean(access && access.mode === 'platform_owner')
+  };
+}
+
+function advisoryRev() {
+  const rnd = new Uint8Array(8);
+  crypto.getRandomValues(rnd);
+  return Array.from(rnd).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** A write that arrives with cookies must come from the portal's own origin (session cookies are ambient). */
+function advisoryWriteIsSameOrigin(request, env, ctx) {
+  if (!request.headers.get('Cookie')) return true;
+  const expOrigin = ctx && ctx.expectedOriginOverride ? ctx.expectedOriginOverride : '';
+  return isSameOriginCookieMutation(request, env, expOrigin);
+}
+
+async function listTenantAdvisoryNotes(env, tenantSlug, access) {
+  if (!env || !env.DB) return [];
+  await ensureClientAuthSchema(env.DB);
+  const res = await env.DB.prepare(
+    'SELECT id, kind, entity_key, period, target_key, title, body, lang, pub_title, pub_body, pub_lang, published_at, author_role, updated_at, rev FROM client_advisory_notes WHERE tenant_slug = ?1 ORDER BY period DESC, id ASC LIMIT 400'
+  ).bind(tenantSlug).all().catch(() => ({ results: [] }));
+  return scopeAdvisoryNotes(res.results || [], advisoryScope(access));
+}
+
+async function listTenantActions(env, tenantSlug, access, doc) {
+  const scope = advisoryScope(access);
+  if (!env || !env.DB) return mergeActions(doc, [], [], scope);
+  await ensureClientAuthSchema(env.DB);
+  const [rowsRes, evRes] = await Promise.all([
+    env.DB.prepare(
+      'SELECT id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json, archived, updated_at, rev FROM client_actions WHERE tenant_slug = ?1 ORDER BY created_at ASC, id ASC LIMIT 400'
+    ).bind(tenantSlug).all().catch(() => ({ results: [] })),
+    env.DB.prepare(
+      'SELECT id, action_id, entity_key, kind, from_status, to_status, note, changes_json, actor, actor_name, actor_role, at FROM client_action_events WHERE tenant_slug = ?1 ORDER BY at DESC, id DESC LIMIT 3000'
+    ).bind(tenantSlug).all().catch(() => ({ results: [] }))
+  ]);
+  return mergeActions(doc, rowsRes.results || [], evRes.results || [], scope);
+}
+
+async function handleClientAdvisoryNotes(request, env, tenantSlug, access, body, parseError, ctx) {
+  const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
+  if (!loaded) {
+    return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
+  }
+  await ensureClientAuthSchema(env.DB);
+  if (request.method === 'GET') {
+    return jsonResponse({ ok: true, tenantSlug, notes: await listTenantAdvisoryNotes(env, tenantSlug, access) });
+  }
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
+  }
+  if (access.mode !== 'platform_owner') {
+    return jsonResponse({ ok: false, error: 'Adviser commentary is written by the platform owner only.' }, 403);
+  }
+  if (!advisoryWriteIsSameOrigin(request, env, ctx)) {
+    return jsonResponse({ ok: false, error: 'Cross-origin cookie request rejected.' }, 403);
+  }
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  const op = String(body.op || '').trim().toLowerCase();
+  if (op !== 'save' && op !== 'publish' && op !== 'unpublish' && op !== 'delete') {
+    return jsonResponse({ ok: false, code: 'invalid_op', error: 'Unknown commentary operation.' }, 400);
+  }
+  let v = null;
+  let id = '';
+  if (op === 'save' || op === 'publish') {
+    const valid = validateNoteSave(body, loaded.doc);
+    if (!valid.ok) {
+      return jsonResponse({ ok: false, code: valid.code, error: valid.error }, valid.status || 422);
+    }
+    v = valid.value;
+    id = v.id;
+  } else {
+    id = String(body.id || '').trim().slice(0, 200);
+    if (!id) {
+      return jsonResponse({ ok: false, code: 'note_required', error: 'Note id is required.' }, 400);
+    }
+  }
+  const prev = await env.DB.prepare(
+    'SELECT id, published_at, rev FROM client_advisory_notes WHERE tenant_slug = ?1 AND id = ?2 LIMIT 1'
+  ).bind(tenantSlug, id).first().catch(() => null);
+  if (!prev && (op === 'unpublish' || op === 'delete')) {
+    return jsonResponse({ ok: false, error: 'Note not found.' }, 404);
+  }
+  const prevRev = prev ? String(prev.rev || '') : '';
+  const noteConflict = async () => jsonResponse({
+    ok: false,
+    code: 'note_conflict',
+    error: 'This note changed since it was opened. Review the latest text and try again.',
+    notes: await listTenantAdvisoryNotes(env, tenantSlug, access)
+  }, 409);
+  if (Object.prototype.hasOwnProperty.call(body, 'expectedRev')
+    && String(body.expectedRev == null ? '' : body.expectedRev) !== prevRev) {
+    return noteConflict();
+  }
+  // Whatever changes what a client reads needs a fresh Authenticator verification of the owner's session
+  const wasPublished = Boolean(prev && String(prev.published_at || ''));
+  const needsStepUp = op === 'publish' || op === 'unpublish' || (op === 'delete' && wasPublished);
+  if (needsStepUp && !(await hasFreshStepUpReceipt(env.DB, access.sessionId, access.userId))) {
+    return jsonResponse({ ok: false, code: 'step_up_required', step_up_required: true, error: 'Verify with your Authenticator before changing what the client reads.' }, 403);
+  }
+  if (!prev && v) {
+    const cntRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM client_advisory_notes WHERE tenant_slug = ?1')
+      .bind(tenantSlug).first();
+    if (Number((cntRow && cntRow.cnt) || 0) >= MAX_NOTES_PER_TENANT) {
+      return jsonResponse({ ok: false, code: 'note_limit', error: 'Maximum number of notes reached for this workspace.' }, 409);
+    }
+  }
+  const nowIso = new Date().toISOString();
+  const actor = String(access.email || access.userId || '');
+  const rev = advisoryRev();
+  let writeRes = null;
+  if (op === 'save' || op === 'publish') {
+    const publish = op === 'publish';
+    // Insert when no row was seen; update only the row version that was read. A save never touches the published copy.
+    writeRes = await env.DB.prepare(
+      `INSERT INTO client_advisory_notes (
+         tenant_slug, id, kind, entity_key, period, target_key, title, body, lang,
+         pub_title, pub_body, pub_lang, published_at, author_role, created_by, created_at, updated_by, updated_at, rev
+       )
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?15, ?16, ?17
+       WHERE ?18 = '' OR EXISTS (SELECT 1 FROM client_advisory_notes WHERE tenant_slug = ?1 AND id = ?2)
+       ON CONFLICT(tenant_slug, id) DO UPDATE SET
+         title = excluded.title,
+         body = excluded.body,
+         lang = excluded.lang,
+         pub_title = CASE WHEN ?19 = 1 THEN excluded.pub_title ELSE client_advisory_notes.pub_title END,
+         pub_body = CASE WHEN ?19 = 1 THEN excluded.pub_body ELSE client_advisory_notes.pub_body END,
+         pub_lang = CASE WHEN ?19 = 1 THEN excluded.pub_lang ELSE client_advisory_notes.pub_lang END,
+         published_at = CASE WHEN ?19 = 1 THEN excluded.published_at ELSE client_advisory_notes.published_at END,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at,
+         rev = excluded.rev
+       WHERE client_advisory_notes.rev = ?18`
+    ).bind(
+      tenantSlug, id, v.kind, v.entityKey, v.period, v.targetKey, v.title, v.body, v.lang,
+      publish ? v.title : '', publish ? v.body : '', publish ? v.lang : '', publish ? nowIso : '',
+      ADVISER_ROLE, actor, nowIso, rev, prevRev, publish ? 1 : 0
+    ).run();
+  } else if (op === 'unpublish') {
+    writeRes = await env.DB.prepare(
+      `UPDATE client_advisory_notes SET pub_title = '', pub_body = '', pub_lang = '', published_at = '',
+         updated_by = ?3, updated_at = ?4, rev = ?5
+       WHERE tenant_slug = ?1 AND id = ?2 AND rev = ?6`
+    ).bind(tenantSlug, id, actor, nowIso, rev, prevRev).run();
+  } else {
+    writeRes = await env.DB.prepare(
+      'DELETE FROM client_advisory_notes WHERE tenant_slug = ?1 AND id = ?2 AND rev = ?3'
+    ).bind(tenantSlug, id, prevRev).run();
+  }
+  if (!writeRes || !writeRes.meta || Number(writeRes.meta.changes || 0) !== 1) {
+    return noteConflict();
+  }
+  return jsonResponse({ ok: true, tenantSlug, id, notes: await listTenantAdvisoryNotes(env, tenantSlug, access) });
+}
+
+async function handleClientActions(request, env, tenantSlug, access, body, parseError, ctx) {
+  const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
+  if (!loaded) {
+    return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
+  }
+  await ensureClientAuthSchema(env.DB);
+  if (request.method === 'GET') {
+    return jsonResponse({ ok: true, tenantSlug, actions: await listTenantActions(env, tenantSlug, access, loaded.doc) });
+  }
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
+  }
+  const scope = advisoryScope(access);
+  const hasAnyScope = scope.allowAll || scope.allowedSet.size > 0;
+  if (!access.canWritePresets || !hasAnyScope) {
+    return jsonResponse({ ok: false, error: 'Read-only client seat cannot change actions.' }, 403);
+  }
+  if (!advisoryWriteIsSameOrigin(request, env, ctx)) {
+    return jsonResponse({ ok: false, error: 'Cross-origin cookie request rejected.' }, 403);
+  }
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  const op = String(body.op || '').trim().toLowerCase();
+  if (op !== 'progress' && op !== 'save' && op !== 'archive' && op !== 'restore') {
+    return jsonResponse({ ok: false, code: 'invalid_op', error: 'Unknown action operation.' }, 400);
+  }
+  if (op !== 'progress' && !scope.forOwner) {
+    return jsonResponse({ ok: false, error: 'Actions are added and edited by the platform owner only.' }, 403);
+  }
+  if (!scope.forOwner) {
+    const rl = await checkD1RateLimit(env, `client-actions:${tenantSlug}:${access.userId}`, 60, 300);
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, rate_limited: true, error: 'Too many action updates. Please wait a few minutes.' }, 429, { 'Retry-After': '300' });
+    }
+  }
+  const seedById = new Map(seedActionPlan(loaded.doc).map(a => [a.id, a]));
+  const id = String(body.id || '').trim().slice(0, 64);
+  if (id && !/^[A-Za-z0-9_-]{2,64}$/.test(id)) {
+    return jsonResponse({ ok: false, code: 'action_required', error: 'Invalid action id.' }, 400);
+  }
+  if (!id && op !== 'save') {
+    return jsonResponse({ ok: false, code: 'action_required', error: 'Action id is required.' }, 400);
+  }
+  let row = null;
+  let current = null;
+  if (id) {
+    row = await env.DB.prepare(
+      'SELECT id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json, archived, updated_at, rev FROM client_actions WHERE tenant_slug = ?1 AND id = ?2 LIMIT 1'
+    ).bind(tenantSlug, id).first().catch(() => null);
+    current = row ? actionFromRow(row, seedById) : (seedById.get(id) || null);
+    if (!current) {
+      return jsonResponse({ ok: false, error: 'Action not found.' }, 404);
+    }
+    if (!scope.allowAll && !scope.allowedSet.has(current.entityKey)) {
+      return jsonResponse({ ok: false, error: 'Action belongs to a restricted entity.' }, 403);
+    }
+    if (current.archived && !scope.forOwner) {
+      return jsonResponse({ ok: false, error: 'Action not found.' }, 404);
+    }
+  }
+  const prevRev = row ? String(row.rev || '') : '';
+  const actionConflict = async () => jsonResponse({
+    ok: false,
+    code: 'action_conflict',
+    error: 'This action changed since it was opened. Review the latest status and try again.',
+    actions: await listTenantActions(env, tenantSlug, access, loaded.doc)
+  }, 409);
+  if (Object.prototype.hasOwnProperty.call(body, 'expectedRev')
+    && String(body.expectedRev == null ? '' : body.expectedRev) !== prevRev) {
+    return actionConflict();
+  }
+  if (op !== 'progress' && !(await hasFreshStepUpReceipt(env.DB, access.sessionId, access.userId))) {
+    return jsonResponse({ ok: false, code: 'step_up_required', step_up_required: true, error: 'Verify with your Authenticator before changing the action plan.' }, 403);
+  }
+
+  let next = null;
+  let evKind = '';
+  let evNote = '';
+  let evChanges = [];
+  if (op === 'progress') {
+    const valid = validateActionProgress(body, current);
+    if (!valid.ok) {
+      return jsonResponse({ ok: false, code: valid.code, error: valid.error }, valid.status || 422);
+    }
+    next = Object.assign({}, current, { status: valid.value.status });
+    evKind = valid.value.status !== current.status ? 'status' : 'note';
+    evNote = valid.value.note;
+  } else if (op === 'save') {
+    const valid = validateActionSave(body, loaded.doc, current);
+    if (!valid.ok) {
+      return jsonResponse({ ok: false, code: valid.code, error: valid.error }, valid.status || 422);
+    }
+    const f = valid.value;
+    if (!current) {
+      const cntRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM client_actions WHERE tenant_slug = ?1')
+        .bind(tenantSlug).first();
+      if (Number((cntRow && cntRow.cnt) || 0) >= MAX_ACTIONS_PER_TENANT) {
+        return jsonResponse({ ok: false, code: 'action_limit', error: 'Maximum number of actions reached for this workspace.' }, 409);
+      }
+      next = {
+        id: 'ca_' + advisoryRev(), entityKey: f.entityKey, origin: 'adviser', title: f.title, track: f.track, ownerRole: f.ownerRole,
+        dueDate: f.dueDate, status: f.status, findingCode: f.findingCode, metric: f.metric, archived: false
+      };
+      evKind = 'created';
+    } else {
+      next = Object.assign({}, current, {
+        title: f.title, track: f.track, ownerRole: f.ownerRole, dueDate: f.dueDate, status: f.status, findingCode: f.findingCode, metric: f.metric
+      });
+      evChanges = changedActionFields(current, next);
+      if (!evChanges.length && !f.note) {
+        return jsonResponse({ ok: false, code: 'nothing_to_save', error: 'Nothing was changed.' }, 422);
+      }
+      evKind = 'edited';
+    }
+    evNote = f.note;
+  } else {
+    const archived = op === 'archive';
+    if (current.archived === archived) {
+      return jsonResponse({ ok: true, tenantSlug, id, actions: await listTenantActions(env, tenantSlug, access, loaded.doc) });
+    }
+    next = Object.assign({}, current, { archived });
+    evKind = archived ? 'archived' : 'restored';
+  }
+
+  const nowIso = new Date().toISOString();
+  const actor = String(access.email || access.userId || '');
+  const rev = advisoryRev();
+  const fromStatus = current ? current.status : '';
+  const statusMoved = Boolean(current) && ACTION_STATUSES.includes(next.status) && next.status !== current.status;
+  // The change and the event that records it land together or not at all: the event is written only when
+  // this request's revision is the one now stored
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO client_actions (
+         tenant_slug, id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json,
+         archived, created_by, created_at, updated_by, updated_at, rev
+       )
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?13, ?14, ?15
+       WHERE ?16 = '' OR EXISTS (SELECT 1 FROM client_actions WHERE tenant_slug = ?1 AND id = ?2)
+       ON CONFLICT(tenant_slug, id) DO UPDATE SET
+         title = excluded.title,
+         track = excluded.track,
+         owner_role = excluded.owner_role,
+         due_date = excluded.due_date,
+         status = excluded.status,
+         finding_code = excluded.finding_code,
+         metric_json = excluded.metric_json,
+         archived = excluded.archived,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at,
+         rev = excluded.rev
+       WHERE client_actions.rev = ?16`
+    ).bind(
+      tenantSlug, next.id, next.entityKey, next.origin, next.title, next.track, next.ownerRole, next.dueDate, next.status,
+      next.findingCode, JSON.stringify(next.metric || {}), next.archived ? 1 : 0, actor, nowIso, rev, prevRev
+    ),
+    env.DB.prepare(
+      `INSERT INTO client_action_events (
+         tenant_slug, id, action_id, entity_key, kind, from_status, to_status, note, changes_json, actor, actor_name, actor_role, at
+       )
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+       WHERE EXISTS (SELECT 1 FROM client_actions WHERE tenant_slug = ?1 AND id = ?3 AND rev = ?14)`
+    ).bind(
+      tenantSlug, 'ev_' + advisoryRev() + advisoryRev().slice(0, 4), next.id, next.entityKey, evKind,
+      statusMoved ? fromStatus : '', statusMoved || evKind === 'created' ? next.status : '', evNote, JSON.stringify(evChanges),
+      actor, scope.forOwner ? '' : String(access.fullName || ''), scope.forOwner ? ADVISER_ROLE : String(access.role || ''), nowIso, rev
+    )
+  ]);
+  const applied = Array.isArray(results) && results[0] && results[0].meta && Number(results[0].meta.changes || 0) === 1;
+  if (!applied) {
+    return actionConflict();
+  }
+  return jsonResponse({ ok: true, tenantSlug, id: next.id, actions: await listTenantActions(env, tenantSlug, access, loaded.doc) });
+}
+
+/**
+ * Step-up of the platform owner inside a client portal: the owner's own Authenticator code, checked by the
+ * Command Center's verifier (lockout, replay protection). The receipt is the owner session's own, so a
+ * verification made in the Command Center counts here and the other way round.
+ */
+async function handleOwnerPortalStepUp(request, env, access, body, parseError, ctx) {
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  if (!advisoryWriteIsSameOrigin(request, env, ctx)) {
+    return jsonResponse({ ok: false, error: 'Cross-origin cookie request rejected.' }, 403);
+  }
+  const code = String(body.totpCode || body.code || '').replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(code)) {
+    return jsonResponse({ ok: false, error: 'Enter your current 6-digit Authenticator code.' }, 400);
+  }
+  const res = await handleTotpApi(
+    request, env, { sid: access.sessionId, sub: access.userId }, { action: 'step_up', code }, ctx && ctx.effectiveUrl ? ctx.effectiveUrl : null
+  );
+  let data = null;
+  try { data = await res.json(); } catch (_) { data = null; }
+  if (res.status === 200 && data && data.ok === true) {
+    return jsonResponse({ ok: true, stepUpExpiresAtMs: Date.now() + CLIENT_STEPUP_TTL_MS });
+  }
+  // Only the outcome is passed on: the verifier's reply carries the owner's seat record
+  const out = { ok: false, error: String((data && data.error) || 'Authenticator verification failed.') };
+  if (data && data.rate_limited) out.rate_limited = true;
+  const extra = {};
+  const retryAfter = res.headers.get('Retry-After');
+  if (retryAfter) extra['Retry-After'] = retryAfter;
+  return jsonResponse(out, res.status === 200 ? 401 : res.status, extra);
+}
+
 async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
   if (!loaded) {
     return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
   }
-  const [presets, pinOverrides, aggregatorStatements, aggregatorMappings] = await Promise.all([
+  const [presets, pinOverrides, aggregatorStatements, aggregatorMappings, advisoryNotes, actions] = await Promise.all([
     listTenantPresets(env, tenantSlug, access.allowedEntities),
     listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities),
     listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
-    listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
+    listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities),
+    listTenantAdvisoryNotes(env, tenantSlug, access),
+    listTenantActions(env, tenantSlug, access, loaded.doc)
   ]);
+  // Stamped from exactly what this caller is sent, so a draft the client cannot read never moves its ETag
+  const advStamp = (await sha256Hex(JSON.stringify([advisoryNotes, actions]))).slice(0, 16);
   const presetsStamp = presets.length ? presets.map(p => `${p.id}:${p.updatedAt}`).join(',') : '0';
   const pinVals = Object.values(pinOverrides);
   const pinsStamp = pinVals.length
@@ -1900,7 +2373,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     ? aggregatorMappings.map(m => `${m.entityKey}:${m.mappingKey}:${m.updatedAt}`).join(',')
     : '0';
   const scopeSig = `${access.role || ''}|${(Array.isArray(access.allowedEntities) ? access.allowedEntities : []).join(',')}`;
-  const etag = `"cs1-${loaded.sha.slice(0, 16)}-${(await sha256Hex(`${presetsStamp}|${pinsStamp}|${aggStamp}|${mapStamp}|${scopeSig}`)).slice(0, 10)}"`;
+  const etag = `"cs1-${loaded.sha.slice(0, 16)}-${(await sha256Hex(`${presetsStamp}|${pinsStamp}|${aggStamp}|${mapStamp}|${advStamp}|${scopeSig}`)).slice(0, 10)}"`;
   const inm = String(request.headers.get('If-None-Match') || '').trim();
   if (inm && inm === etag) {
     return new Response(null, {
@@ -1921,6 +2394,8 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     pinOverrides,
     aggregatorStatements,
     aggregatorMappings,
+    advisoryNotes,
+    actions,
     workbook: scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities),
     etag
   }, 200, {
@@ -2656,8 +3131,11 @@ async function handleClientAggregators(request, env, tenantSlug, access, rawByte
   return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
 }
 
-async function handleClientStepUp(request, env, tenantSlug, access, body, parseError) {
+async function handleClientStepUp(request, env, tenantSlug, access, body, parseError, ctx = null) {
   if (request.method !== 'POST') return jsonResponse({ ok: false, error: 'POST required.' }, 405);
+  if (access.mode === 'platform_owner') {
+    return handleOwnerPortalStepUp(request, env, access, body, parseError, ctx);
+  }
   if (access.mode !== 'client_seat') {
     return jsonResponse({ ok: false, error: 'Seat step-up applies only to client tenant accounts.' }, 403);
   }
@@ -3527,8 +4005,14 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
   if (action === 'aggregators/claims') {
     return handleClientAggregators(request, env, tenantSlug, access, rawBytes, body, parseError, url, 'claims');
   }
+  if (action === 'advisory/notes') {
+    return handleClientAdvisoryNotes(request, env, tenantSlug, access, body, parseError, ctx);
+  }
+  if (action === 'actions') {
+    return handleClientActions(request, env, tenantSlug, access, body, parseError, ctx);
+  }
   if (action === 'auth/step-up') {
-    return handleClientStepUp(request, env, tenantSlug, access, body, parseError);
+    return handleClientStepUp(request, env, tenantSlug, access, body, parseError, ctx);
   }
   if (action === 'auth/totp') {
     return handleClientTotpManage(request, env, tenantSlug, access, body, parseError);

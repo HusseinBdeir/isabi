@@ -1096,3 +1096,75 @@ CREATE TABLE IF NOT EXISTS client_aggregator_claims (
   PRIMARY KEY (tenant_slug, statement_id)
 );
 CREATE INDEX IF NOT EXISTS idx_client_agg_claims_scope ON client_aggregator_claims (tenant_slug, entity_key, status);
+
+-- Adviser commentary of a client workspace (period letter, note on a finding, note on a store). title/body/lang are
+-- the platform owner's working copy; pub_* is the copy client seats read, set only on publish (published_at = '' means
+-- nothing is published). entity_key '*' is the whole workspace: only seats with every entity read it.
+CREATE TABLE IF NOT EXISTS client_advisory_notes (
+  tenant_slug TEXT NOT NULL,
+  id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'letter',
+  entity_key TEXT NOT NULL DEFAULT '*',
+  period TEXT NOT NULL DEFAULT '',
+  target_key TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  lang TEXT NOT NULL DEFAULT 'en',
+  pub_title TEXT NOT NULL DEFAULT '',
+  pub_body TEXT NOT NULL DEFAULT '',
+  pub_lang TEXT NOT NULL DEFAULT '',
+  published_at TEXT NOT NULL DEFAULT '',
+  author_role TEXT NOT NULL DEFAULT 'adviser',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  rev TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, id)
+);
+CREATE INDEX IF NOT EXISTS idx_client_adv_notes_scope ON client_advisory_notes (tenant_slug, entity_key, kind, period DESC);
+
+-- Tracked actions of a client workspace. A roadmap action of the baseline seed gets a row here once it is changed
+-- (no row means the seed's own values); origin 'adviser' rows were added by the platform owner. An action never
+-- changes company. metric_json holds the linked metric with its baseline and target.
+CREATE TABLE IF NOT EXISTS client_actions (
+  tenant_slug TEXT NOT NULL,
+  id TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  origin TEXT NOT NULL DEFAULT 'adviser',
+  title TEXT NOT NULL DEFAULT '',
+  track TEXT NOT NULL DEFAULT '',
+  owner_role TEXT NOT NULL DEFAULT '',
+  due_date TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'not_started',
+  finding_code TEXT NOT NULL DEFAULT '',
+  metric_json TEXT NOT NULL DEFAULT '{}',
+  archived INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  rev TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, id)
+);
+CREATE INDEX IF NOT EXISTS idx_client_actions_scope ON client_actions (tenant_slug, entity_key, status);
+
+-- One row per change to a tracked action (created, status, note, edited, archived, restored), written in the same
+-- batch as the change. Never updated or deleted.
+CREATE TABLE IF NOT EXISTS client_action_events (
+  tenant_slug TEXT NOT NULL,
+  id TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT '',
+  from_status TEXT NOT NULL DEFAULT '',
+  to_status TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  changes_json TEXT NOT NULL DEFAULT '[]',
+  actor TEXT NOT NULL DEFAULT '',
+  actor_name TEXT NOT NULL DEFAULT '',
+  actor_role TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, id)
+);
+CREATE INDEX IF NOT EXISTS idx_client_action_events_action ON client_action_events (tenant_slug, action_id, at DESC);
