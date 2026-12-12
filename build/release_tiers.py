@@ -69,6 +69,8 @@ COSMETIC_VISUAL_GATES: frozenset[str] = frozenset({
     "isabi-app/build/verify_company_switch.mjs",
     "isabi-app/build/verify_mobile_popovers.mjs",
     "isabi-app/build/verify_desktop_idle_autolock.mjs",
+    # sidebar rail: a CSS or i18n change is what cuts hub names beside the pills (EN/AR/FR x 6 industries)
+    "isabi-app/build/verify_sidebar_subtab_opt.mjs",
     "isabi/build/verify_pwa_ios_contract.py",
 })
 

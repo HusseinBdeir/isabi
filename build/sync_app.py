@@ -487,6 +487,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_hsp_pos_phase4.mjs", "node"), # Phase 4 Hospitality split check, multi-rail tender, member folios & 0% VAT tips
     ("isabi-app", "build/verify_hub_badge_reads.mjs", "node"),  # no browser: every hub badge reads a count its compute function returns (static audit, every ticket runs it)
     ("isabi-app", "build/verify_hub_badge_fields.mjs", "node"),  # hub badge pills on rail + hub tabs equal the compute counts, seat lenses, EN/AR/FR
+    ("isabi-app", "build/verify_sidebar_subtab_opt.mjs", "node"),  # sidebar rail: figure-only pills, no hub name cut in EN/AR/FR x 6 industries (3-digit pill in every slot), hub counts, subtab order, pill jump, Ctrl+K
     ("isabi-app", "build/verify_server_json_constants.py", "python"),  # server.py reads NaN / Infinity in a request body as bad JSON, like the edge's JSON.parse
     ("isabi", "build/verify_release_fast_track.py", "python"), # Deterministic diff-scoped fast-track classifier, sync_app subsetting, pass-cache isolation & post-sweep
     ("isabi", "build/verify_gate_clock.py", "python"),         # a gate's limit is its own time: its queue for the browser slot does not count (_gate_clock.py)
