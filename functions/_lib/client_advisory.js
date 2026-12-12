@@ -221,8 +221,11 @@ export function actionFromRow(row, seedById) {
   const status = ACTION_STATUSES.includes(String(row.status || '')) ? String(row.status) : 'not_started';
   // A roadmap action the owner never edited keeps reading the seed: a seat's status change stores a row, but a
   // corrected title, date or target in a later seed still reaches it
-  if (seed && Number(row.edited || 0) !== 1) {
+  const edited = Number(row.edited || 0) === 1;
+  if (seed && !edited) {
     return Object.assign({}, seed, {
+      // The company is the row's own: an action never changes company, whatever a later seed says
+      entityKey: String(row.entity_key || ''),
       status,
       archived: Number(row.archived || 0) === 1,
       rev: String(row.rev || ''),
@@ -244,7 +247,8 @@ export function actionFromRow(row, seedById) {
     findingCode: String(row.finding_code || ''),
     metric,
     source: seed ? seed.source : { baseline: '', target: '', expectedImpact: '' },
-    archived: Number(row.archived || 0) === 1,
+    // A roadmap action the seed no longer carries, never taken over by the owner, leaves the client with the seed
+    archived: Number(row.archived || 0) === 1 || (!seed && !edited && String(row.origin || 'adviser') === 'roadmap'),
     rev: String(row.rev || ''),
     updatedAt: String(row.updated_at || ''),
     events: []

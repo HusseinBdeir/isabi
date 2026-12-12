@@ -2615,6 +2615,40 @@ check(
     JSON.stringify({ reseed: [afterReseed.title, afterReseed.metric?.targetValue, afterReseed.status], own: [ownEdit.status, afterOwnEdit.title, afterOwnEdit.metric?.targetValue] })
   );
 
+  // -- An owner save that changes only the status or adds a note leaves the seed in charge; a roadmap action the
+  //    seed no longer carries leaves the client unless the owner took it over; each action keeps its newest 30 events
+  const reseedSouth = async (fn) => {
+    const doc = JSON.parse((await (await r2.get('clients/tenant_alpha/seed.json')).text()));
+    fn(doc);
+    await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(doc));
+  };
+  stepUpOn();
+  const southSave = await actPost(hOwner, { op: 'save', id: 'rm_south_rent', title: 'Reopen the lease talks', track: 'Rent', ownerRole: 'Country Lead', dueDate: '', status: 'done', findingCode: 'F10', metric: { kind: 'none' }, note: 'Lease signed.' });
+  stepUpOff();
+  await reseedSouth((doc) => { doc.actionPlan.find(r => r.id === 'rm_south_rent').title = 'Reopen the lease talks (corrected)'; });
+  const southAfter = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_south_rent') || {};
+  await reseedSouth((doc) => { doc.actionPlan = doc.actionPlan.filter(r => r.id !== 'rm_south_rent' && r.id !== 'rm_north_food'); });
+  const admGone = (await actGet(hAdm)).json?.actions || [];
+  const ownGone = (await actGet(hOwner)).json?.actions || [];
+  for (let i = 0; i < 31; i++) {
+    d1.db.prepare("INSERT INTO client_action_events (tenant_slug, id, action_id, entity_key, kind, note, at) VALUES ('tenant_alpha', ?, 'rm_north_food', 'alpha_north', 'note', ?, ?)")
+      .run(`ev_bulk${String(i).padStart(2, '0')}`, `bulk ${String(i).padStart(2, '0')}`, `2031-01-${String(i + 1).padStart(2, '0')}T00:00:00.000Z`);
+  }
+  const ownBulk = (await actGet(hOwner)).json?.actions || [];
+  const northBulk = ownBulk.find(a => a.id === 'rm_north_food') || { events: [] };
+  const addedBulk = ownBulk.find(a => a.id === addedId) || { events: [] };
+  check(
+    southSave.status === 200 && southAfter.title === 'Reopen the lease talks (corrected)' && southAfter.status === 'done' && (southAfter.events || [])[0]?.note === 'Lease signed.'
+      && d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().edited === 0
+      && d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_north_food'").get().edited === 1
+      && !admGone.some(a => a.id === 'rm_south_rent') && (ownGone.find(a => a.id === 'rm_south_rent') || {}).archived === true
+      && admGone.some(a => a.id === 'rm_north_food') && (ownGone.find(a => a.id === 'rm_north_food') || {}).archived === false
+      && northBulk.events.length === 30 && northBulk.events[0].note === 'bulk 30' && northBulk.events[29].note === 'bulk 01'
+      && addedBulk.events.length >= 5,
+    'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat unless the owner had made it his own; each action returns its own newest 30 events',
+    JSON.stringify({ save: southSave.status, title: southAfter.title, gone: [admGone.map(a => a.id), ownGone.filter(a => a.archived).map(a => a.id)], bulk: [northBulk.events.length, northBulk.events[0]?.note], added: addedBulk.events.length })
+  );
+
   // -- Owner step-up inside the portal: only an Authenticator code that verifies writes a receipt
   const suShort = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: '12' }, headers: hOwner });
   const suWrong = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: '000000' }, headers: hOwner });

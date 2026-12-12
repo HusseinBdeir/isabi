@@ -2302,8 +2302,9 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
     ).bind(
       tenantSlug, next.id, next.entityKey, next.origin, next.title, next.track, next.ownerRole, next.dueDate, next.status,
       next.findingCode, JSON.stringify(next.metric || {}), next.archived ? 1 : 0, actor, nowIso, rev, prevRev,
-      // Only the owner's save makes the row the action's definition; any other change leaves the seed in charge
-      op === 'save' ? 1 : 0
+      // Only an owner save that changes the definition makes the row the action's definition: a status, a note,
+      // an archive or a restore leave the seed in charge
+      (op === 'save' && (!current || evChanges.some(c => c !== 'status'))) ? 1 : 0
     ),
     env.DB.prepare(
       `INSERT INTO client_action_events (
