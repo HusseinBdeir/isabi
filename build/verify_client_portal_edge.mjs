@@ -13,7 +13,7 @@ import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
 import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
 import { ensureTenantProxySecret, signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
 import { computeTotpAtStep } from '../functions/_lib/totp.js';
-import { findMetricConflict, normalizeActionMetric } from '../functions/_lib/client_advisory.js';
+import { findMetricConflict, normalizeActionMetric, validateActionSave } from '../functions/_lib/client_advisory.js';
 import { validateAggregatorClaimUpdate } from '../functions/_lib/client_aggregators.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2555,6 +2555,9 @@ check(
   // (the same two lines with no common part are a valid metric)
   const sharedPartFree = normalizeActionMetric({ kind: 'rate', fields: ['store_ebitda', 'company_net_profit'], siteIds: [], baselinePeriod: '2026-09' },
     { ...advSeed, diagnosticConfig: [{ entity_key: 'alpha_north', action_line_parts: { store_ebitda: ['food_cost'] } }] }, 'alpha_north');
+  // A title cut inside a surrogate pair keeps neither half (the local server stores the same 159 characters)
+  const pairCut = validateActionSave({ entityKey: 'alpha_north', title: 'x'.repeat(159) + String.fromCodePoint(0x1F600), status: 'not_started', metric: { kind: 'none' } }, advSeed, null);
+  const pairKept = validateActionSave({ entityKey: 'alpha_north', title: 'x'.repeat(158) + String.fromCodePoint(0x1F600), status: 'not_started', metric: { kind: 'none' } }, advSeed, null);
   const oAdd = await actPost(hOwner, newAct);
   const addedId = oAdd.json?.id || '';
   const added = (oAdd.json?.actions || []).find(a => a.id === addedId);
@@ -2580,6 +2583,7 @@ check(
       && oBad.map(r => code(r)).join(',') === 'title_required,invalid_entity,invalid_due_date,invalid_metric,invalid_metric,invalid_metric_store,invalid_baseline,invalid_target,invalid_target,invalid_finding,invalid_target,invalid_target'
       && ptsOk.ok === true && ptsOk.value.targetKind === 'rate_points' && twice.ok === false && twice.code === 'invalid_metric'
       && sharedPart.ok === false && sharedPart.code === 'invalid_metric' && sharedPartFree.ok === true
+      && pairCut.ok === true && pairCut.value.title === 'x'.repeat(159) && pairKept.ok === true && pairKept.value.title.length === 160 && pairKept.value.title.codePointAt(158) === 0x1F600
       && oBad.every(r => r.status === 422)
       && oAdd.status === 200 && /^ca_[0-9a-f]{16}$/.test(addedId) && added && added.origin === 'adviser' && added.entityKey === 'alpha_south' && added.findingCode === 'F07'
       && added.events.length === 1 && added.events[0].kind === 'created' && added.events[0].actorRole === 'adviser' && added.events[0].actorName === ''

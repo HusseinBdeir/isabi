@@ -35,17 +35,26 @@ const LANG_RE = /^(en|ar|fr)$/;
 // Summary fields a metric can never read: identifiers, flags and converted copies
 const NON_METRIC_FIELDS = new Set(['year', 'month', 'is_ytd_rollup', 'period']);
 
+/** s.slice(0, max), except that a surrogate pair cut in half is dropped whole (half a pair cannot be stored). */
+function cut(s, max) {
+  const t = s.slice(0, max);
+  if (s.length <= max) return t;
+  const last = t.charCodeAt(t.length - 1);
+  const next = s.charCodeAt(max);
+  return last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF ? t.slice(0, -1) : t;
+}
+
 function str(v, max) {
-  return String(v == null ? '' : v).replace(/\u0000/g, '').trim().slice(0, max);
+  return cut(String(v == null ? '' : v).replace(/\u0000/g, '').trim(), max);
 }
 
 /** Free text keeps its line breaks; control characters other than tab and newline are dropped. */
 function freeText(v, max) {
-  return String(v == null ? '' : v)
+  const s = String(v == null ? '' : v)
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-    .trim()
-    .slice(0, max);
+    .trim();
+  return cut(s, max);
 }
 
 function fail(code, error, status = 422) {
