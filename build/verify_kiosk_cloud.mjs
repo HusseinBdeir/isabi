@@ -2335,5 +2335,113 @@ console.log('Phase 5 idea #2: a plain Supervisor posts or dismisses a count wait
     { status: sRes.status, ids: kvMoves.map(x => x && x.id).filter(x => /SUP|5A5A/.test(String(x))) });
 }
 
+console.log('Opening stock is the Owner\'s and Supervisor + Entry\'s alone; a row\'s own bucket tag is not an edit');
+{
+  const nowT = new Date().toISOString();
+  const putRowT = (bucket, id, obj, voided = 0) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, ?, ?, ?)"
+  ).run(bucket, id, obj.company || 'La Una', voided, nowT, JSON.stringify(Object.assign({ id }, obj, voided ? { voided: true } : {})));
+  const putEditT = (ek, obj) => d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_row_edits (edit_key, rev, voided, updated_at, payload_json) VALUES (?, 1, ?, ?, ?)"
+  ).run(ek, obj.voided ? 1 : 0, nowT, JSON.stringify(obj));
+  const PSUP = { id: 'u-psup', role: 'Supervisor', email: 'psup@example.test', full_name: 'Plain Supervisor', companies: 'La Una' };
+  const SUPE = { id: 'u-supe', role: 'Supervisor + Entry', email: 'supe@example.test', full_name: 'Supervisor Entry', companies: 'La Una' };
+  const ENTRY = { id: 'u-ent3', role: 'Entry', email: 'ent3@example.test', full_name: 'Entry Seat', companies: 'La Una' };
+  const post = async (session, body) => {
+    const full = Object.assign({ industryCustomRows: {}, industryRowEdits: {} }, body);
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(full) });
+    const res = await handleIndustryDomainStore(req, env, session, full);
+    return { status: res.status, json: await res.json() };
+  };
+  const rowOf = (bucket, id) => d1.rows('SELECT voided, payload_json FROM industry_custom_rows WHERE bucket = ? AND row_id = ?', bucket, id)
+    .map(r => ({ rowVoided: Number(r.voided || 0), raw: r.payload_json, obj: JSON.parse(r.payload_json) }))[0] || null;
+  const editOf = ek => d1.rows('SELECT voided, payload_json FROM industry_row_edits WHERE edit_key = ?', ek)[0] || null;
+  const OPENING_MSG = 'Owner or Supervisor + Entry permission required to set, change or void opening stock.';
+  const opening = id => ({ id, company: 'La Una', date: DAY_PREV, kind: 'opening', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 12, unit_cost_usd: 21 }], rev: 1 });
+  const grn = id => ({ id, company: 'La Una', date: DAY, kind: 'grn', to_store: 'Main Store', supplier: 'Cellar Imports', lines: [{ sku: 'GIN-700', qty: 6, unit_cost_usd: 20 }], rev: 1 });
+  for (const id of ['MOV-LAU-OPEN-G3A', 'MOV-LAU-OPEN-G3B', 'MOV-LAU-OPEN-G3C']) putRowT('hsp_inv_moves', id, opening(id));
+  for (const id of ['MOV-LAU-GRN-G3A', 'MOV-LAU-GRN-G3B']) putRowT('hsp_inv_moves', id, grn(id));
+  const openA = opening('MOV-LAU-OPEN-G3A');
+  const refused = {
+    'a void of the row': await post(PSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, openA, { voided: true, void_reason: 'Wrong figure', rev: 2 })] } }),
+    'a purge of the row': await post(PSUP, { purgedRows: [{ bucket: 'hsp_inv_moves', id: openA.id }] }),
+    'a void edit on its workflow key': await post(PSUP, { industryRowEdits: { [`WF::hsp_inv_moves::${openA.id}`]: { company: 'La Una', voided: true, rev: 1 } } }),
+    'a void edit keyed in lowercase': await post(PSUP, { industryRowEdits: { [`WF::hsp_inv_moves::${openA.id.toLowerCase()}`]: { company: 'La Una', voided: true, rev: 1 } } }),
+    'a void edit naming it by primaryId and snapshot': await post(PSUP, { industryRowEdits: { 'Hospitality & Resorts::Stock Movements::JUNK-G3': { company: 'La Una', primaryId: openA.id, voided: true, void_snapshot: { domainTblKey: 'hsp_inv_moves' }, rev: 1 } } })
+  };
+  // A list primaryId never reaches the guard: the domain store drops such an edit as server-owned (stored nowhere).
+  const listPid = await post(PSUP, { industryRowEdits: { 'WF::hsp_inv_moves::JUNK-G3B': { company: 'La Una', primaryId: [openA.id], voided: true, rev: 1 } } });
+  const openANow = rowOf('hsp_inv_moves', openA.id);
+  ok('NEGATIVE: a plain Supervisor cannot void, purge or void-by-edit an opening stock movement (403 naming the rule; row and edits untouched)',
+    Object.values(refused).every(x => x.status === 403 && x.json.error === OPENING_MSG) && listPid.status === 200
+    && openANow && openANow.rowVoided === 0 && !openANow.obj.voided
+    && d1.rows("SELECT COUNT(*) n FROM industry_row_edits WHERE edit_key LIKE '%G3%' OR edit_key LIKE '%g3%'")[0].n === 0,
+    { refused: Object.fromEntries(Object.entries(refused).map(([k, v]) => [k, [v.status, v.json.error]])), listPid, openANow });
+
+  const ctl1 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({ _customBucket: 'hsp_inv_moves', voided: false }, openA)] } });
+  const ctl2 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, grn('MOV-LAU-GRN-G3A'), { voided: true, void_reason: 'Entered twice', rev: 2 })] } });
+  const ctl3 = await post(PSUP, { industryRowEdits: { 'WF::hsp_inv_moves::MOV-LAU-GRN-G3B': { company: 'La Una', voided: true, void_reason: 'Entered twice', rev: 1 } } });
+  ok('a plain Supervisor still resends an opening movement unchanged, and still voids an ordinary receipt by row or by edit (controls)',
+    ctl1.status === 200 && rowOf('hsp_inv_moves', openA.id).raw === openANow.raw && ctl2.status === 200 && rowOf('hsp_inv_moves', 'MOV-LAU-GRN-G3A').rowVoided === 1
+    && ctl3.status === 200 && Boolean(editOf('WF::hsp_inv_moves::MOV-LAU-GRN-G3B')), { ctl1, ctl2, ctl3 });
+
+  const se1 = await post(SUPE, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, opening('MOV-LAU-OPEN-G3B'), { voided: true, void_reason: 'Counted again', rev: 2 })] } });
+  const se2 = await post(SUPE, { industryRowEdits: { 'WF::hsp_inv_moves::MOV-LAU-OPEN-G3C': { company: 'La Una', voided: true, void_reason: 'Counted again', rev: 1 } } });
+  const en1 = await post(ENTRY, { industryRowEdits: { [`WF::hsp_inv_moves::${openA.id}`]: { company: 'La Una', voided: true, rev: 1 } } });
+  ok('a Supervisor + Entry seat voids opening stock by row and by edit; an Entry seat is refused as before, under the wider message',
+    se1.status === 200 && rowOf('hsp_inv_moves', 'MOV-LAU-OPEN-G3B').rowVoided === 1 && se2.status === 200 && Boolean(editOf('WF::hsp_inv_moves::MOV-LAU-OPEN-G3C'))
+    && en1.status === 403 && /post a count, dismiss a count or set opening stock/.test(en1.json.error), { se1, se2, en1 });
+
+  // The void edit Supervisor + Entry just stored: a plain Supervisor can neither purge it nor overwrite it live.
+  const un1 = await post(PSUP, { purgedEditKeys: ['WF::hsp_inv_moves::MOV-LAU-OPEN-G3C'] });
+  const un2 = await post(PSUP, { industryRowEdits: { 'WF::hsp_inv_moves::MOV-LAU-OPEN-G3C': { company: 'La Una', voided: false, rev: 5 } } });
+  const un3 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [Object.assign({}, opening('MOV-LAU-OPEN-G3B'), { rev: 5 })] } });
+  ok('NEGATIVE: a plain Supervisor cannot bring voided opening stock back (purge of the void edit, an un-void edit, an un-void of the row)',
+    [un1, un2, un3].every(x => x.status === 403 && x.json.error === OPENING_MSG) && Number(editOf('WF::hsp_inv_moves::MOV-LAU-OPEN-G3C')?.voided) === 1
+    && rowOf('hsp_inv_moves', 'MOV-LAU-OPEN-G3B').rowVoided === 1, { un1, un2, un3 });
+
+  // Sync (stored-document path): the void of an opening movement and a void edit on it are dropped, the stored row stands.
+  const syncAs = async (session, patchDoc) => {
+    const body = { op: 'patch', doc: 'mfg_web_store', patch: { mfg_web_store: Object.assign({ minShellVer: DEPLOYED_SHELL_VER }, patchDoc) } };
+    const req = new Request('https://example.test/app/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleSync(req, env, session, body, {});
+    const doc = JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key='mfg_web_store'")[0]?.payload_json || '{}');
+    return { status: res.status, moves: (doc.industryCustomRows || {}).hsp_inv_moves || [], edits: doc.industryRowEdits || {} };
+  };
+  const sy1 = await syncAs(PSUP, {
+    industryCustomRows: { hsp_inv_moves: [Object.assign({}, openA, { voided: true, void_reason: 'Wrong figure', rev: 3 })] },
+    industryRowEdits: { [`WF::hsp_inv_moves::${openA.id}`]: { company: 'La Una', voided: true, rev: 1 } }
+  });
+  const syOpen = sy1.moves.find(x => x && x.id === openA.id);
+  ok('NEGATIVE: on sync a plain Supervisor\'s void of an opening movement and void edit on it are dropped',
+    sy1.status === 200 && (!syOpen || !syOpen.voided) && !sy1.edits[`WF::hsp_inv_moves::${openA.id}`] && rowOf('hsp_inv_moves', openA.id).rowVoided === 0,
+    { status: sy1.status, syOpen, edit: sy1.edits[`WF::hsp_inv_moves::${openA.id}`] });
+
+  // ---- A row's own bucket tag is bookkeeping (all industries): stored rows written without it ----
+  putRowT('hsp_inv_moves', 'MOV-LAU-GRN-TAG1', grn('MOV-LAU-GRN-TAG1'));
+  putRowT('hsp_inv_moves', 'MOV-LAU-GRN-TAG2', grn('MOV-LAU-GRN-TAG2'));
+  putRowT('hsp_inv_moves', 'MOV-LAU-GRN-TAG3', grn('MOV-LAU-GRN-TAG3'));
+  putRowT('hsp_menu', 'MNU-LAU-TAG1', { sku: 'LAU-TAG1', company: 'La Una', item: 'Tag Test', category: 'Bar', stock_mode: 'non_stock', price_ttc: 5 });
+  const seen = (bucket, id, over = {}) => Object.assign({ _customBucket: bucket, voided: false, updated_at: nowT }, rowOf(bucket, id).obj, over);
+  const tagRaw = rowOf('hsp_inv_moves', 'MOV-LAU-GRN-TAG1').raw;
+  const t1 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [seen('hsp_inv_moves', 'MOV-LAU-GRN-TAG1'), seen('hsp_inv_moves', 'MOV-LAU-GRN-TAG2')], hsp_menu: [seen('hsp_menu', 'MNU-LAU-TAG1')] } });
+  const t1e = await post(ENTRY, { industryCustomRows: { hsp_inv_moves: [seen('hsp_inv_moves', 'MOV-LAU-GRN-TAG1')], hsp_menu: [seen('hsp_menu', 'MNU-LAU-TAG1')] } });
+  ok('a seat that cannot edit rows saves its copy of rows stored without the bucket tag (200, nothing rewritten)',
+    t1.status === 200 && t1e.status === 200 && rowOf('hsp_inv_moves', 'MOV-LAU-GRN-TAG1').raw === tagRaw && !('_customBucket' in rowOf('hsp_menu', 'MNU-LAU-TAG1').obj), { t1, t1e });
+  const t2 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [seen('hsp_inv_moves', 'MOV-LAU-GRN-TAG1', { _customBucket: 'hsp_menu' })] } });
+  const t3 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [seen('hsp_inv_moves', 'MOV-LAU-GRN-TAG1', { supplier: 'Someone Else' })] } });
+  const t4 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [seen('hsp_inv_moves', 'MOV-LAU-GRN-TAG1', { _customBucket: ['hsp_inv_moves'] })] } });
+  ok('NEGATIVE: another bucket\'s name in the tag, a list in the tag, or a real field change beside the tag is still an edit (403, row untouched)',
+    [t2, t3, t4].every(x => x.status === 403) && rowOf('hsp_inv_moves', 'MOV-LAU-GRN-TAG1').raw === tagRaw, { t2, t3, t4 });
+  const t5 = await post(PSUP, { industryCustomRows: { hsp_inv_moves: [seen('hsp_inv_moves', 'MOV-LAU-GRN-TAG2', { voided: true, void_reason: 'Entered twice', rev: 2 })] } });
+  const tag2 = rowOf('hsp_inv_moves', 'MOV-LAU-GRN-TAG2');
+  ok('a void-only seat voids a row stored without the tag (the void is kept, the row\'s figures stay as stored)',
+    t5.status === 200 && tag2.rowVoided === 1 && tag2.obj.supplier === 'Cellar Imports' && tag2.obj.lines[0].qty === 6, { t5, tag2 });
+  const sy2 = await syncAs(PSUP, { industryCustomRows: { hsp_inv_moves: [seen('hsp_inv_moves', 'MOV-LAU-GRN-TAG3', { voided: true, void_reason: 'Entered twice', rev: 2 })] } });
+  const syTag3 = sy2.moves.find(x => x && x.id === 'MOV-LAU-GRN-TAG3');
+  ok('on sync the same void of a row stored without the tag is kept instead of being dropped unseen',
+    sy2.status === 200 && Boolean(syTag3 && syTag3.voided) && syTag3.supplier === 'Cellar Imports', { status: sy2.status, syTag3 });
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
