@@ -12933,6 +12933,38 @@ def _is_git_ancestor(repo: Path, anc: str, desc: str) -> bool:
     return _run(["merge-base", "--is-ancestor", anc, desc], repo, check=False).returncode == 0
 
 
+_DATA_LANE_LABELS = {"mfg": "Manufacturing", "hsp": "Hospitality", "trd": "Trading", "re": "Real Estate",
+                     "hld": "Holding", "ins": "Insurance"}
+
+
+def _is_data_lane_entry(entry: dict) -> bool:
+    """A shipped entry release_data_only.py wrote for a data top-up that ran its lane's checks only."""
+    return isinstance(entry, dict) and isinstance(entry.get("dataLane"), dict)
+
+
+def _data_lane_label(entry: dict) -> str:
+    lane = str((entry.get("dataLane") or {}).get("lane") or "")
+    return f"data top-up ({_DATA_LANE_LABELS.get(lane, 'sibling industries')})"
+
+
+def _sweep_failure_notice(pin_entries: list[dict], culprit: dict | None, failed_gate: str) -> tuple[str, str]:
+    """(revert command, note) of a failed post-deploy sweep. A data top-up that went out in a data lane
+    (release_data_only.py, Release Lanes Phase 7) is never rolled back through the code line: its rows are in D1 and
+    R2, not only in git. When the releases blamed are data top-ups only, no command is offered and the note says
+    what puts it right: the corrected data (or check) released through the code line, whose full run clears the
+    freeze (done(), Phase 4 rule 1); the data lanes stay closed while the sweep stands failed."""
+    culprit_ids = {str(x) for x in ((culprit or {}).get("entryIds") or ())}
+    blamed = [ge for ge in pin_entries if ge["id"] in culprit_ids] if culprit_ids else list(pin_entries)
+    if blamed and all(_is_data_lane_entry(ge) for ge in blamed):
+        return "", (f"{_data_lane_label(blamed[0])} at {failed_gate}: no automatic rollback; correct the data or the "
+                    "check and release it through the code line (a full release clears the freeze)")
+    if culprit and culprit.get("entryIds"):
+        return (f"python build/release_batch.py revert-culprit --entry {culprit['entryIds'][0]} --solo",
+                f"culprit v{culprit['version'] or '?'} at {failed_gate}")
+    return ("python build/release_batch.py revert-culprit --from-failed-sweep --solo",
+            f"culprit v{culprit['version'] or '?'} at {failed_gate}" if culprit else f"post-deploy sweep failed at {failed_gate}")
+
+
 def _culprit_single_gate_unit(failed_gate: str, fallback_unit: dict, wt_site: Path, wt_app: Path) -> dict:
     """Build a single-check unit for chronological culprit isolation inside `post_sweep`."""
     fk = str(fallback_unit.get("key") or "")
@@ -13355,15 +13387,7 @@ def post_sweep(
                     settled = True
                     return _ret("BUSY", f"post-deploy culprit isolation yielded to {probe_yield}; left pending.",
                                 sha=pin_site, count=len(pin_entries))
-                if culprit and culprit.get("entryIds"):
-                    revert_cmd = f"python build/release_batch.py revert-culprit --entry {culprit['entryIds'][0]} --solo"
-                else:
-                    revert_cmd = "python build/release_batch.py revert-culprit --from-failed-sweep --solo"
-                note_msg = (
-                    f"culprit v{culprit['version'] or '?'} at {fg}"
-                    if culprit
-                    else f"post-deploy sweep failed at {fg}"
-                )
+                revert_cmd, note_msg = _sweep_failure_notice(pin_entries, culprit, fg)
                 fail_payload = {
                     "state": "failed",
                     "at": RL._iso(RL._now()),
@@ -13552,6 +13576,11 @@ def revert_culprit(
             targets = failed
     if not targets:
         raise BatchError("no matching failed sweep culprit entry found to revert")
+    code_targets = [t for t in targets if not _is_data_lane_entry(t)]
+    if not code_targets:
+        raise BatchError("a data top-up is never rolled back through the code line (its rows are in D1 and R2, not "
+                         "only in git): put it right with a new top-up")
+    targets = code_targets
 
     failed_gate = ""
     culprit_ver = ""

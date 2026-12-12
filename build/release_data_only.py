@@ -36,11 +36,34 @@ session holds it unless `--wait-lock [SECONDS]` is passed, which polls every 12s
 `wait-lock` first to claim the lock before live writes), and `pages` refuses a HEAD that does not contain origin/main
 (rebase the release commit first). `check` is read-only and can be run at any time. `status` prints what is live
 against what is on disk.
+
+Data lanes (Release Lanes Phase 7, 2026-12-12; `ISABI_DATA_LANES`, `lanes` stage prints all of it, read-only)
+  * A top-up of ONE sibling industry (Hospitality, Trading, Real Estate, Holding or Insurance) rides this script too:
+    the release commit then also names the new `seed_industries.json`, and app/index.html loads
+    `seed_manifest.js?v=<ver>&d=<coreHash>&i=<industriesHash>`. Which industry changed is read from the seed itself,
+    table by table and row by row, against the industries seed that is live; anything that cannot be given to one
+    industry (two industries, the cutoff date, a row with no owner) is refused as before and goes the code line.
+  * A lane runs its own checks only: the desktop suite walking that industry (and Holding, whose group screens read
+    every sibling), the seed release gates and the release gates the gate manifest gives that industry by name. Its
+    pass is kept per lane and does not depend on the other lanes' data or on a release commit landing on main, so a
+    WTC top-up and a resort top-up are checked independently. They still deploy one at a time, under the lock.
+  * A release that ran its lane's checks only owes the post-deploy full sweep and counts toward the debt cap like a
+    narrow code release (release_batch.py, 4 unswept releases or 6 h): `commit` gives no lane while the cap is
+    reached, a sweep has failed or the release line cannot be read, and `upload`, `r2` and `pages` each stop then
+    too. The debt goes on the line right before the first live write (the D1 rows and the R2 seed keys are read by
+    the live Functions before the site is deployed) and is never taken back. The sweep tests isabi-app's commit, so
+    that commit must sit on isabi-app's main, add only top-up data files and carry a manifest that names the seeds
+    (commit the top-up in isabi-app before `commit` here). A failed sweep never stages an automatic rollback of
+    data: the corrected data goes the code line, whose full run clears the freeze.
+  * `ISABI_DATA_LANES`: `off` = this script exactly as before; `siblings` (default) = the five sibling lanes;
+    `on` = those plus the Manufacturing lane (desktop suite without the sibling walks; it then owes the sweep too);
+    or a list of lanes (`hsp,trd`). One unknown word = off.
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import datetime as dt
 import hashlib
 import inspect
@@ -49,6 +72,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -67,12 +91,13 @@ ISABI_APP = ISABI.parent / "isabi-app"
 WORKTREES = ISABI.parent / "_wt"
 LIVE_MANIFEST_URL = "https://isabisystems.com/app/js/seed_manifest.js"
 MANIFEST_RE = re.compile(r"__MFG_SEED_MANIFEST=(\{.*\});")
-INDEX_MANIFEST_RE = re.compile(rb"(js/seed_manifest\.js\?v=[0-9][0-9.]*)(?:&amp;d=[0-9a-f]+)?")
+INDEX_MANIFEST_RE = re.compile(rb"(js/seed_manifest\.js\?v=[0-9][0-9.]*)(?:&amp;d=[0-9a-f]+)?(?:&amp;i=[0-9a-f]+)?")
 STMT_RE = re.compile(r"^\s*(INSERT OR REPLACE INTO|INSERT INTO|DELETE FROM)\s+\"?([A-Za-z0-9_]+)\"?", re.I)
 # store document, sign-in sessions, seats and PINs, plus the Edge runtime tables (export_d1_seed.EDGE_RUNTIME_TABLES):
 # remote override requests, the override audit trail, geo audit / gate suggestion logs and per-seat saved views
 EDGE_OWNED = {"edge_kv_store", "auth_sessions", "users", "override_requests", "saved_views", "override_audit", "geo_audit_log", "geo_gate_suggestions", "push_subscriptions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit", "statutory_filing_seals", "client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments", "client_payment_events", "client_retainer_schedules", "billing_bridge_tickets", "client_workbooks", "client_user_totp", "client_user_passkeys", "client_auth_challenges", "client_aggregator_mappings", "client_aggregator_statements", "client_aggregator_claims"}
 NO_RELEASE_LOCK = False  # set from --no-release-lock in main()
+RELEASE_HOLDER = ""      # set from --holder in main(): who a sweep debt entry names
 DEFAULT_WAIT_LOCK_S = 540
 DEFAULT_POLL_LOCK_S = 12
 GATE_TIMEOUT_S = 600
@@ -335,6 +360,893 @@ def _expected_suite_stamp(core_h: str, recs_h: str) -> dict:
     }
 
 
+# ------------------------------------------------------------------------------------------- data lanes (Phase 7)
+# See the module docstring. Everything here fails closed to the release as it was before the lanes: a change that
+# cannot be given to one lane is not carried, and a lane that may not run narrow runs everything (Manufacturing) or
+# is refused (a sibling industry, whose full check is the code line).
+DATA_LANES_ENV = "ISABI_DATA_LANES"
+SIBLING_LANES = ("hsp", "trd", "re", "hld", "ins")
+DATA_LANES = ("mfg",) + SIBLING_LANES          # in the gate filter's own order (build/_gate_scope.mjs)
+DATA_LANES_DEFAULT = "siblings"
+LANE_LABELS = {"mfg": "Manufacturing", "hsp": "Hospitality", "trd": "Trading", "re": "Real Estate",
+               "hld": "Holding", "ins": "Insurance"}
+# Who owns a row of js/seed_industries.json: its table's prefix, or for the shared spine.* tables the row's id.
+_TABLE_LANE = (("hospitality.", "hsp"), ("trading.", "trd"), ("realestate.", "re"), ("holding.", "hld"),
+               ("insurance.", "ins"))
+_SPINE_ID_LANE = (("dv-hsp-", "hsp"), ("dv-trd-", "trd"), ("dv-re-", "re"), ("dv-hld-", "hld"), ("dv-ins-", "ins"))
+# Walked with the lane: Holding's group screens (consolidation, intercompany, treasury) read every sibling's rows.
+LANE_READERS = {"hsp": ("hld",), "trd": ("hld",), "re": ("hld",), "ins": ("hld",)}
+LANE_TRAILER = "Data-Lane"
+_LANE_TRAILER_RE = re.compile(r"^Data-Lane: (mfg|hsp|trd|re|hld|ins) (narrowed|unchecked)\s*$", re.M)
+_GATE_FILTER_ENV = ("ISABI_GATE_INDUSTRIES", "ISABI_GATE_VIEWS")
+# Sweep debt cap: the same numbers and switches as release_batch.py (owner decision D2, 2026-12-08).
+POST_SWEEP_MAX_RELEASES = 4
+POST_SWEEP_MAX_AGE_S = 21600
+POST_SWEEP_MAX_RELEASES_ENV = "ISABI_POST_SWEEP_MAX_RELEASES"
+POST_SWEEP_MAX_AGE_ENV = "ISABI_POST_SWEEP_MAX_AGE_S"
+BATCH_LOG_ENV = "ISABI_RELEASE_BATCH_LOG"
+# Files a top-up writes in isabi-app: data, not code, so a lane's pass does not depend on their committed copies
+# (the lane's own data is hashed from disk instead, _expected_lane_stamp).
+_APP_DATA_PATHS = frozenset({
+    "js/seed_core.json", "js/seed_records.json", "js/seed_industries.json", "js/seed_manifest.js",
+    "js/seed_demo_core.json", "js/seed_demo_records.json", "js/seed_demo_industries.json",
+    "data/mfg.db", "data/mfg_snapshot.json", "data/industry_legacy_id_map.json",
+})
+_SITE_DATA_PATHS = frozenset({"app/js/seed_manifest.js", "app/index.html"})
+
+
+def data_lanes_setting(env: dict | None = None) -> frozenset:
+    """The lanes that may run their own checks only (ISABI_DATA_LANES). Empty = the release as before the lanes."""
+    raw = str((env if env is not None else os.environ).get(DATA_LANES_ENV) or "").strip().lower() or DATA_LANES_DEFAULT
+    if raw in ("off", "0", "false", "no"):
+        return frozenset()
+    if raw in ("on", "1", "true", "yes", "all"):
+        return frozenset(DATA_LANES)
+    out: set[str] = set()
+    for tok in re.split(r"[\s,]+", raw):
+        if not tok:
+            continue
+        if tok == "siblings":
+            out.update(SIBLING_LANES)
+        elif tok in DATA_LANES:
+            out.add(tok)
+        else:
+            return frozenset()  # one unknown word: off
+    return frozenset(out)
+
+
+def lane_industries(lane: str) -> list[str]:
+    """The industries a lane's suite walks: its own, and the ones that read its rows."""
+    want = {lane, *LANE_READERS.get(lane, ())}
+    return [i for i in DATA_LANES if i in want]
+
+
+def _unpack_industries(raw: bytes) -> dict:
+    """js/seed_industries.json unpacked: rows as dicts per table, the legacy id map with its targets spelled out, and
+    every other top-level value (the cutoff date) as it is. Raises on a shape it does not know."""
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("tables"), dict):
+        raise ValueError("no tables")
+    pool = doc.get("_s") or []
+    tables: dict[str, list[dict]] = {}
+    extras: dict[str, dict] = {}
+    for name, tbl in doc["tables"].items():
+        cols, sc = tbl.get("c") or [], tbl.get("sc") or []
+        if any(k not in ("c", "sc", "r") for k in tbl):  # a table flag this reader does not know (export_d1_seed reads some)
+            extras[str(name)] = {k: v for k, v in tbl.items() if k not in ("c", "sc", "r")}
+        rows = []
+        for r in tbl.get("r") or []:
+            obj = {}
+            for i, v in enumerate(r):
+                if v is None or i >= len(cols):
+                    continue
+                if i < len(sc) and sc[i] and type(v) is int:
+                    v = pool[v]
+                obj[cols[i]] = v
+            rows.append(obj)
+        tables[str(name)] = rows
+    leg = doc.get("legacy_id_map")
+    if leg is not None and not isinstance(leg, dict):
+        raise ValueError("legacy_id_map is not an object")
+    legacy = None if leg is None else {str(k): (pool[v] if type(v) is int else v) for k, v in leg.items()}
+    other = {k: v for k, v in doc.items() if k not in ("generated_at", "_s", "tables", "legacy_id_map")}
+    return {"tables": tables, "legacy": legacy, "other": other, "extras": extras}
+
+
+def _canon(value) -> str:
+    """A value as text that tells 1 from true and from 1.0 (plain equality does not)."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def _row_lane(table: str, row: dict) -> str:
+    for pref, lane in _TABLE_LANE:
+        if table.startswith(pref):
+            return lane
+    if table.startswith("spine."):
+        rid = str(row.get("id") or "")
+        for pref, lane in _SPINE_ID_LANE:
+            if rid.startswith(pref):
+                return lane
+    return ""
+
+
+def _company_lane_map() -> dict[str, str]:
+    """Company -> lane as the gate filter knows them (COMPANY_TO_INDUSTRY of HEAD:build/_gate_scope.mjs, the copy
+    the gates themselves read). {} when it cannot be read: no company is known then, so nothing is carried."""
+    res = git(["cat-file", "blob", "HEAD:build/_gate_scope.mjs"], check=False)
+    m = re.search(r"COMPANY_TO_INDUSTRY\s*=\s*Object\.freeze\(\{(.*?)\}\)", res.stdout or "", re.S) if res.returncode == 0 else None
+    out: dict[str, str] = {}
+    for k1, k2, k3, lane in re.findall(r"""(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_]+))\s*:\s*'([a-z]+)'""", m.group(1) if m else ""):
+        if lane in DATA_LANES:
+            out[(k1 or k2 or k3).strip().lower()] = lane
+    return out
+
+
+def _company_lane(name, cmap: dict) -> str:
+    norm = re.sub(r"\s+", " ", str(name).strip().lower()).rstrip(".")
+    for cand in (norm, norm.replace(" ", ""), norm.replace(" ", "_"), norm.replace(" ", "-")):
+        if cand in cmap:
+            return cmap[cand]
+    return ""
+
+
+def industries_seed_footprint(before: bytes, after: bytes, cmap: dict | None = None) -> dict:
+    """Which industries a new js/seed_industries.json changes against the one before it.
+    {industries: [lanes] | "all", companies: [names] | "all", tables: {name: {added, removed, changed}}, why}.
+    A changed row counts for the industry that owns its table (or, in the shared spine.* tables, its id), for the
+    industry of its `company`, and for the industry of its `counterparty` when that is one of the group's own
+    companies: Holding's sister legs are a resort's rows against WTC, and that resort's screens read them.
+    "all" whenever the change cannot be proven to stay inside named industries."""
+    def unproven(why: str) -> dict:
+        return {"industries": "all", "companies": "all", "tables": {}, "why": why}
+
+    try:
+        b, a = _unpack_industries(before), _unpack_industries(after)
+    except Exception as exc:  # noqa: BLE001 - any shape this reader does not know is not provable
+        return unproven(f"the industries seed cannot be read ({type(exc).__name__})")
+    cmap = _company_lane_map() if cmap is None else cmap
+    if _canon(b["other"]) != _canon(a["other"]):
+        keys = sorted(k for k in set(b["other"]) | set(a["other"]) if _canon(b["other"].get(k)) != _canon(a["other"].get(k)))
+        return unproven(f"{', '.join(keys)} changed (every sibling industry reads it)")
+    if _canon(b["extras"]) != _canon(a["extras"]):
+        return unproven("a table flag changed (" + ", ".join(sorted(set(b["extras"]) | set(a["extras"]))) + ")")
+    id_lanes: dict[str, set[str]] = {}
+    for src in (b, a):
+        for tname, rows in src["tables"].items():
+            for r in rows:
+                if r.get("id") is not None:
+                    owners = id_lanes.setdefault(str(r["id"]), set())
+                    owners.add(_row_lane(tname, r))
+                    if isinstance(r.get("company"), str) and r["company"].strip():
+                        owners.add(_company_lane(r["company"], cmap))  # "" (unknown) makes the id unprovable
+    lanes: set[str] = set()
+    companies: set[str] = set()
+    co_all = False
+    tables: dict[str, dict] = {}
+
+    def keyed(rows: list[dict]) -> dict | None:
+        out: dict[str, tuple[dict, str]] = {}
+        for r in rows:
+            rid = r.get("id")
+            if rid is None or str(rid) in out:
+                return None
+            out[str(rid)] = (r, _canon(r))
+        return out
+
+    for tname in sorted(set(b["tables"]) | set(a["tables"])):
+        rb, ra = b["tables"].get(tname, []), a["tables"].get(tname, [])
+        if [_canon(r) for r in rb] == [_canon(r) for r in ra]:
+            continue
+        kb, ka = keyed(rb), keyed(ra)
+        if kb is None or ka is None:
+            return unproven(f"{tname}: rows without an id of their own")
+        ids = [i for i in sorted(set(kb) | set(ka)) if (kb.get(i) or (None, None))[1] != (ka.get(i) or (None, None))[1]]
+        counts = {"added": sum(1 for i in ids if i not in kb), "removed": sum(1 for i in ids if i not in ka),
+                  "changed": sum(1 for i in ids if i in kb and i in ka)}
+        if not ids:  # the same rows in another order: every row of the table moved
+            ids, counts["reordered"] = sorted(ka), len(ka)
+        for rid in ids:
+            for pair in (kb.get(rid), ka.get(rid)):
+                if pair is None:
+                    continue
+                row = pair[0]
+                lane = _row_lane(tname, row)
+                if not lane:
+                    return unproven(f"{tname} row {rid}: no single industry owns it")
+                lanes.add(lane)
+                co = row.get("company")
+                if co is None or (isinstance(co, str) and not co.strip()):
+                    co_all = True
+                else:
+                    co_lane = _company_lane(co, cmap) if isinstance(co, str) else ""
+                    if not co_lane:
+                        return unproven(f"{tname} row {rid}: company {co!r} is not one the gate filter knows")
+                    lanes.add(co_lane)
+                    companies.add(co.strip())
+                cp = row.get("counterparty")
+                if isinstance(cp, str) and _company_lane(cp, cmap):
+                    lanes.add(_company_lane(cp, cmap))
+        tables[tname] = counts
+    if b["legacy"] != a["legacy"]:
+        if b["legacy"] is None or a["legacy"] is None:
+            return unproven("the legacy id map was added or retired")
+        moved = [k for k in sorted(set(b["legacy"]) | set(a["legacy"])) if b["legacy"].get(k) != a["legacy"].get(k)]
+        for k in moved:
+            hit: set[str] = set()
+            for target in (b["legacy"].get(k), a["legacy"].get(k)):
+                if target is not None:
+                    hit |= id_lanes.get(str(target), {""})
+            if not hit or "" in hit:
+                return unproven(f"legacy id {k}: its row is not in one industry")
+            lanes |= hit
+        tables["legacy_id_map"] = {"changed": len(moved)}
+    return {
+        "industries": [i for i in DATA_LANES if i in lanes],
+        "companies": "all" if (co_all or not companies) else sorted(companies),
+        "tables": tables,
+        "why": "" if lanes else "the file differs but no row does",
+    }
+
+
+def _live_industries_seed(want_h: str) -> bytes | None:
+    """The industries seed that is live (the one HEAD's manifest names), read from isabi-app's history. None when no
+    commit holds it: the change cannot be measured then."""
+    if not want_h or not (ISABI_APP / ".git").exists():
+        return None
+    revs = ["refs/remotes/origin/main", "HEAD"]
+    for tip in list(revs):
+        log = git(["log", "-n", "40", "--format=%H", tip, "--", "js/seed_industries.json"], cwd=ISABI_APP, check=False)
+        if log.returncode == 0:
+            revs += [ln.strip() for ln in (log.stdout or "").splitlines() if ln.strip()]
+    seen: set[str] = set()
+    for rev in revs:
+        if rev in seen:
+            continue
+        seen.add(rev)
+        blob = git(["cat-file", "blob", f"{rev}:js/seed_industries.json"], cwd=ISABI_APP, text=False, check=False)
+        if blob.returncode == 0 and blob.stdout and sha10(blob.stdout) == want_h:
+            return blob.stdout
+    return None
+
+
+def data_footprint(hm: dict | None = None) -> dict:
+    """What the seeds on disk in isabi-app change against the manifest at HEAD (what is live):
+    {mfg, siblingsChanged, siblings: [lanes] | "all", companies, tables, why, industriesHash}."""
+    hm = hm if hm is not None else head_manifest()
+    ind_p = _seed_file("industries")
+    ind_h = _file_sha10(ind_p)
+    live_ind = str(hm.get("industriesHash") or "")
+    fp = {
+        "mfg": hm.get("coreHash") != _file_sha10(_seed_file("core")) or hm.get("recordsHash") != _file_sha10(_seed_file("records")),
+        "siblingsChanged": bool(live_ind) and bool(ind_h) and ind_h != live_ind,
+        "siblings": [], "companies": "all", "tables": {}, "why": "", "industriesHash": ind_h,
+    }
+    if fp["siblingsChanged"]:
+        base = _live_industries_seed(live_ind)
+        if base is None:
+            fp["siblings"] = "all"
+            fp["why"] = f"the live industries seed ({live_ind}) is not in isabi-app's history, so the change cannot be measured"
+        else:
+            d = industries_seed_footprint(base, ind_p.read_bytes())
+            fp.update(siblings=d["industries"], companies=d["companies"], tables=d["tables"], why=d["why"])
+    return fp
+
+
+def _sweep_limits() -> tuple[int, int]:
+    def _pos_int(env_name: str, default: int) -> int:
+        raw = (os.environ.get(env_name) or "").strip()
+        if not raw:
+            return default
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return default
+    return _pos_int(POST_SWEEP_MAX_RELEASES_ENV, POST_SWEEP_MAX_RELEASES), _pos_int(POST_SWEEP_MAX_AGE_ENV, POST_SWEEP_MAX_AGE_S)
+
+
+def sweep_debt(line: list[dict], *, now: dt.datetime | None = None) -> dict:
+    """The post-deploy sweep debt on the release line: a copy of release_batch._sweep_debt_status (this script never
+    imports the release line's code; verify_release_data_only.py holds the two equal).
+    {frozen, unsweptReleases, oldestAgeS, forceFull, reason}."""
+    L = lock_mod()
+    cur_now = now or L._now()
+    max_rel, max_age = _sweep_limits()
+    failed_gate = ""
+    frozen = False
+    rel_keys: set[tuple] = set()
+    oldest: float | None = None
+    for e in line or ():
+        if not isinstance(e, dict) or e.get("state") != "shipped" or e.get("stopwatchClaim"):
+            continue
+        ps = e.get("postDeploySweep")
+        if not isinstance(ps, dict):
+            continue
+        st_s = str(ps.get("state") or "")
+        if st_s == "failed":
+            if not frozen:
+                failed_gate = str(ps.get("failedGate") or "post-sweep")
+            frozen = True
+        elif st_s in ("pending", "running"):
+            site_sha, app_sha = str(ps.get("siteSha") or ps.get("sha") or ""), str(ps.get("appSha") or "")
+            ver = str(ps.get("version") or e.get("shippedVersion") or "")
+            rel_keys.add(("sha", site_sha, app_sha) if (site_sha or app_sha) else ("ver", ver) if ver else ("id", str(e.get("id") or "")))
+            at_dt = L._parse_iso(str(ps.get("queuedAt") or e.get("shippedAt") or ""))
+            if at_dt is not None:
+                age = max(0.0, (cur_now - at_dt).total_seconds())
+                oldest = age if oldest is None or age > oldest else oldest
+    n = len(rel_keys)
+    age_over = oldest is not None and oldest >= float(max_age)
+    count_over = n >= max_rel
+    reason = ""
+    if frozen:
+        reason = f"a post-deploy sweep FAILED ({failed_gate}): narrow releases are frozen until it is repaired"
+    elif count_over:
+        reason = f"the post-sweep debt cap is reached ({n}/{max_rel} unswept narrow releases)"
+    elif age_over:
+        reason = f"the post-sweep age cap is reached ({int((oldest or 0.0) // 60)}m >= {max_age // 60}m)"
+    return {"frozen": frozen, "unsweptReleases": n, "oldestAgeS": round(oldest, 1) if oldest is not None else None,
+            "forceFull": frozen or count_over or age_over, "reason": reason}
+
+
+def read_release_line() -> list[dict] | None:
+    """Every entry of the release line (the Cloudflare release room), or None when it cannot be read: no room on
+    this checkout (a local remote), the network, a reply this script does not know."""
+    try:
+        L = lock_mod()
+        if L._release_backend(ISABI) != "cloudflare":
+            return None
+        res = L._cf_request("GET", "/queue")
+    except (Exception, SystemExit):  # noqa: BLE001 - unreadable is an answer here, never a crash
+        return None
+    raw = res.get("entries") if isinstance(res, dict) else None
+    if not isinstance(raw, list):
+        return None
+    return [item["entry"] for item in raw if isinstance(item, dict) and isinstance(item.get("entry"), dict)]
+
+
+def narrow_allowed() -> tuple[bool, str]:
+    """May a release that ran its lane's checks only go out now? No while the sweep debt is at its cap, a sweep has
+    failed, or the line cannot be read (the debt is unknown then)."""
+    line = read_release_line()
+    if line is None:
+        return False, "the release line cannot be read, so the sweep debt is unknown"
+    debt = sweep_debt(line)
+    return (not debt["forceFull"]), str(debt["reason"])
+
+
+def _committed_json(rel: str) -> dict:
+    res = git(["cat-file", "blob", f"HEAD:{rel}"], check=False)
+    try:
+        doc = json.loads(res.stdout) if (res.returncode == 0 and res.stdout) else {}
+    except ValueError:
+        doc = {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _committed_gate_list(name: str) -> tuple[tuple[str, str, str], ...]:
+    """A top-level list of (repo, script, interpreter) in HEAD:build/sync_app.py, read as text (AST); () when it
+    is not there or not a plain literal."""
+    res = git(["cat-file", "blob", "HEAD:build/sync_app.py"], check=False)
+    if res.returncode != 0 or not res.stdout:
+        return ()
+    try:
+        tree = ast.parse(res.stdout)
+    except SyntaxError:
+        return ()
+    for node in tree.body:
+        names: list[str] = []
+        val_node = None
+        if isinstance(node, ast.Assign):
+            names, val_node = [t.id for t in node.targets if isinstance(t, ast.Name)], node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names, val_node = [node.target.id], node.value
+        if val_node is None or name not in names:
+            continue
+        try:
+            val = ast.literal_eval(val_node)
+        except (ValueError, TypeError, SyntaxError):
+            continue
+        if isinstance(val, (list, tuple)) and val and all(
+            isinstance(x, (list, tuple)) and len(x) == 3 and all(isinstance(y, str) for y in x) for x in val
+        ):
+            return tuple((x[0], x[1], x[2]) for x in val)
+    return ()
+
+
+def lane_gates(lane: str) -> tuple[tuple[str, str, str], ...]:
+    """The checks a lane runs after its suite: every seed release gate the gate manifest does not give to other
+    industries only, then (sibling lanes) the release gates the manifest gives by name to an industry the lane
+    walks. A gate the manifest does not list covers every industry."""
+    gates_doc = _committed_json("build/gate_manifest.json").get("gates")
+    gates_doc = gates_doc if isinstance(gates_doc, dict) else {}
+
+    def covers(repo: str, rel: str):
+        entry = gates_doc.get(f"{repo}/{rel}")
+        c = entry.get("covers") if isinstance(entry, dict) else "all"
+        return c if isinstance(c, list) else "all"
+
+    walk = set(lane_industries(lane))
+    out = [g for g in seed_release_gates() if covers(g[0], g[1]) == "all" or walk & set(covers(g[0], g[1]))]
+    if lane != "mfg":
+        seen = {(g[0], g[1]) for g in out}
+        for g in _committed_gate_list("RELEASE_GATES"):
+            c = covers(g[0], g[1])
+            if c != "all" and walk & set(c) and (g[0], g[1]) not in seen:
+                out.append(g)
+                seen.add((g[0], g[1]))
+    return tuple(out)
+
+
+def plan_data_release(hm: dict | None = None, *, setting: frozenset | None = None) -> dict:
+    """Which lane the seeds on disk go out in, and how they are checked.
+    {on, lane, narrow, carry, industries, walk, companies, gates, industriesHash, note}:
+      lane   "" (the release as before the lanes), "mfg" or one sibling lane
+      narrow the lane runs its own checks only, and the release then owes the sweep
+      carry  the release commit also names the new industries seed
+      note   why a change that is there is not carried, or why a lane runs everything."""
+    setting = data_lanes_setting() if setting is None else setting
+    plan = {"on": bool(setting), "lane": "", "narrow": False, "carry": False, "industries": [], "walk": [],
+            "companies": "all", "gates": (), "industriesHash": "", "note": ""}
+    if not setting:
+        return plan
+    fp = data_footprint(hm)
+    plan["industriesHash"] = fp["industriesHash"]
+    sib = fp["siblings"]
+    if fp["mfg"] and not fp["siblingsChanged"]:
+        plan.update(lane="mfg", industries=["mfg"])
+        if "mfg" in setting:
+            ok, why = narrow_allowed()
+            if ok:
+                plan.update(narrow=True, walk=lane_industries("mfg"), gates=lane_gates("mfg"))
+            else:
+                plan["note"] = f"the Manufacturing lane runs every check: {why}"
+        return plan
+    if not fp["siblingsChanged"]:
+        return plan
+    if fp["mfg"]:
+        plan["note"] = ("the sibling-industry seed changed together with the Manufacturing seeds: one lane at a time "
+                        "(release the Manufacturing top-up, then the sibling top-up)")
+    elif sib == "all" or not sib:
+        plan["note"] = f"the sibling-industry change cannot be given to one industry: {fp['why'] or 'unknown rows'}"
+    elif len(sib) > 1:
+        plan["note"] = ("the sibling-industry change touches " + ", ".join(LANE_LABELS[s] for s in sib)
+                        + ": more than one industry goes the code line")
+    elif sib[0] not in setting:
+        plan["note"] = f"the {LANE_LABELS[sib[0]]} lane is switched off ({DATA_LANES_ENV})"
+    else:
+        ok, why = narrow_allowed()
+        if not ok:
+            plan["note"] = f"the {LANE_LABELS[sib[0]]} lane is closed for now: {why}"
+        else:
+            plan.update(lane=sib[0], narrow=True, carry=True, industries=[sib[0]], walk=lane_industries(sib[0]),
+                        companies=fp["companies"], gates=lane_gates(sib[0]))
+    return plan
+
+
+def _tree_key(repo: Path, sha: str, skip: frozenset, prefix: str = "") -> str:
+    """A commit's files (mode, blob, path), without the paths in `skip`, as one short hash."""
+    out = git(["ls-tree", "-r", sha, *(["--", prefix] if prefix else [])], cwd=repo).stdout
+    keep = [ln for ln in out.splitlines() if ln.split("\t", 1)[-1] not in skip]
+    return hashlib.sha256("\n".join(keep).encode("utf-8")).hexdigest()[:16]
+
+
+def _lane_stamp_path(lane: str) -> Path:
+    E, _ = mods()
+    return E.OUT_DIR / f"dataonly_lane_stamp_{lane}.json"
+
+
+def _expected_lane_stamp(plan: dict, core_h: str, recs_h: str, app_sha: str, site_sha: str) -> dict:
+    """What a lane's pass stands for: the lane's own data as it is on disk, the code both repos ship (every file but
+    the top-ups' data files and the release commit's two), and the checks. Not the other lanes' data and not the
+    commit ids, so a release landing in another lane keeps this pass."""
+    lane = str(plan["lane"])
+    if lane == "mfg":
+        data = {"coreHash": core_h, "recordsHash": recs_h,
+                "dbSha": _file_sha10(ISABI_APP / "data" / "mfg.db"),
+                "snapshotSha": _file_sha10(ISABI_APP / "data" / "mfg_snapshot.json"),
+                "demo": [_file_sha10(_seed_file(f"demo_{k}")) for k in ("core", "records", "industries")]}
+    else:
+        data = {"industriesHash": _file_sha10(_seed_file("industries")),
+                "legacyMapSha": _file_sha10(ISABI_APP / "data" / "industry_legacy_id_map.json")}
+    idx = INDEX_MANIFEST_RE.sub(rb"\1", git(["cat-file", "blob", f"{site_sha}:app/index.html"], text=False).stdout)
+    return {
+        "v": 1,
+        "lane": lane,
+        "walk": list(plan["walk"]),
+        "data": data,
+        "appCode": _tree_key(ISABI_APP, app_sha, _APP_DATA_PATHS),
+        "siteCode": _tree_key(ISABI, site_sha, _SITE_DATA_PATHS, "app") + ":" + sha10(idx),
+        "gates": [f"{r}:{p}" for r, p, _ in plan["gates"]],
+    }
+
+
+@contextlib.contextmanager
+def _suite_env(plan: dict | None):
+    """The gate filter for the suite and the gates: the lane's industries when it runs narrow; nothing inherited
+    while the lanes are on (a full run must walk everything to owe no sweep). Lanes off: the environment as it is."""
+    if not (plan and plan.get("on")):
+        yield
+        return
+    saved = {k: os.environ.get(k) for k in _GATE_FILTER_ENV}
+    try:
+        for k in _GATE_FILTER_ENV:
+            os.environ.pop(k, None)
+        if plan.get("narrow"):
+            os.environ["ISABI_GATE_INDUSTRIES"] = ",".join(plan["walk"])
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _lane_text(plan: dict) -> str:
+    return f"{LANE_LABELS.get(plan['lane'], plan['lane'])} data lane (walks {', '.join(plan['walk'])}; {len(plan['gates'])} gates)"
+
+
+def _full_stamp_passed() -> bool:
+    """Did the whole desktop suite and every seed gate pass, with no gate filter in force, for the seeds on disk and
+    the two commits as they are?"""
+    try:
+        expected = _expected_suite_stamp(sha10(_seed_file("core").read_bytes()), sha10(_seed_file("records").read_bytes()))
+        saved = json.loads(_suite_stamp_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return False
+    return (isinstance(saved, dict) and saved.get("passed") is True and saved.get("unfiltered") is True
+            and all(saved.get(k) == expected[k] for k in expected))
+
+
+_SEED_HASH_KEYS = ("coreHash", "recordsHash", "industriesHash")
+
+
+def _live_manifest_or_none() -> dict | None:
+    try:
+        lm = live_manifest()
+    except (Exception, SystemExit):  # noqa: BLE001 - offline, or a manifest that does not parse
+        return None
+    return lm if isinstance(lm, dict) else None
+
+
+def release_sweep_claim() -> dict | None:
+    """Does the release at HEAD owe the post-deploy sweep? {lane, mode, industries, carried} when a release commit that is
+    not live yet says it ran its lane's checks only (its Data-Lane trailer), or when HEAD names another industries
+    seed than the one that is live; None otherwise, and for a Manufacturing release that passed everything after
+    all (the full stamp). Measured against the live site, so a release commit that reached origin/main before it
+    was deployed is still seen; with the site unreadable, the unpushed release commits and the recent ones no
+    shipped entry on the line covers."""
+    hm = head_manifest()
+    live = _live_manifest_or_none()
+    shas = [ln.strip() for ln in (git(["log", "-n", "30", "--format=%H", "HEAD", "--", "app/js/seed_manifest.js"], check=False).stdout or "").splitlines() if ln.strip()]
+
+    def trailers(sha: str) -> list:
+        return _LANE_TRAILER_RE.findall(git(["show", "-s", "--format=%B", sha], check=False).stdout or "")
+
+    claims: list = []
+    if live is not None:
+        if all(str(hm.get(k) or "") == str(live.get(k) or "") for k in _SEED_HASH_KEYS):
+            return None  # what HEAD names is what is live
+        carried = str(hm.get("industriesHash") or "") != str(live.get("industriesHash") or "")
+        for sha in shas:
+            blob = git(["cat-file", "blob", f"{sha}:app/js/seed_manifest.js"], check=False)
+            m_at = MANIFEST_RE.search(blob.stdout or "") if blob.returncode == 0 else None
+            try:
+                man_at = json.loads(m_at.group(1)) if m_at else None
+            except ValueError:
+                man_at = None
+            if isinstance(man_at, dict) and all(str(man_at.get(k) or "") == str(live.get(k) or "") for k in _SEED_HASH_KEYS):
+                break  # this commit and everything before it is live
+            claims += trailers(sha)
+    else:
+        # What is live cannot be told. A release commit counts when it is not on origin/main yet, or when it is
+        # recent (a day) and no shipped entry on the release line covers it: a narrowed commit that was pushed but
+        # never deployed must not slip through under a later commit, while an old lane release, long live and
+        # swept, must not turn every later Manufacturing top-up into a release that owes the sweep.
+        orig = git(["cat-file", "blob", "refs/remotes/origin/main:app/js/seed_manifest.js"], check=False)
+        have_origin = orig.returncode == 0 and bool(MANIFEST_RE.search(orig.stdout or ""))
+        if have_origin:
+            carried = str(parse_manifest(orig.stdout).get("industriesHash") or "") != str(hm.get("industriesHash") or "")
+            out_log = git(["log", "--format=%H", "refs/remotes/origin/main..HEAD", "--", "app/js/seed_manifest.js"], check=False)
+            unpushed = set((out_log.stdout or "").split()) if out_log.returncode == 0 else set(shas)
+        else:
+            # No origin to measure against: did the newest release commit itself change the industries seed?
+            prev = git(["cat-file", "blob", f"{shas[1]}:app/js/seed_manifest.js"], check=False) if len(shas) > 1 else None
+            m_prev = MANIFEST_RE.search(prev.stdout or "") if (prev is not None and prev.returncode == 0) else None
+            try:
+                prev_ind = str(json.loads(m_prev.group(1)).get("industriesHash") or "") if m_prev else None
+            except ValueError:
+                prev_ind = None
+            carried = prev_ind is not None and prev_ind != str(hm.get("industriesHash") or "")
+            unpushed = set(shas[:1])
+        line = read_release_line()
+        covering = [str((e.get("site") or {}).get("sha") or "") for e in (line or ()) if isinstance(e, dict) and e.get("state") == "shipped"]
+        covering = [c for c in covering if re.fullmatch(r"[0-9a-f]{40}", c)]
+        day_ago = time.time() - 86400   # (by committer date: a backdated commit reads as old; a later full run covers it)
+        for sha in shas:
+            if sha not in unpushed:
+                ct = (git(["show", "-s", "--format=%ct", sha], check=False).stdout or "").strip()
+                if not ct.isdigit() or int(ct) < day_ago:
+                    continue
+                if any(git(["merge-base", "--is-ancestor", sha, c], check=False).returncode == 0 for c in covering):
+                    continue
+            claims += trailers(sha)
+    if not claims and not carried:
+        return None
+    lanes = [c[0] for c in claims]
+    if not carried and all(ln == "mfg" for ln in lanes) and _full_stamp_passed():
+        return None
+    lane = next((ln for ln in lanes if ln != "mfg"), lanes[0] if lanes else "")
+    return {"lane": lane, "mode": "unchecked" if any(c[1] == "unchecked" for c in claims) else "narrowed",
+            "industries": [i for i in DATA_LANES if i in set(lanes)], "carried": bool(carried)}
+
+
+_STAGE_STATE = {"upload": "Nothing was written", "r2": "The seeds were not uploaded (the D1 delta may be applied already)",
+                "pages": "Nothing was deployed (D1 and R2 may hold the new data already)"}
+
+
+def app_release_problems(want: dict) -> list[str]:
+    """Why the post-deploy sweep could not test this release at isabi-app's HEAD; [] when it can. The sweep (and the
+    code line's sync step after it) reads what isabi-app holds at the commit the debt names, so that commit must:
+    sit on top of isabi-app's main and add only top-up data files (it reaches main unchanged, by a plain push);
+    have nothing uncommitted under js/ or data/; hold the three seeds `want` names (coreHash, recordsHash,
+    industriesHash); and carry a js/seed_manifest.js of its own that names them and its demo seeds (what
+    sync_app.py's seed manifest check refuses otherwise)."""
+    if not (ISABI_APP / ".git").exists():
+        return ["isabi-app is not a git checkout"]
+    out: list[str] = []
+    git(["-c", "http.version=HTTP/1.1", "fetch", "--quiet", "origin", "main"], cwd=ISABI_APP, check=False)
+    main_ref = "refs/remotes/origin/main"
+    if git(["rev-parse", "--verify", "--quiet", main_ref], cwd=ISABI_APP, check=False).returncode != 0:
+        out.append("isabi-app has no origin/main to measure its HEAD against")
+    elif git(["merge-base", "--is-ancestor", main_ref, "HEAD"], cwd=ISABI_APP, check=False).returncode != 0:
+        out.append("isabi-app's HEAD does not contain its origin/main (rebase the top-up commit onto it)")
+    else:
+        extra = [f for f in git(["diff", "--name-only", main_ref, "HEAD"], cwd=ISABI_APP).stdout.split("\n")
+                 if f.strip() and f.strip() not in _APP_DATA_PATHS]
+        if extra:
+            out.append("isabi-app's HEAD carries more than top-up data over its main: " + ", ".join(extra[:6]))
+    dirty = [ln.strip() for ln in git(["status", "--porcelain", "--untracked-files=no", "--", "js", "data"], cwd=ISABI_APP).stdout.splitlines() if ln.strip()]
+    if dirty:
+        out.append("uncommitted in isabi-app: " + ", ".join(dirty[:6]))
+
+    def blob10(rel: str) -> str:
+        res = git(["cat-file", "blob", f"HEAD:{rel}"], cwd=ISABI_APP, text=False, check=False)
+        return sha10(res.stdout) if (res.returncode == 0 and res.stdout) else ""
+
+    man_res = git(["cat-file", "blob", "HEAD:js/seed_manifest.js"], cwd=ISABI_APP, check=False)
+    m_app = MANIFEST_RE.search(man_res.stdout or "") if man_res.returncode == 0 else None
+    try:
+        app_man = json.loads(m_app.group(1)) if m_app else None
+    except ValueError:
+        app_man = None
+    if not isinstance(app_man, dict):
+        out.append("isabi-app's HEAD holds no readable js/seed_manifest.js")
+        app_man = {}
+    for kind, key in (("core", "coreHash"), ("records", "recordsHash"), ("industries", "industriesHash")):
+        h = str(want.get(key) or "")
+        if not h:
+            continue
+        if blob10(f"js/seed_{kind}.json") != h:
+            out.append(f"isabi-app's HEAD does not hold the {kind} seed this release names ({h})")
+        if app_man and str(app_man.get(key) or "") != h:
+            out.append(f"isabi-app's own js/seed_manifest.js names {key} {app_man.get(key)!r}, not {h}")
+        for url_key in (kind, "api" + kind.capitalize()):
+            if app_man.get(url_key) and not str(app_man[url_key]).endswith(f"?d={h}"):
+                out.append(f"isabi-app's own js/seed_manifest.js: {url_key} does not end with ?d={h}")
+    for kind in ("core", "records", "industries"):
+        dh = str(app_man.get(f"demo{kind.capitalize()}Hash") or "")
+        if dh and blob10(f"js/seed_demo_{kind}.json") != dh:
+            out.append(f"isabi-app's HEAD does not hold the demo {kind} seed its manifest names ({dh})")
+    return out
+
+
+def require_narrow_release_allowed(stage: str = "upload", holder: str = "") -> dict | None:
+    """Right before each live write (upload, r2, pages) of a release that owes the sweep (None for any other):
+      * it goes no further while a sweep stands failed, the line cannot be read, or (until its own debt is on the
+        line) the debt cap is reached;
+      * nor when the sweep could not test it at isabi-app's HEAD (app_release_problems), or its industries seed no
+        longer changes its own lane only against what is live;
+      * then its debt goes on the line, before the first byte is written: D1 rows and the R2 seed keys are read by
+        the live Functions before the site is deployed. One entry per release commit, never taken back.
+    Returns the claim with the entry's id."""
+    claim = release_sweep_claim()
+    if claim is None:
+        return None
+    label = LANE_LABELS.get(claim["lane"], "data")
+    state = _STAGE_STATE.get(stage, _STAGE_STATE["upload"])
+    head = head_sha()
+    # (whose debt an entry is, and whether HEAD is behind, are read against origin/main as it is now; best effort)
+    git(["-c", "http.version=HTTP/1.1", "fetch", "--quiet", "origin", "main"], check=False)
+    line = read_release_line()
+    if line is None:
+        ok, why = False, "the release line cannot be read, so the sweep debt is unknown"
+    else:
+        debt = sweep_debt(line)
+        seeds_now = _release_seeds()
+        mine = any(_is_own_debt(e, seeds_now, head) for e in line)
+        # A failed sweep stops every narrow release; the count and age caps no longer stop one that is counted already.
+        ok, why = (not debt["frozen"] and (mine or not debt["forceFull"])), str(debt["reason"])
+    if not ok:
+        if claim["lane"] == "mfg":
+            full_hint = "run `check` (it runs every check now), then this stage again"
+        elif line is not None and debt["frozen"]:
+            # (a failed sweep is not run again: only a full release through the code line clears it)
+            full_hint = "push the top-up's isabi-app commit and release it through the code line (its full run clears the failed sweep)"
+        else:
+            full_hint = ("wait for the sweep (it runs when the PC is idle: python build/release_batch.py post-sweep), "
+                         "or push the top-up's isabi-app commit and release it through the code line")
+        raise SystemExit(
+            f"ABORT: this release ran the {label} lane's checks only and would owe the post-deploy sweep, but {why}. "
+            f"{state}; {full_hint}."
+        )
+    if claim["carried"] and (not claim["lane"] or claim["lane"] == "mfg"):
+        if git(["merge-base", "--is-ancestor", "refs/remotes/origin/main", "HEAD"], check=False).returncode == 1:
+            raise SystemExit(
+                "ABORT: HEAD is behind origin/main, which names a newer industries seed (another release landed): reset to "
+                f"origin/main and run commit again. {state}."
+            )
+        raise SystemExit(
+            "ABORT: the release commit carries a new industries seed but no Data-Lane line (its message was rewritten, "
+            f"or it was not made by the commit stage): reset to origin/main and run commit again. {state}."
+        )
+    hm = head_manifest()
+    problems = app_release_problems(hm)
+    for kind, key in (("core", "coreHash"), ("records", "recordsHash"), ("industries", "industriesHash")):
+        if hm.get(key) and _file_sha10(_seed_file(kind)) != hm[key]:
+            problems.append(f"js/seed_{kind}.json on disk in isabi-app is not the one this release names ({hm[key]})")
+    if problems:
+        raise SystemExit(
+            "ABORT: the post-deploy sweep this release owes could not test it at isabi-app's HEAD: " + "; ".join(problems[:5])
+            + f". Commit the top-up's files in isabi-app, on top of its main, first. {state}."
+        )
+    if claim["carried"]:
+        live = _live_manifest_or_none()
+        if live is None:
+            orig = git(["cat-file", "blob", "refs/remotes/origin/main:app/js/seed_manifest.js"], check=False)
+            live = parse_manifest(orig.stdout) if (orig.returncode == 0 and MANIFEST_RE.search(orig.stdout or "")) else None
+        live_ind = str((live or {}).get("industriesHash") or "")
+        if live_ind != str(hm.get("industriesHash") or ""):
+            base = _live_industries_seed(live_ind)
+            fp = industries_seed_footprint(base, _seed_file("industries").read_bytes()) if base is not None else {"industries": "all", "why": "the live industries seed is not in isabi-app's history"}
+            if fp["industries"] != [claim["lane"]]:
+                got = fp["industries"] if fp["industries"] == "all" else ", ".join(LANE_LABELS[i] for i in fp["industries"]) or "nothing"
+                raise SystemExit(
+                    f"ABORT: against the industries seed that is live now ({live_ind or '?'}) this release changes {got}, not "
+                    f"{label} only ({fp.get('why') or 'another release landed, or the seed was built on an older one'}): run the "
+                    f"top-up again on the live seed. {state}."
+                )
+    # (read once more right before the write: a sweep can fail while the checks above run)
+    line = read_release_line()
+    if line is None or sweep_debt(line)["frozen"]:
+        raise SystemExit(
+            f"ABORT: this release ran the {label} lane's checks only and would owe the post-deploy sweep, but "
+            + ("the release line cannot be read" if line is None else str(sweep_debt(line)["reason"])) + f". {state}."
+        )
+    reg = register_sweep_debt(claim, head, holder, state=state)
+    print(f"Post-deploy sweep owed: {reg['id']} is on the release line"
+          + ("" if reg["created"] else " (moved to the commits as they are now)" if reg["moved"] else " (already there)") + ".", flush=True)
+    return {**claim, "entry": reg["id"]}
+
+
+def _app_head_sha() -> str:
+    if not (ISABI_APP / ".git").exists():
+        return ""
+    sha = git(["rev-parse", "HEAD"], cwd=ISABI_APP, check=False).stdout.strip()
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+
+
+def _release_seeds(hm: dict | None = None) -> dict:
+    hm = hm if hm is not None else head_manifest()
+    return {k: str(hm.get(k) or "") for k in _SEED_HASH_KEYS}
+
+
+def _is_own_debt(entry: dict, seeds: dict, head: str) -> bool:
+    """Is this line entry the debt of the release at `head`? It names the same seeds and its sweep is still owed,
+    and either it names this very release commit, or it is still pending and its release commit never reached
+    origin/main (this release, committed again since: a rebase). An entry whose commit is on main, or that a sweep
+    is running on, belongs to a release that went out: the same seeds released again owe a sweep of their own."""
+    if not (isinstance(entry, dict) and entry.get("state") == "shipped"
+            and isinstance(entry.get("dataLane"), dict) and entry["dataLane"].get("seeds") == seeds
+            and isinstance(entry.get("postDeploySweep"), dict)
+            and entry["postDeploySweep"].get("state") in ("pending", "running")):
+        return False
+    site = str((entry.get("site") or {}).get("sha") or "")
+    if site == head:
+        return True
+    if entry["postDeploySweep"].get("state") != "pending" or not re.fullmatch(r"[0-9a-f]{40}", site):
+        return False
+    # A commit from before a rebase is never an ancestor of the commit made again; an earlier release always is
+    # (this holds even where origin/main is stale). Exit 1 = known here and not an ancestor; anything else (an
+    # ancestor, or a commit this checkout does not hold: another PC's release) is not ours.
+    if git(["merge-base", "--is-ancestor", site, head], check=False).returncode != 1:
+        return False
+    return git(["merge-base", "--is-ancestor", site, "refs/remotes/origin/main"], check=False).returncode == 1
+
+
+def _sweep_debt_entry(claim: dict, head: str, holder: str = "") -> dict:
+    L = lock_mod()
+    app_head = _app_head_sha()
+    now = L._now()
+    now_iso = L._iso(now)
+    label = LANE_LABELS.get(claim["lane"], "data")
+    who = holder or f"data-only release ({socket.gethostname()})"
+    return {
+        "id": f"{now.strftime('%Y%m%dT%H%M%SZ')}-data{head[:8]}",
+        "state": "shipped",
+        "holder": who,
+        "pc": socket.gethostname(),
+        "summary": f"{label} data top-up ({'no checks run' if claim['mode'] == 'unchecked' else 'its lane checks only'})",
+        "queuedAt": now_iso,
+        "shippedAt": now_iso,
+        "shippedBy": who,
+        "shippedVersion": "",
+        "releaseScope": "data",
+        "releaseTier": "data",
+        "dataLane": {"lane": claim["lane"], "mode": claim["mode"], "industries": list(claim["industries"]),
+                     "seeds": _release_seeds()},
+        "site": {"sha": head},
+        **({"app": {"sha": app_head}} if app_head else {}),
+        "postDeploySweep": {"state": "pending", "siteSha": head, "queuedAt": now_iso, **({"appSha": app_head} if app_head else {})},
+    }
+
+
+def register_sweep_debt(claim: dict, head: str, holder: str = "", *, state: str = "Nothing was written") -> dict:
+    """Put the release on the line as shipped with its sweep pending, before its first live write: no release that
+    ran its lane's checks only serves a byte without its debt on record. One entry per release, found again by the
+    seeds it names: a later stage, or the same stage run again, finds it, and when the release commit or the
+    isabi-app commit was rebased since (the guard asks for that when isabi-app's main moved) the entry is moved to
+    the commits as they are now, so the sweep finds them on main. It is never taken back: a release that stops
+    half-way has data live. {id, created, moved}."""
+    L = lock_mod()
+    seeds = _release_seeds()
+    app_head = _app_head_sha()
+    try:
+        if L._release_backend(ISABI) != "cloudflare":
+            raise RuntimeError("this checkout has no release room")
+        for _attempt in range(3):
+            res = L._cf_request("GET", "/queue")
+            items = res.get("entries") if isinstance(res, dict) else None
+            if not isinstance(items, list):
+                raise RuntimeError("the release line cannot be read")
+            item = next((it for it in items if isinstance(it, dict) and _is_own_debt(it.get("entry"), seeds, head)), None)
+            if item is None:
+                entry = _sweep_debt_entry(claim, head, holder)
+                made = L._cf_request("POST", "/queue/cas", {"entryId": entry["id"], "expectedVersion": "", "entry": entry})
+                if made.get("swapped"):
+                    return {"id": entry["id"], "created": True, "moved": False}
+                continue  # written under this id in the same second: read again
+            cur = item["entry"]
+            ps = cur["postDeploySweep"]
+            same = (cur.get("site") or {}).get("sha") == head and str((cur.get("app") or {}).get("sha") or "") == app_head
+            if same or ps.get("state") == "running":   # a sweep that runs on it is left alone
+                return {"id": str(cur.get("id") or item.get("id")), "created": False, "moved": False}
+            fresh = _sweep_debt_entry(claim, head, holder)   # what this release says now (its lane, how it was checked)
+            moved = dict(cur, site={"sha": head}, postDeploySweep={**ps, "siteSha": head, **({"appSha": app_head} if app_head else {})},
+                         dataLane=fresh["dataLane"], summary=fresh["summary"], **({"app": {"sha": app_head}} if app_head else {}))
+            done = L._cf_request("POST", "/queue/cas", {"entryId": moved["id"], "expectedVersion": str(item.get("version") or ""), "entry": moved})
+            if done.get("swapped"):
+                return {"id": moved["id"], "created": False, "moved": True}
+        raise RuntimeError("the release line kept changing under this entry")
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        raise SystemExit(
+            f"ABORT: the post-deploy sweep this release owes could not be put on the release line ({exc}). "
+            f"{state}; run this stage again."
+        ) from None
+
+
+def log_data_lane(rec: dict) -> None:
+    """One line in the batch log per data release that went out in a lane (event data_lane). Best effort."""
+    try:
+        raw = (os.environ.get(BATCH_LOG_ENV) or "").strip()
+        p = Path(raw) if raw else (Path.home() / ".theo" / "isabi-release-batches.log")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def _extract_tar_bytes(tar_bytes: bytes, dest: Path, strip_prefix: str = "") -> None:
     if not tar_bytes:
         return
@@ -401,9 +1313,10 @@ def _run_node_suite(suite_cwd: Path) -> int:
     return int(r.returncode)
 
 
-def _run_seed_release_gates(suite_cwd: Path) -> None:
-    """Run all seed- and mfg.db-sensitive RELEASE_GATES against the isolated candidate sandbox."""
-    for repo, rel, interp in seed_release_gates():
+def _run_seed_release_gates(suite_cwd: Path, gates: tuple | None = None) -> None:
+    """Run all seed- and mfg.db-sensitive RELEASE_GATES against the isolated candidate sandbox (`gates`: a data
+    lane's own list instead)."""
+    for repo, rel, interp in (seed_release_gates() if gates is None else gates):
         gate_cwd = suite_cwd if repo == "isabi-app" else ISABI
         script_path = gate_cwd / Path(rel)
         if not script_path.is_file():
@@ -443,7 +1356,12 @@ def _run_seed_release_gates(suite_cwd: Path) -> None:
         print(f"[data-only] OK: seed release gate {repo}/{rel}: {tail}", flush=True)
 
 
-def _build_candidate_manifest_and_index(hm: dict, core: bytes, recs: bytes, core_h: str, recs_h: str) -> tuple[dict, bytes, bytes, str]:
+def _build_candidate_manifest_and_index(hm: dict, core: bytes, recs: bytes, core_h: str, recs_h: str, ind_h: str = "",
+                                        index_i: str = "") -> tuple[dict, bytes, bytes, str]:
+    """`ind_h`: the release also carries a new industries seed (a sibling data lane), and the manifest then names it.
+    `index_i` (or `ind_h`): app/index.html loads the manifest under `...&d=<coreHash>&i=<industries hash>`. With the
+    Manufacturing seeds unchanged the `d=` alone would leave the URL, and so every installed device's cached
+    manifest, as it was; with the lanes on every release writes it, so the URL always names both seeds."""
     snap_gen = ""
     try:
         with open(ISABI_APP / "data" / "mfg_snapshot.json", encoding="utf-8") as fh:
@@ -465,6 +1383,21 @@ def _build_candidate_manifest_and_index(hm: dict, core: bytes, recs: bytes, core
             new_m[key] = val
     new_m["coreHash"] = core_h
     new_m["recordsHash"] = recs_h
+    if ind_h:
+        if not re.fullmatch(r"[0-9a-f]{10}", ind_h) or not new_m.get("industriesHash"):
+            raise SystemExit("ABORT: the manifest at HEAD names no industries seed; a sibling data lane cannot add one")
+        for key, val in (("industries", f"./js/seed_industries.json?d={ind_h}"), ("apiIndustries", f"./api/seed/industries?d={ind_h}")):
+            if key in new_m:
+                new_m[key] = val
+        new_m["industriesHash"] = ind_h
+        if "industries_generated_at" in new_m:
+            try:
+                with open(_seed_file("industries"), encoding="utf-8") as fh:
+                    m_ind = re.search(r'"generated_at"\s*:\s*"([^"]+)"', fh.read(400))
+            except OSError:
+                m_ind = None
+            if m_ind:
+                new_m["industries_generated_at"] = m_ind.group(1)
     old_man = head_blob("app/js/seed_manifest.js")
     eol = b"\r\n" if b"\r\n" in old_man else b"\n"
     first_line = old_man.split(eol)[0]
@@ -476,7 +1409,11 @@ def _build_candidate_manifest_and_index(hm: dict, core: bytes, recs: bytes, core
     hits = INDEX_MANIFEST_RE.findall(old_idx)
     if len(hits) != 1:
         raise SystemExit(f"ABORT: app/index.html references seed_manifest.js {len(hits)} times; expected 1")
-    idx_bytes = INDEX_MANIFEST_RE.sub(lambda mo: mo.group(1) + b"&amp;d=" + core_h.encode("ascii"), old_idx)
+    i_param = ind_h or index_i
+    if i_param and not re.fullmatch(r"[0-9a-f]{10}", i_param):
+        raise SystemExit(f"ABORT: {i_param!r} is not an industries seed hash")
+    tail = b"&amp;d=" + core_h.encode("ascii") + ((b"&amp;i=" + i_param.encode("ascii")) if i_param else b"")
+    idx_bytes = INDEX_MANIFEST_RE.sub(lambda mo: mo.group(1) + tail, old_idx)
     return new_m, man_bytes, idx_bytes, snap_gen
 
 
@@ -617,7 +1554,18 @@ def _restore_app_source_js(suite_dir: Path, src_js: dict[str, bytes]) -> tuple[i
     return restored, removed
 
 
-def run_desktop_suite_against_new_seed(skip_suite: bool = False) -> None:
+def _index_i(plan: dict | None, hm: dict) -> str:
+    """The `&i=` of app/index.html while the lanes are on: the industries seed the release's manifest names."""
+    if not (plan and plan.get("on")):
+        return ""
+    val = str(plan.get("industriesHash") if plan.get("carry") else hm.get("industriesHash") or "")
+    return val if re.fullmatch(r"[0-9a-f]{10}", val) else ""
+
+
+def run_desktop_suite_against_new_seed(skip_suite: bool = False, plan: dict | None = None, *, keep_stamp: bool = True) -> None:
+    """`plan` (plan_data_release): a lane that runs narrow walks its own industries, runs its own gates and keeps its
+    own pass; any other plan, and none, is the whole suite and every seed gate as before. `keep_stamp=False` (the
+    `lanes --rehearse` stage): run, never read or write a pass."""
     if skip_suite:
         print("[data-only] --skip-suite: skipping desktop regression suite gate.")
         return
@@ -625,20 +1573,33 @@ def run_desktop_suite_against_new_seed(skip_suite: bool = False) -> None:
     recs = _seed_file("records").read_bytes()
     core_h, recs_h = sha10(core), sha10(recs)
     hm = head_manifest()
-    expected = _expected_suite_stamp(core_h, recs_h)
-    stamp_path = _suite_stamp_path()
-    if stamp_path.is_file():
+    lane = plan if (plan and plan.get("narrow") and plan.get("lane")) else None
+    if lane:
+        site_sha = head_sha()
+        app_sha = git(["rev-parse", "HEAD"], cwd=ISABI_APP).stdout.strip()
+        expected = _expected_lane_stamp(lane, core_h, recs_h, app_sha, site_sha)
+        stamp_path = _lane_stamp_path(lane["lane"])
+        what = _lane_text(lane)
+    else:
+        expected = _expected_suite_stamp(core_h, recs_h)
+        stamp_path = _suite_stamp_path()
+        # Build from the commits the stamp records, never a HEAD read again later: a commit landing in either repo
+        # while the suite runs (minutes) must not change what the seed gates test.
+        app_sha, site_sha = expected["isabiAppHead"], expected["isabiHead"]
+        what = "Desktop suite"
+    if keep_stamp and stamp_path.is_file():
         try:
             saved = json.loads(stamp_path.read_text(encoding="utf-8"))
         except Exception:
             saved = {}
         if isinstance(saved, dict) and saved.get("passed") is True and all(saved.get(k) == expected[k] for k in expected):
-            print(f"[data-only] Desktop suite already passed for candidate seed {core_h}/{recs_h}; reusing stamp.")
+            print(f"[data-only] {what} already passed for candidate seed {core_h}/{recs_h}; reusing stamp.")
             return
-    _, man_bytes, idx_bytes, _ = _build_candidate_manifest_and_index(hm, core, recs, core_h, recs_h)
-    # Build from the commits the stamp records, never a HEAD read again later: a commit landing in either repo
-    # while the suite runs (minutes) must not change what the seed gates test.
-    app_sha, site_sha = expected["isabiAppHead"], expected["isabiHead"]
+    _, man_bytes, idx_bytes, _ = _build_candidate_manifest_and_index(
+        hm, core, recs, core_h, recs_h,
+        ind_h=(str(lane["industriesHash"]) if (lane and lane.get("carry")) else ""), index_i=_index_i(plan, hm),
+    )
+    t_run = time.monotonic()
     tmp_dir = Path(tempfile.mkdtemp(prefix="isabi-dataonly-suite-"))
     try:
         app_arc = git(["-c", "core.autocrlf=false", "archive", "--format=tar", app_sha],
@@ -672,21 +1633,37 @@ def run_desktop_suite_against_new_seed(skip_suite: bool = False) -> None:
         (tmp_dir / "index.html").write_bytes(idx_bytes)
         src_js = _app_source_js(app_sha)
         _check_bundle_from_app_source(_tar_js_files(site_arc, "app/", "isabi app"), src_js, app_sha)
-        print(f"[data-only] Running desktop suite (node build/verify_mfg.mjs) against candidate seed {core_h}/{recs_h}...", flush=True)
-        rc = _run_node_suite(tmp_dir)
-        if rc != 0:
-            raise SystemExit(f"ABORT: desktop suite (node build/verify_mfg.mjs) failed with exit {rc} against candidate seed {core_h}/{recs_h}")
-        restored, removed = _restore_app_source_js(tmp_dir, src_js)
-        print(
-            f"[data-only] Seed release gates read isabi-app source JS ({restored} file(s) restored over the "
-            f"shipped bundle, {removed} bundle-only file(s) removed).",
-            flush=True,
-        )
-        _run_seed_release_gates(tmp_dir)
+        with _suite_env(plan):
+            if lane:
+                print(f"[data-only] Running the {what}: node build/verify_mfg.mjs with ISABI_GATE_INDUSTRIES="
+                      f"{','.join(lane['walk'])} against candidate seed {core_h}/{recs_h}"
+                      + (f" and industries seed {lane['industriesHash']}" if lane.get("carry") else "") + "...", flush=True)
+            else:
+                print(f"[data-only] Running desktop suite (node build/verify_mfg.mjs) against candidate seed {core_h}/{recs_h}...", flush=True)
+            unfiltered = not any((os.environ.get(k) or "").strip() for k in _GATE_FILTER_ENV)
+            rc = _run_node_suite(tmp_dir)
+            if rc != 0:
+                raise SystemExit(f"ABORT: desktop suite (node build/verify_mfg.mjs) failed with exit {rc} against candidate seed {core_h}/{recs_h}")
+            restored, removed = _restore_app_source_js(tmp_dir, src_js)
+            print(
+                f"[data-only] Seed release gates read isabi-app source JS ({restored} file(s) restored over the "
+                f"shipped bundle, {removed} bundle-only file(s) removed).",
+                flush=True,
+            )
+            _run_seed_release_gates(tmp_dir, lane["gates"] if lane else None)
+        secs = round(time.monotonic() - t_run, 1)
+        if not keep_stamp:
+            print(f"[data-only] {what} passed in {secs:.0f} s (rehearsal: no pass kept).", flush=True)
+            return
         stamp_path.parent.mkdir(parents=True, exist_ok=True)
         stamp_payload = {**expected, "passed": True, "ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if lane:
+            stamp_payload.update(checkSecs=secs, isabiHead=site_sha, isabiAppHead=app_sha)
+        else:
+            stamp_payload["unfiltered"] = unfiltered  # no gate filter was in force (read by _full_stamp_passed only)
         stamp_path.write_text(json.dumps(stamp_payload, indent=2), encoding="utf-8")
-        print(f"[data-only] Desktop suite passed and stamped for candidate seed {core_h}/{recs_h}.", flush=True)
+        print(f"[data-only] {what} passed and stamped for candidate seed {core_h}/{recs_h}"
+              + (f" ({secs:.0f} s)." if lane else "."), flush=True)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -719,7 +1696,65 @@ def stage_check(skip_suite: bool = False) -> None:
         raise SystemExit(3)
     print("account id found:", bool(acct), "| live store updatedAt:", live_updated_at())
     stage_status()
-    run_desktop_suite_against_new_seed(skip_suite=skip_suite)
+    plan = plan_data_release()
+    _say_plan(plan)
+    run_desktop_suite_against_new_seed(skip_suite=skip_suite, plan=plan)
+
+
+def _say_plan(plan: dict) -> None:
+    """One or two lines on the lane the seeds on disk go out in. Silent with the lanes off."""
+    if not plan.get("on"):
+        return
+    if plan.get("narrow"):
+        print(f"[data-only] {_lane_text(plan)}: its own checks only, then the post-deploy sweep is owed"
+              + (f"; companies {', '.join(plan['companies'])}" if isinstance(plan.get("companies"), list) else "") + ".", flush=True)
+    elif plan.get("lane"):
+        print(f"[data-only] {LANE_LABELS[plan['lane']]} top-up: every check, as before the lanes.", flush=True)
+    if plan.get("note"):
+        print(f"[data-only] NOTE: {plan['note']}.", flush=True)
+
+
+def stage_lanes(rehearse: str = "") -> None:
+    """Read-only: the lanes that are on, what the seeds on disk change, the lane they would go out in, the sweep
+    debt and each lane's checks. `rehearse` runs one lane's checks against the seeds on disk and keeps no pass."""
+    setting = data_lanes_setting()
+    print(f"{DATA_LANES_ENV}: " + (", ".join(i for i in DATA_LANES if i in setting) if setting else "off (the release as before the lanes)"))
+    line = read_release_line()
+    if line is None:
+        print("sweep debt           : unknown (the release line cannot be read): no lane runs narrow")
+    else:
+        debt = sweep_debt(line)
+        max_rel, max_age = _sweep_limits()
+        print(f"sweep debt           : {debt['unsweptReleases']}/{max_rel} unswept narrow release(s), oldest "
+              f"{int((debt['oldestAgeS'] or 0) // 60)}m of {max_age // 60}m" + (f" -> {debt['reason']}" if debt["forceFull"] else ""))
+    fp = data_footprint()
+    print(f"seeds on disk        : Manufacturing {'changed' if fp['mfg'] else 'as live'}; sibling industries "
+          + ("as live" if not fp["siblingsChanged"] else
+             ("changed, " + (", ".join(LANE_LABELS[s] for s in fp["siblings"]) if isinstance(fp["siblings"], list) and fp["siblings"] else "not attributable"))))
+    for tname, c in sorted((fp.get("tables") or {}).items()):
+        print(f"  {tname:34} " + " ".join(f"{k}={v}" for k, v in c.items()))
+    if fp.get("why"):
+        print(f"  ({fp['why']})")
+    if isinstance(fp.get("companies"), list):
+        print(f"  companies: {', '.join(fp['companies'])}")
+    plan = plan_data_release(setting=setting)
+    if plan.get("narrow") or plan.get("lane") or plan.get("note"):
+        _say_plan(plan)
+    else:
+        print("[data-only] Nothing on disk differs from what is live." if setting else "")
+    for ln in DATA_LANES:
+        gates = lane_gates(ln)
+        print(f"lane {ln:4} {LANE_LABELS[ln]:13} {'on ' if ln in setting else 'off'} walks {','.join(lane_industries(ln)):8} "
+              f"gates {len(gates)}: " + ", ".join(Path(g[1]).name for g in gates))
+    if rehearse:
+        if rehearse not in DATA_LANES:
+            raise SystemExit(f"ABORT: unknown lane {rehearse!r} (one of {', '.join(DATA_LANES)})")
+        # A sibling lane is rehearsed as it would run: the manifest names the industries seed that is on disk.
+        reh = {"on": True, "lane": rehearse, "narrow": True, "carry": rehearse != "mfg", "industries": [rehearse],
+               "walk": lane_industries(rehearse), "companies": "all", "gates": lane_gates(rehearse),
+               "industriesHash": _file_sha10(_seed_file("industries")), "note": ""}
+        print(f"[data-only] Rehearsing the {_lane_text(reh)} against the seeds on disk; nothing is written or kept.", flush=True)
+        run_desktop_suite_against_new_seed(plan=reh, keep_stamp=False)
 
 
 def stage_commit(message: str = "", skip_suite: bool = False) -> None:
@@ -732,11 +1767,28 @@ def stage_commit(message: str = "", skip_suite: bool = False) -> None:
     require_current_namebook(core)
     core_h, recs_h = sha10(core), sha10(recs)
     hm = head_manifest()
-    if hm.get("coreHash") == core_h and hm.get("recordsHash") == recs_h:
+    plan = plan_data_release(hm)
+    _say_plan(plan)
+    ind_h = str(plan["industriesHash"]) if plan.get("carry") else ""
+    if hm.get("coreHash") == core_h and hm.get("recordsHash") == recs_h and not ind_h:
         print(f"Nothing to commit: HEAD already names core {core_h} / records {recs_h}")
         return
-    run_desktop_suite_against_new_seed(skip_suite=skip_suite)
-    _, man_bytes, idx_bytes, snap_gen = _build_candidate_manifest_and_index(hm, core, recs, core_h, recs_h)
+    if plan.get("narrow"):
+        # A lane's release owes the sweep, and the sweep tests the isabi-app commit: it must hold these very seeds,
+        # on top of isabi-app's main, with its own manifest naming them (checked again before every live write).
+        problems = app_release_problems({"coreHash": core_h, "recordsHash": recs_h,
+                                         "industriesHash": ind_h or str(hm.get("industriesHash") or "")})
+        if problems:
+            raise SystemExit(
+                "ABORT: the post-deploy sweep this release will owe could not test it at isabi-app's HEAD: "
+                + "; ".join(problems[:5]) + ". Commit the top-up's files in isabi-app, on top of its main, first."
+            )
+    run_desktop_suite_against_new_seed(skip_suite=skip_suite, plan=plan)
+    if ind_h and _file_sha10(_seed_file("industries")) != ind_h:
+        raise SystemExit("ABORT: js/seed_industries.json changed while its lane was being checked; run commit again")
+    _, man_bytes, idx_bytes, snap_gen = _build_candidate_manifest_and_index(
+        hm, core, recs, core_h, recs_h, ind_h=ind_h, index_i=_index_i(plan, hm),
+    )
     staged = {}
     for path, data in (("app/js/seed_manifest.js", man_bytes), ("app/index.html", idx_bytes)):
         sha = git(["hash-object", "-w", "--stdin"], input_bytes=data).stdout.decode("ascii").strip()
@@ -745,16 +1797,24 @@ def stage_commit(message: str = "", skip_suite: bool = False) -> None:
     names = set(git(["diff", "--cached", "--name-only"]).stdout.split())
     if not names or not names <= set(staged):
         raise SystemExit(f"ABORT: unexpected staged paths {sorted(names)}")
-    msg = message or f"Command Center data top-up to {snap_gen[:10]} (data only, shell stays v{shell_version()})"
+    if ind_h:
+        msg = message or f"Command Center {LANE_LABELS[plan['lane']]} data top-up (data only, shell stays v{shell_version()})"
+    else:
+        msg = message or f"Command Center data top-up to {snap_gen[:10]} (data only, shell stays v{shell_version()})"
+    if plan.get("narrow"):
+        # What the release owes is read from here by upload, r2 and pages (release_sweep_claim).
+        msg = f"{msg.rstrip()}\n\n{LANE_TRAILER}: {plan['lane']} {'unchecked' if skip_suite else 'narrowed'}\n"
     r = git(["commit", "-m", msg], check=False)
     print((r.stdout or "").strip()[-600:])
     if r.returncode != 0:
         print((r.stderr or "").strip()[-600:])
         raise SystemExit("ABORT: commit failed; the two paths are still staged")
     cm = head_manifest()
-    if cm.get("coreHash") != core_h or cm.get("recordsHash") != recs_h:
+    if cm.get("coreHash") != core_h or cm.get("recordsHash") != recs_h or (ind_h and cm.get("industriesHash") != ind_h):
         raise SystemExit("ABORT: committed manifest does not name the seeds on disk")
-    print(f"Committed {head_sha()[:7]}: core {core_h} / records {recs_h}; app/index.html loads seed_manifest.js?v={shell_version()}&d={core_h}")
+    i_now = _index_i(plan, hm)
+    print(f"Committed {head_sha()[:7]}: core {core_h} / records {recs_h}" + (f" / industries {ind_h}" if ind_h else "")
+          + f"; app/index.html loads seed_manifest.js?v={shell_version()}&d={core_h}" + (f"&i={i_now}" if i_now else ""))
 
 
 def _stamp_path():
@@ -872,6 +1932,9 @@ def stage_upload() -> None:
     ok, _acct = D.ensure_logged_in(env)
     if not ok:
         raise SystemExit(2)
+    # The first live write is next. A release that ran its lane's checks only goes no further while its lane is
+    # closed, and its sweep debt goes on the release line before a row is written.
+    require_narrow_release_allowed("upload", RELEASE_HOLDER)
     meta = D.load_edge_meta()
     schema_sha = E.file_sha256(E.SCHEMA_SQL)
     if meta.get("last_schema_sha256") != schema_sha:
@@ -923,6 +1986,8 @@ def stage_r2() -> None:
     ok, _acct = D.ensure_logged_in(env)
     if not ok:
         raise SystemExit(2)
+    # The unversioned seed keys are read by the live Functions: a live write, guarded like the D1 upload.
+    require_narrow_release_allowed("r2", RELEASE_HOLDER)
     meta = D.load_edge_meta()
     synced_head = str(meta.get("r2_seed_synced_head") or "")
     r2_shas = dict(meta.get("r2_seed_shas") or {})
@@ -991,17 +2056,24 @@ def stage_r2() -> None:
         print(f"WARN: R2 baseline mirror skipped ({exc})", flush=True)
 
 
-def stage_pages(message: str = "", keep: bool = False) -> None:
+def stage_pages(message: str = "", keep: bool = False, holder: str = "") -> None:
     """Deploy the committed site: a clean worktree of HEAD supplies functions/ and wrangler.toml, and that commit's own
     build/stage_pages_bundle.py stages the public allowlist that is uploaded."""
     _, D = mods()
     head = head_sha()
     hm = head_manifest()
+    # A release that ran its lane's checks only (or carries a new industries seed) owes the post-deploy sweep.
+    claim = require_narrow_release_allowed("pages", holder or RELEASE_HOLDER)
     meta = D.load_edge_meta()
     r2 = meta.get("r2_seed_shas") or {}
     for kind, key in (("core", "coreHash"), ("records", "recordsHash")):
         if str(r2.get(kind) or "")[:10] != hm.get(key):
             raise SystemExit(f"ABORT: R2 does not hold the {kind} seed the manifest names ({hm.get(key)}); run the r2 stage first")
+    # (asked of a sibling lane's release even when "carried" cannot be told, as long as this PC ever recorded one)
+    if (claim is not None and (claim["carried"] or (claim["lane"] in SIBLING_LANES and r2.get("industries")))
+            and str(r2.get("industries") or "")[:10] != hm.get("industriesHash")):
+        raise SystemExit(f"ABORT: R2 does not hold the industries seed the manifest names ({hm.get('industriesHash')}); run the r2 stage first")
+    t_pages = time.monotonic()
     tag = time.strftime("%Y%m%d-%H%M%S")
     wt = WORKTREES / f"isabi-release-{tag}"
     bundle = WORKTREES / f"isabi-release-{tag}-public"
@@ -1025,8 +2097,12 @@ def stage_pages(message: str = "", keep: bool = False) -> None:
         man = parse_manifest((bundle / "app" / "js" / "seed_manifest.js").read_text(encoding="utf-8"))
         if man != hm:
             raise SystemExit("ABORT: the staged manifest is not the committed one")
-        if f"seed_manifest.js?v={shell_version()}&amp;d={man['coreHash']}" not in (bundle / "app" / "index.html").read_text(encoding="utf-8"):
+        idx_txt = (bundle / "app" / "index.html").read_text(encoding="utf-8")
+        if f"seed_manifest.js?v={shell_version()}&amp;d={man['coreHash']}" not in idx_txt:
             raise SystemExit("ABORT: app/index.html does not point at the new seed manifest")
+        m_i = re.search(r"js/seed_manifest\.js\?v=[0-9][0-9.]*&amp;d=[0-9a-f]+&amp;i=([0-9a-f]+)", idx_txt)
+        if (m_i and m_i.group(1) != man.get("industriesHash")) or (claim is not None and claim["carried"] and not m_i):
+            raise SystemExit("ABORT: app/index.html does not point at the industries seed the manifest names")
         print(f"Public bundle: {n} allowlisted files from {head[:7]}")
         env = D.build_env()
         # Under the release lock: a HEAD without origin/main would roll back what another session already shipped.
@@ -1038,7 +2114,10 @@ def stage_pages(message: str = "", keep: bool = False) -> None:
             env["CLOUDFLARE_ACCOUNT_ID"] = acct
         # Last check before going live: still the lock holder, HEAD contains origin/main, HEAD recorded as live.
         lock_mod().claim_deploy_or_exit(ISABI, head, "data-only pages", bypass=NO_RELEASE_LOCK)
-        msg = message or f"Manufacturing top-up to {str(hm.get('generated_at') or '')[:10]} (data only)"
+        if claim is not None and claim["carried"]:
+            msg = message or f"{LANE_LABELS.get(claim['lane'], 'Sibling')} top-up (data only)"
+        else:
+            msg = message or f"Manufacturing top-up to {str(hm.get('generated_at') or '')[:10]} (data only)"
         print(f"Deploying Cloudflare Pages from {bundle} (functions from {wt}) at {head[:7]}...", flush=True)
         pages_delays = D.wrangler_retry_delays()
         r = None
@@ -1061,7 +2140,26 @@ def stage_pages(message: str = "", keep: bool = False) -> None:
         if r.stderr:
             print(r.stderr)
         if r.returncode != 0:
+            # (a release that owes the sweep keeps its debt on the line: its rows and seeds were written before this)
             raise SystemExit(r.returncode)
+        if claim is not None:
+            lane_stamp: dict = {}
+            try:
+                lane_stamp = json.loads(_lane_stamp_path(claim["lane"]).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            log_data_lane({
+                "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "event": "data_lane",
+                "pc": socket.gethostname(), "lane": claim["lane"], "mode": claim["mode"],
+                "walk": lane_industries(claim["lane"]), "gates": len(lane_stamp.get("gates") or ()),
+                # the lane's pass for the very seeds this release names (it was stamped before the release commit)
+                "checkSecs": lane_stamp.get("checkSecs") if all(
+                    (lane_stamp.get("data") or {}).get(k) == hm.get(k)
+                    for k in (("coreHash", "recordsHash") if claim["lane"] == "mfg" else ("industriesHash",))
+                ) else None,
+                "deploySecs": round(time.monotonic() - t_pages, 1), "site": head, "entry": claim.get("entry", ""),
+                "coreHash": hm.get("coreHash"), "industriesHash": hm.get("industriesHash"), "owesSweep": True,
+            })
     finally:
         if not keep:
             shutil.rmtree(bundle, ignore_errors=True)
@@ -1172,8 +2270,8 @@ def append_release_status_note(note: str, log_path: Path | None = None, *, date_
                 pass
 
 
-def stage_pages_with_log(message: str = "", keep: bool = False, log_note: str = "") -> None:
-    stage_pages(message, keep)
+def stage_pages_with_log(message: str = "", keep: bool = False, log_note: str = "", holder: str = "") -> None:
+    stage_pages(message, keep, holder)
     if log_note:
         append_release_status_note(log_note)
 
@@ -1244,7 +2342,9 @@ def _require_or_wait_release_lock(*, purpose: str, bypass: bool, wait_s: int, po
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Publish a Manufacturing data top-up without shipping the shell.", allow_abbrev=False)
-    ap.add_argument("stage", choices=["status", "check", "commit", "export", "upload", "r2", "pages", "wait-lock", "log-note"])
+    ap.add_argument("stage", choices=["status", "check", "commit", "export", "upload", "r2", "pages", "wait-lock", "log-note", "lanes"])
+    ap.add_argument("--rehearse", default="", metavar="LANE",
+                    help="lanes: run that lane's checks (mfg, hsp, trd, re, hld, ins) against the seeds on disk; no pass is kept")
     ap.add_argument("--message", default="", help="Commit / deployment message (default: derived from the seed date)")
     ap.add_argument("--log-note", default="", help="pages / log-note: append sanitized *Status YYYY-MM-DD: ...* note under top release entry")
     ap.add_argument("--keep", action="store_true", help="pages: keep the release worktree and bundle for inspection")
@@ -1279,6 +2379,8 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("--log-note is only valid with pages or log-note")
     if a.stage == "log-note" and not str(a.log_note or "").strip():
         ap.error("log-note requires --log-note")
+    if a.rehearse and a.stage != "lanes":
+        ap.error("--rehearse is only valid with lanes")
     if a.no_release_lock and (a.stage == "wait-lock" or a.wait_lock is not None):
         ap.error("--no-release-lock cannot be combined with wait-lock / --wait-lock")
     eff_wait = (DEFAULT_WAIT_LOCK_S if a.wait_lock is None else a.wait_lock) if a.stage == "wait-lock" else (0 if a.wait_lock is None else a.wait_lock)
@@ -1292,8 +2394,9 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     a = parse_cli_args(argv)
-    global NO_RELEASE_LOCK
+    global NO_RELEASE_LOCK, RELEASE_HOLDER
     NO_RELEASE_LOCK = a.no_release_lock
+    RELEASE_HOLDER = a.holder
     if a.stage in ("upload", "r2", "pages"):
         # Live writes (D1, R2, Pages) happen one release at a time: build/release_lock.py.
         _require_or_wait_release_lock(
@@ -1327,8 +2430,10 @@ def main(argv: list[str] | None = None) -> int:
     elif a.stage == "log-note":
         if not append_release_status_note(a.log_note):
             raise SystemExit("ABORT: could not append status note to ISABICommandReleasesReference.md")
+    elif a.stage == "lanes":
+        stage_lanes(a.rehearse.strip().lower())
     else:
-        stage_pages_with_log(a.message, a.keep, log_note=a.log_note)
+        stage_pages_with_log(a.message, a.keep, log_note=a.log_note, holder=a.holder)
     return 0
 
 

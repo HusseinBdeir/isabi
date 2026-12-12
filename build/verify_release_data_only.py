@@ -265,6 +265,903 @@ def _run_wait_lock_tests(*, check_bypass_subprocess: bool = False) -> None:
             rdo.ISABI = orig_isabi
 
 
+def _pack_ind(tables: dict, *, cutoff: str = "2026-11-06", legacy: dict | None = None, gen: str = "2026-12-01T00:00:00Z",
+              reverse_pool: bool = False) -> bytes:
+    """A js/seed_industries.json in the shape isabi-app's topup_other_industries.pack_and_save writes."""
+    strings = sorted({v for rows in tables.values() for r in rows for v in r.values() if isinstance(v, str)}
+                     | set((legacy or {}).values()), reverse=reverse_pool)
+    idx = {s: i for i, s in enumerate(strings)}
+    packed = {}
+    for name, rows in sorted(tables.items()):
+        cols: list[str] = []
+        for r in rows:
+            cols += [c for c in r if c not in cols]
+        sc = [1 if all(isinstance(r.get(c), str) for r in rows if r.get(c) is not None) else 0 for c in cols]
+        packed[name] = {"c": cols, "sc": sc, "r": [
+            [None if r.get(c) is None else (idx[r[c]] if sc[i] else r[c]) for i, c in enumerate(cols)] for r in rows
+        ]}
+    doc = {"generated_at": gen, "cutoff_date": cutoff, "_s": strings, "tables": packed}
+    if legacy is not None:
+        doc["legacy_id_map"] = {k: idx[v] for k, v in legacy.items()}
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+_LANE_TABLES_V1 = {
+    "hospitality.venueRows": [{"id": "HSP-1", "company": "Blanca", "amount": 10.0}, {"id": "HSP-2", "company": "La Una", "amount": 5.0}],
+    "trading.salesRows": [{"id": "SH-1", "company": "Shacman", "amount": 7.0}],
+    "holding.sisterExternalLegs": [{"id": "HLD-1", "company": "Bdeir Holding", "amount": 1.0},
+                                   {"id": "HLD-2", "company": "Palms", "counterparty": "WTC", "amount": 2.0}],
+    "spine.expenses": [{"id": "dv-trd-exp-0001", "company": "Shacman", "amount": 3.0},
+                       {"id": "dv-ins-exp-001", "company": "Insurance Company", "amount": 4.0}],
+}
+
+
+def _lane_tables(**changes) -> dict:
+    out = {k: [dict(r) for r in v] for k, v in _LANE_TABLES_V1.items()}
+    for key, fn in changes.items():
+        fn(out)
+    return out
+
+
+def _test_lane_footprints() -> None:
+    env = lambda v: {rdo.DATA_LANES_ENV: v}  # noqa: E731
+    sib = frozenset(rdo.SIBLING_LANES)
+    assert rdo.data_lanes_setting({}) == sib and rdo.data_lanes_setting(env("siblings")) == sib
+    assert rdo.data_lanes_setting(env("off")) == frozenset() and rdo.data_lanes_setting(env("0")) == frozenset()
+    assert rdo.data_lanes_setting(env("on")) == frozenset(rdo.DATA_LANES)
+    assert rdo.data_lanes_setting(env(" HSP, trd ")) == frozenset({"hsp", "trd"})
+    assert rdo.data_lanes_setting(env("siblings mfg")) == frozenset(rdo.DATA_LANES)
+    assert rdo.data_lanes_setting(env("hsp,resorts")) == frozenset(), "one unknown word must switch the lanes off"
+    assert rdo.lane_industries("hsp") == ["hsp", "hld"] and rdo.lane_industries("mfg") == ["mfg"]
+    assert rdo.lane_industries("hld") == ["hld"] and rdo.lane_industries("ins") == ["hld", "ins"]
+    print("ok   ISABI_DATA_LANES: unset = the five sibling lanes, off, on, a list; one unknown word = off")
+
+    v1 = _pack_ind(_LANE_TABLES_V1, legacy={"OLD-SH-1": "SH-1"})
+    cmap = {"blanca": "hsp", "la una": "hsp", "palms": "hsp", "shacman": "trd", "korri auto": "trd",
+            "insurance company": "ins", "bdeir holding": "hld", "wtc": "mfg", "4235 company s.a.l": "re"}
+    assert rdo._company_lane("4235 Company S.A.L.", cmap) == "re" and rdo._company_lane(" La  Una ", cmap) == "hsp"
+    assert rdo._company_lane("Someone Else", cmap) == "" and rdo._company_lane("Korri Auto", {"korri_auto": "trd"}) == "trd"
+    real_map = rdo._company_lane_map()
+    if real_map:  # HEAD readable here: every company of the gate filter's own table, and nothing else
+        import re as _re
+        gs = (HERE / "_gate_scope.mjs").read_text(encoding="utf-8")
+        block = gs.split("COMPANY_TO_INDUSTRY = Object.freeze({", 1)[1].split("});", 1)[0]
+        assert len(real_map) == len(_re.findall(r":\s*'[a-z]+'", block)) >= 20, (len(real_map), block[:200])
+        assert real_map["wtc"] == "mfg" and real_map["la una"] == "hsp" and real_map["4235 company s.a.l"] == "re"
+
+    def fp(before: bytes, after: bytes) -> dict:
+        return rdo.industries_seed_footprint(before, after, cmap)
+
+    def case(tables: dict, **kw) -> dict:
+        kw.setdefault("legacy", {"OLD-SH-1": "SH-1"})
+        return fp(v1, _pack_ind(tables, **kw))
+
+    def bump(table: str, i: int = 0):
+        return lambda t: t[table][i].update(amount=99.0)
+
+    one = case(_lane_tables(a=bump("hospitality.venueRows")))
+    assert one["industries"] == ["hsp"] and one["companies"] == ["Blanca"], one
+    assert one["tables"] == {"hospitality.venueRows": {"added": 0, "removed": 0, "changed": 1}}, one
+    two = case(_lane_tables(a=bump("hospitality.venueRows"), b=bump("trading.salesRows")))
+    assert two["industries"] == ["hsp", "trd"], two
+    added = case(_lane_tables(a=lambda t: t["hospitality.venueRows"].append({"id": "HSP-3", "company": "Palms", "amount": 1.0})))
+    assert added["industries"] == ["hsp"] and added["tables"]["hospitality.venueRows"]["added"] == 1, added
+    spine = case(_lane_tables(a=bump("spine.expenses", 0)))
+    assert spine["industries"] == ["trd"] and spine["companies"] == ["Shacman"], spine
+    spine2 = case(_lane_tables(a=bump("spine.expenses", 0), b=bump("spine.expenses", 1)))
+    assert spine2["industries"] == ["trd", "ins"], spine2
+    reorder = case(_lane_tables(a=lambda t: t["hospitality.venueRows"].reverse()))
+    assert reorder["industries"] == ["hsp"] and reorder["tables"]["hospitality.venueRows"].get("reordered") == 2, reorder
+    no_co = case(_lane_tables(a=lambda t: t["hospitality.venueRows"][0].update(amount=2.0, company=None)))
+    assert no_co["industries"] == ["hsp"] and no_co["companies"] == "all", no_co
+    # A row is also its company's and its sister counterparty's: Holding's sister legs are a resort's rows against WTC
+    # (the 1,040 real ones all are), and a spine row moved to another industry's company is that industry's too.
+    leg_row = case(_lane_tables(a=bump("holding.sisterExternalLegs", 1)))
+    assert leg_row["industries"] == ["mfg", "hsp", "hld"] and leg_row["companies"] == ["Palms"], leg_row
+    moved = case(_lane_tables(a=lambda t: t["spine.expenses"][0].update(company="Palms")))
+    assert moved["industries"] == ["hsp", "trd"], moved
+    own = case(_lane_tables(a=bump("holding.sisterExternalLegs", 0)))
+    assert own["industries"] == ["hld"], own
+    person = case(_lane_tables(a=lambda t: t["spine.expenses"][0].update(counterparty="An Outside Party", amount=8.0)))
+    assert person["industries"] == ["trd"], "an outside counterparty adds no industry"
+    typed = case(_lane_tables(a=lambda t: t["trading.salesRows"][0].update(amount=7)))
+    assert typed["industries"] == ["trd"], "7 instead of 7.0 is a change (plain equality would miss it)"
+    flagged = json.loads(v1)
+    flagged["tables"]["trading.salesRows"]["p"] = 1
+    assert fp(v1, json.dumps(flagged).encode("utf-8"))["industries"] == "all", "a table flag this reader does not know"
+    assert rdo.industries_seed_footprint(v1, _pack_ind(_lane_tables(a=bump("hospitality.venueRows")), legacy={"OLD-SH-1": "SH-1"}), {})["industries"] == "all", \
+        "with no company table every company is unknown: nothing is carried"
+    for label, tables, kw in (
+        ("a company the gate filter does not know", _lane_tables(a=lambda t: t["hospitality.venueRows"][0].update(company="Cedars", amount=3.0)), {}),
+        ("a spine row no industry owns", _lane_tables(a=lambda t: t["spine.expenses"].append({"id": "x-1", "company": "Blanca"})), {}),
+        ("a table no industry owns", _lane_tables(a=lambda t: t.update({"shared.rates": [{"id": "r1"}]})), {}),
+        ("the cutoff date", _lane_tables(), {"cutoff": "2026-12-01"}),
+        ("a row without an id", _lane_tables(a=lambda t: t["hospitality.venueRows"].append({"company": "Blanca", "amount": 1.0})), {}),
+        ("two rows under one id", _lane_tables(a=lambda t: t["hospitality.venueRows"].append({"id": "HSP-1", "company": "Blanca", "amount": 2.0})), {}),
+        ("a legacy id whose row is gone", _lane_tables(), {"legacy": {"OLD-SH-1": "SH-1", "OLD-X": "Blanca"}}),
+        ("the legacy map retired", _lane_tables(), {"legacy": None}),
+    ):
+        got = fp(v1, _pack_ind(tables, **({"legacy": {"OLD-SH-1": "SH-1"}} | kw)))
+        assert got["industries"] == "all" and got["why"], (label, got)
+    leg = case(_lane_tables(), legacy={"OLD-SH-1": "SH-1", "OLD-HSP-1": "HSP-1"})
+    assert leg["industries"] == ["hsp"] and leg["tables"] == {"legacy_id_map": {"changed": 1}}, leg
+    for same in (_pack_ind(_LANE_TABLES_V1, legacy={"OLD-SH-1": "SH-1"}, gen="2026-12-09T00:00:00Z"),
+                 _pack_ind(_LANE_TABLES_V1, legacy={"OLD-SH-1": "SH-1"}, reverse_pool=True)):
+        assert same != v1
+        got = fp(v1, same)
+        assert got["industries"] == [] and got["why"], got
+    assert fp(v1, b"not json")["industries"] == "all" and fp(b"{}", v1)["industries"] == "all"
+    print("ok   industries seed footprint: a row is its table's (or spine id's), its company's and its sister counterparty's; anything unowned, unknown, shared or unreadable = all")
+
+    import gate_manifest as GM  # noqa: E402
+    import release_batch as rb  # noqa: E402
+    assert tuple(rdo.DATA_LANES) == tuple(GM.ALL_INDUSTRIES), "the lanes are the gate filter's industries, in its order"
+    assert (rdo.POST_SWEEP_MAX_RELEASES, rdo.POST_SWEEP_MAX_AGE_S) == (rb.POST_SWEEP_MAX_RELEASES, rb.POST_SWEEP_MAX_AGE_S)
+    assert (rdo.POST_SWEEP_MAX_RELEASES_ENV, rdo.POST_SWEEP_MAX_AGE_ENV, rdo.BATCH_LOG_ENV) == (
+        rb.POST_SWEEP_MAX_RELEASES_ENV, rb.POST_SWEEP_MAX_AGE_ENV, rb.BATCH_LOG_ENV)
+    assert rdo.LANE_LABELS == rb._DATA_LANE_LABELS
+    now = rl._now()
+
+    def ent(i: int, state: str = "pending", *, age_s: int = 60, sha: str = "", **extra) -> dict:
+        at = rl._iso(now - __import__("datetime").timedelta(seconds=age_s))
+        return {"id": f"e{i}", "state": "shipped", "shippedAt": at,
+                "postDeploySweep": {"state": state, "siteSha": sha or f"{i:040x}", "appSha": f"{i + 100:040x}", "queuedAt": at,
+                                    **({"failedGate": "isabi-app/build/verify_x.mjs"} if state == "failed" else {})}, **extra}
+
+    orig_lock_mod = rdo.lock_mod
+    rdo.lock_mod = lambda: rl
+    try:
+        lines = {
+            "empty": [], "three": [ent(1), ent(2), ent(3)], "cap": [ent(1), ent(2), ent(3), ent(4, "running")],
+            "same release twice": [ent(1), ent(2), ent(3), dict(ent(4, sha=f"{3:040x}"), postDeploySweep=ent(3)["postDeploySweep"])],
+            "failed": [ent(1, "failed"), ent(2)], "old": [ent(1, age_s=rb.POST_SWEEP_MAX_AGE_S + 5)],
+            "swept": [ent(1, "ok"), ent(2, "ok")], "stopwatch": [ent(1, stopwatchClaim=True), ent(2, "failed", stopwatchClaim=True)],
+            "not shipped": [dict(ent(1), state="waiting"), {"id": "w", "state": "waiting"}, {"id": "s", "state": "shipped"}],
+        }
+        for label, line in lines.items():
+            mine, theirs = rdo.sweep_debt(line, now=now), rb._sweep_debt_status(line, now=now)
+            for k in ("frozen", "unsweptReleases", "oldestAgeS", "forceFull"):
+                assert mine[k] == theirs[k], (label, k, mine, theirs)
+            assert bool(mine["reason"]) == bool(theirs["reason"]) == mine["forceFull"], (label, mine, theirs)
+        assert rdo.sweep_debt(lines["cap"], now=now)["forceFull"] and not rdo.sweep_debt(lines["three"], now=now)["forceFull"]
+        assert rdo.sweep_debt(lines["same release twice"], now=now)["unsweptReleases"] == 3
+        os.environ[rdo.POST_SWEEP_MAX_RELEASES_ENV] = "2"
+        try:
+            assert rdo.sweep_debt(lines["three"], now=now)["forceFull"] and rb._sweep_debt_status(lines["three"], now=now)["forceFull"]
+        finally:
+            os.environ.pop(rdo.POST_SWEEP_MAX_RELEASES_ENV, None)
+    finally:
+        rdo.lock_mod = orig_lock_mod
+    print("ok   sweep debt: the data lanes count it as the release line does (cap, age, a failed sweep, one release = one)")
+
+    # The real lists at HEAD: every lane runs every seed gate the manifest does not give away, and only listed gates.
+    import sync_app as sa  # noqa: E402
+    known = {(g[0], g[1]) for g in (*sa.RELEASE_GATES, *sa.SEED_RELEASE_GATES)}
+    man = GM.load_gate_manifest()
+    for lane in rdo.DATA_LANES:
+        gates = rdo.lane_gates(lane)
+        if not gates:
+            continue  # a HEAD that cannot be read here (the gate runs in a tree without git): nothing to compare
+        assert {(g[0], g[1]) for g in gates} <= known, (lane, gates)
+        walk = set(rdo.lane_industries(lane))
+        for g in sa.SEED_RELEASE_GATES:
+            cov = GM.gate_manifest_entry(GM.normalize_gate_key(g[0], g[1]), man).get("covers", "all")
+            assert ((g[0], g[1], g[2]) in gates) == (cov == "all" or bool(walk & set(cov))), (lane, g, cov)
+        extra = [g for g in gates if (g[0], g[1], g[2]) not in set(sa.SEED_RELEASE_GATES)]
+        assert all(walk & set(GM.gate_manifest_entry(GM.normalize_gate_key(g[0], g[1]), man)["covers"]) for g in extra), (lane, extra)
+        assert lane != "mfg" or not extra, "the Manufacturing lane keeps its seed gates and adds none"
+        named = [g for g in sa.RELEASE_GATES
+                 if isinstance(GM.gate_manifest_entry(GM.normalize_gate_key(g[0], g[1]), man).get("covers"), list)
+                 and walk & set(GM.gate_manifest_entry(GM.normalize_gate_key(g[0], g[1]), man)["covers"])]
+        assert lane == "mfg" or all((g[0], g[1], g[2]) in gates for g in named), (lane, "a gate named for a walked industry is missing")
+    print("ok   lane gates at HEAD: the seed gates that cover the lane, plus every release gate the manifest names for an industry it walks")
+
+
+def _write_manifest(path: Path, man: dict) -> None:
+    path.write_text(
+        "// generated\n(typeof self!=='undefined'?self:window).__MFG_SEED_MANIFEST=" + json.dumps(man, separators=(",", ":")) + ";\n",
+        encoding="utf-8")
+
+
+def _run_data_lane_tests(base: Path) -> None:
+    """Release Lanes Phase 7: a sibling top-up rides its own lane; lanes off = the release as before."""
+    import re as _re
+
+    import release_batch as rb  # noqa: E402
+
+    site, app, out_dir = _seed_pair_repos(base / "lanes")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    leg = {"OLD-SH-1": "SH-1"}
+    ind_v1 = _pack_ind(_LANE_TABLES_V1, legacy=leg)
+    i1 = _sha10(ind_v1)
+    man = rdo.parse_manifest((site / "app" / "js" / "seed_manifest.js").read_text(encoding="utf-8"))
+    man.update(industriesHash=i1, industries=f"./js/seed_industries.json?d={i1}", apiIndustries=f"./api/seed/industries?d={i1}",
+               industries_generated_at="2026-11-01T00:00:00Z")
+
+    def app_topup(msg: str, *, ind: bytes | None = None, core: bytes | None = None, db: bytes | None = None,
+                  manifest: bool = True, commit: bool = True) -> str:
+        """What a top-up leaves in isabi-app: the seed files and its own manifest naming them, committed."""
+        for rel, data in (("js/seed_industries.json", ind), ("js/seed_core.json", core), ("data/mfg.db", db)):
+            if data is not None:
+                (app / rel).write_bytes(data)
+        if manifest:
+            h = {k: _sha10((app / "js" / f"seed_{k}.json").read_bytes()) for k in ("core", "records", "industries")}
+            _write_manifest(app / "js" / "seed_manifest.js", {
+                "generated_at": "2026-11-18T10:00:00Z", "core": f"./js/seed_core.json?d={h['core']}",
+                "records": f"./js/seed_records.json?d={h['records']}", "industries": f"./js/seed_industries.json?d={h['industries']}",
+                "apiCore": f"./api/seed/core?d={h['core']}", "apiRecords": f"./api/seed/records?d={h['records']}",
+                "apiIndustries": f"./api/seed/industries?d={h['industries']}",
+                "coreHash": h["core"], "recordsHash": h["records"], "industriesHash": h["industries"]})
+        if commit:
+            _git(app, "add", "-A")
+            _git(app, "commit", "-q", "-m", msg)
+        return _git(app, "rev-parse", "HEAD")
+
+    (app / "css").mkdir(exist_ok=True)
+    (app / "css" / "app.css").write_bytes(b"body{}\n")
+    for name, body in (("g_all.py", "all"), ("g_mfg.py", "mfg"), ("g_hsp.py", "hsp"), ("g_trd.py", "trd"),
+                       ("g_hld.py", "hld"), ("g_wide.py", "wide")):
+        (app / "build" / name).write_text(
+            "import os\n"
+            f"open(os.environ['TEST_LANE_LOG'], 'a', encoding='utf-8').write('{body}:' + os.environ.get('ISABI_GATE_INDUSTRIES', '-') + '\\n')\n"
+            "print('PASS')\n", encoding="utf-8")
+    app_topup("packed industries seed, manifest, lane gate stubs", ind=ind_v1)
+    app_origin = base / "app-origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(app_origin)], check=True)
+    _git(app, "remote", "add", "origin", str(app_origin))
+
+    def app_push() -> None:   # the top-up commit reaches isabi-app's main (what the flow does after pages)
+        _git(app, "push", "-q", "origin", "HEAD:refs/heads/main")
+        _git(app, "fetch", "-q", "origin")
+
+    app_push()
+    _write_manifest(site / "app" / "js" / "seed_manifest.js", man)
+    (site / "build").mkdir(exist_ok=True)
+    (site / "build" / "_gate_scope.mjs").write_bytes((HERE / "_gate_scope.mjs").read_bytes())
+    (site / "build" / "sync_app.py").write_text(
+        "RELEASE_GATES = (\n"
+        "    ('isabi-app', 'build/g_all.py', 'python'), ('isabi-app', 'build/g_mfg.py', 'python'),\n"
+        "    ('isabi-app', 'build/g_hsp.py', 'python'), ('isabi-app', 'build/g_trd.py', 'python'),\n"
+        "    ('isabi-app', 'build/g_hld.py', 'python'), ('isabi-app', 'build/g_wide.py', 'python'),\n)\n"
+        "SEED_RELEASE_GATES = (('isabi-app', 'build/g_all.py', 'python'), ('isabi-app', 'build/g_mfg.py', 'python'))\n",
+        encoding="utf-8")
+    (site / "build" / "gate_manifest.json").write_text(json.dumps({"schemaVersion": 1, "gates": {
+        "isabi-app/build/g_mfg.py": {"covers": ["mfg"]}, "isabi-app/build/g_hsp.py": {"covers": ["hsp"]},
+        "isabi-app/build/g_trd.py": {"covers": ["mfg", "trd"]}, "isabi-app/build/g_hld.py": {"covers": ["mfg", "hld"]},
+        "isabi-app/build/g_wide.py": {"covers": "all"},
+    }}), encoding="utf-8")
+    (site / "build" / "stage_pages_bundle.py").write_text(
+        "import pathlib\n"
+        "ISABI_ROOT = pathlib.Path(__file__).resolve().parent.parent\n"
+        "def stage_pages_bundle(dest):\n"
+        "    n = 0\n"
+        "    for rel in ('index.html', '_headers', '_routes.json', 'app/index.html', 'app/sw.js', 'app/js/app.js', 'app/js/seed_manifest.js'):\n"
+        "        p = pathlib.Path(dest) / rel\n"
+        "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        src = ISABI_ROOT / rel\n"
+        "        p.write_bytes(src.read_bytes() if src.is_file() else b'x')\n"
+        "        n += 1\n"
+        "    return n\n", encoding="utf-8")
+    _git(site, "add", "-A")
+    _git(site, "commit", "-q", "-m", "manifest names the packed industries seed; gate lists")
+
+    names = ("ISABI", "ISABI_APP", "WORKTREES", "mods", "_run_node_suite", "git", "read_release_line", "lock_mod", "live_manifest",
+             "live_updated_at", "subprocess")
+    saved = {k: getattr(rdo, k) for k in names}
+    saved_env = {k: os.environ.pop(k, None) for k in (rdo.DATA_LANES_ENV, "ISABI_GATE_INDUSTRIES", "ISABI_GATE_VIEWS", rdo.BATCH_LOG_ENV)}
+    lane_log = base / "lane_gates.log"
+    os.environ["TEST_LANE_LOG"] = str(lane_log)
+    os.environ[rdo.BATCH_LOG_ENV] = str(base / "lane-batches.log")
+    suite_env: list[str] = []
+    events: list[str] = []       # what reached the release line and the live side, in order
+    room: dict[str, dict] = {}   # the release line
+    line_now: list = ["room"]    # "room", a list of entries, or None (unreadable)
+    live: list = [dict(man)]     # what the live site serves; None = unreadable
+    try:
+        rdo.ISABI, rdo.ISABI_APP, rdo.WORKTREES = site, app, base / "_wt"
+        real_isabi = saved["ISABI"]
+        rdo.git = lambda args, cwd=site, text=True, input_bytes=None, check=True: subprocess.run(
+            ["git", *args], cwd=str(site if cwd == real_isabi else cwd), capture_output=True,
+            text=text if input_bytes is None else False, input=input_bytes, check=check)
+        rdo.read_release_line = lambda: (list(room.values()) if line_now[0] == "room" else line_now[0])
+        rdo.live_updated_at = lambda: "u1"
+
+        def live_manifest() -> dict:
+            if live[0] is None:
+                raise OSError("offline")
+            return dict(live[0])
+
+        rdo.live_manifest = live_manifest
+
+        versions: dict[str, str] = {}
+
+        def cf(method, sub, payload=None, **_kw):
+            if method == "GET":
+                return {"entries": [{"id": k, "version": versions.get(k, "v1"), "entry": v} for k, v in room.items()]}
+            eid = payload["entryId"]
+            assert payload["entry"] is not None, "the data lanes never take an entry off the line"
+            if payload["expectedVersion"] == "":
+                if eid in room:
+                    return {"ok": True, "swapped": False, "currentVersion": versions.get(eid, "v1"), "currentEntry": room[eid]}
+                room[eid], versions[eid] = payload["entry"], "v1"
+                events.append("debt")
+                return {"ok": True, "swapped": True, "version": "v1", "entry": payload["entry"]}
+            if eid not in room or versions.get(eid, "v1") != payload["expectedVersion"]:
+                return {"ok": True, "swapped": False, "currentVersion": versions.get(eid, ""), "currentEntry": room.get(eid)}
+            room[eid], versions[eid] = payload["entry"], versions.get(eid, "v1") + "+"
+            events.append("debt-moved")
+            return {"ok": True, "swapped": True, "version": versions[eid], "entry": payload["entry"]}
+
+        fake_lock = types.SimpleNamespace(
+            _release_backend=lambda _c: "cloudflare", _cf_request=cf, _iso=rl._iso, _now=rl._now, _parse_iso=rl._parse_iso,
+            claim_deploy_or_exit=lambda *_a, **_k: events.append("claim-deploy"))
+        rdo.lock_mod = lambda: fake_lock
+        deploy_rc = [0]
+        after_deploy: list = [None]
+
+        def fake_run(argv, **_kw):
+            events.append("deploy")
+            if after_deploy[0] is not None:
+                after_deploy[0]()
+            return subprocess.CompletedProcess(argv, deploy_rc[0], stdout="deployed" if deploy_rc[0] == 0 else "", stderr="")
+
+        sha_of = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()  # noqa: E731
+        (out_dir / "pending.json").write_text("{}", encoding="utf-8")
+        (out_dir / "schema.sql").write_text("-- schema\n", encoding="utf-8")
+        fake_e = types.SimpleNamespace(
+            OUT_DIR=out_dir, file_sha256=sha_of, DB_PATH=app / "data" / "mfg.db", SNAPSHOT_JSON=app / "data" / "mfg_snapshot.json",
+            PENDING_MANIFEST_JSON=out_dir / "pending.json", SCHEMA_SQL=out_dir / "schema.sql", promote_pending_manifest=lambda: False)
+        edge_meta: dict = {}
+        fake_d = types.SimpleNamespace(
+            build_env=lambda: {}, ensure_logged_in=lambda _e: (True, "acct"), load_edge_meta=lambda: dict(edge_meta),
+            save_edge_meta=lambda m: (edge_meta.clear(), edge_meta.update(m)),
+            run_wrangler=lambda args, _env, check=True: (events.append("write:" + " ".join(args[:2])), subprocess.CompletedProcess(args, 0, "ok", ""))[1],
+            _upload_one_batch=lambda *_a: events.append("write:batch"),
+            check_checkout_not_behind_origin=lambda *_a, **_k: None, wrangler_bin=lambda _e: "wrangler",
+            wrangler_retry_delays=lambda: [], wrangler_failure_is_transient=lambda _r: False, wrangler_failure_reason=lambda _r: "")
+        rdo.mods = lambda: (fake_e, fake_d)
+
+        def export_stamp() -> None:   # what the export stage leaves for upload (no D1 batch: only the schema is applied)
+            (out_dir / "dataonly_export_stamp.json").write_text(json.dumps({
+                "db_sha256": sha_of(fake_e.DB_PATH), "snapshot_sha256": sha_of(fake_e.SNAPSHOT_JSON),
+                "industries_sha256": sha_of(app / "js" / "seed_industries.json"), "pending_sha256": sha_of(fake_e.PENDING_MANIFEST_JSON),
+                "batches": {}, "live_updated_at": "u1", "head": rdo.head_sha()}), encoding="utf-8")
+
+        def suite(cwd: Path) -> int:
+            suite_env.append(os.environ.get("ISABI_GATE_INDUSTRIES", "-"))
+            return 0
+
+        rdo._run_node_suite = suite
+
+        def quiet():
+            return contextlib.redirect_stdout(io.StringIO())
+
+        def gate_log() -> list[str]:
+            return lane_log.read_text(encoding="utf-8").splitlines() if lane_log.is_file() else []
+
+        def stopped(fn, *a, **kw) -> str:
+            try:
+                with quiet():
+                    fn(*a, **kw)
+            except SystemExit as exc:
+                return str(exc) or "exit"
+            return ""
+
+        def allowed(stage: str = "upload"):
+            with quiet():
+                got = rdo.require_narrow_release_allowed(stage)
+            return got
+
+        assert [g[1] for g in rdo.lane_gates("hsp")] == ["build/g_all.py", "build/g_hsp.py", "build/g_hld.py"], "a lane runs the gates named for every industry it walks"
+        assert [g[1] for g in rdo.lane_gates("mfg")] == ["build/g_all.py", "build/g_mfg.py"]
+        assert [g[1] for g in rdo.lane_gates("trd")] == ["build/g_all.py", "build/g_trd.py", "build/g_hld.py"]
+        assert [g[1] for g in rdo.lane_gates("hld")] == ["build/g_all.py", "build/g_hld.py"]
+
+        # 1. Nothing changed, then a Hospitality-only change: committed in isabi-app (seed AND manifest), its lane, its walk, its gates, its own stamp.
+        assert rdo.plan_data_release()["lane"] == "" and not rdo.plan_data_release()["note"] and rdo.release_sweep_claim() is None
+        head0, app0 = rdo.head_sha(), _git(app, "rev-parse", "HEAD")
+        ind_v2 = _pack_ind(_lane_tables(a=lambda t: t["hospitality.venueRows"][0].update(amount=42.0)), legacy=leg)
+        i2 = _sha10(ind_v2)
+        app_topup("", ind=ind_v2, commit=False)
+        plan = rdo.plan_data_release()
+        assert (plan["lane"], plan["narrow"], plan["carry"], plan["walk"], plan["companies"]) == ("hsp", True, True, ["hsp", "hld"], ["Blanca"]), plan
+        msg = stopped(rdo.stage_commit, "hsp topup")
+        assert "could not test it at isabi-app's HEAD" in msg and "uncommitted in isabi-app" in msg and rdo.head_sha() == head0 and not suite_env, msg
+        _git(app, "add", "js/seed_industries.json")
+        _git(app, "commit", "-q", "-m", "the seed, without the top-up's manifest")
+        msg = stopped(rdo.stage_commit, "hsp topup")
+        assert "own js/seed_manifest.js names industriesHash" in msg and rdo.head_sha() == head0 and not suite_env, msg
+        _git(app, "reset", "-q", "--soft", app0)
+        app_hsp = app_topup("hospitality top-up", ind=ind_v2)
+        with quiet():
+            rdo.stage_commit("hsp topup")
+        assert suite_env == ["hsp,hld"] and gate_log() == ["all:hsp,hld", "hsp:hsp,hld", "hld:hsp,hld"], (suite_env, gate_log())
+        assert "ISABI_GATE_INDUSTRIES" not in os.environ, "the lane's filter must not outlive its run"
+        head1 = rdo.head_sha()
+        hm1 = rdo.head_manifest()
+        c1 = hm1["coreHash"]
+        assert head1 != head0 and hm1["industriesHash"] == i2 and hm1["apiIndustries"].endswith(f"?d={i2}") and hm1["industries"].endswith(f"?d={i2}")
+        assert hm1["industries_generated_at"] == "2026-12-01T00:00:00Z" and hm1["coreHash"] == man["coreHash"]
+        idx1 = rdo.head_blob("app/index.html").decode("utf-8")
+        assert idx1.count("seed_manifest.js") == 1 and f"seed_manifest.js?v=19.6.999&amp;d={c1}&amp;i={i2}\"" in idx1, idx1
+        assert "Data-Lane: hsp narrowed" in _git(site, "log", "-1", "--format=%B")
+        assert (out_dir / "dataonly_lane_stamp_hsp.json").is_file() and not (out_dir / "dataonly_suite_stamp.json").exists()
+        hsp_claim = {"lane": "hsp", "mode": "narrowed", "industries": ["hsp"], "carried": True}
+        assert rdo.release_sweep_claim() == hsp_claim and not room and not events
+        print("ok   a Hospitality-only top-up rides its lane: seed and manifest committed in isabi-app first, walks hsp + hld, runs their gates, commits the industries hash and &i=, says narrowed")
+
+        # 1b. The claim is measured against the live site: it survives a lost trailer and a push; offline every release commit in reach counts.
+        _git(site, "commit", "-q", "--amend", "-m", "x")
+        assert rdo.release_sweep_claim() == {"lane": "", "mode": "narrowed", "industries": [], "carried": True}, "a new industries seed owes the sweep whatever the message says"
+        msg = stopped(rdo.require_narrow_release_allowed, "upload")
+        assert "no Data-Lane line" in msg and "reset to origin/main and run commit again" in msg and not room, msg
+        _git(site, "reset", "-q", "--hard", head1)
+        origin = base / "site-origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        _git(site, "remote", "add", "origin", str(origin))
+        _git(site, "push", "-q", "origin", f"{head0}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        live[0] = None
+        assert rdo.release_sweep_claim() == hsp_claim, "offline: the unpushed release commit carries the claim"
+        _git(site, "push", "-q", "origin", f"{head1}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        assert rdo.release_sweep_claim() == dict(hsp_claim, carried=False), "offline and already pushed: its release commit still carries the claim"
+        (site / "build" / "later.txt").write_text("x\n", encoding="utf-8")
+        man_later = dict(hm1, generated_at="2026-12-02T00:00:00Z")
+        _write_manifest(site / "app" / "js" / "seed_manifest.js", man_later)
+        _git(site, "add", "-A")
+        _git(site, "commit", "-q", "-m", "a later release commit on top (no lane line)")
+        assert rdo.release_sweep_claim() == dict(hsp_claim, carried=False), "offline: a narrowed commit under a later one still counts"
+        live[0] = dict(man)
+        assert rdo.release_sweep_claim() == hsp_claim, "pushed before it was deployed, with a commit on top: still owed (the site serves the old seeds)"
+        later_sha = rdo.head_sha()
+        _git(site, "reset", "-q", "--hard", head1)
+        assert rdo.release_sweep_claim() == hsp_claim
+        _git(site, "push", "-q", "origin", f"{later_sha}:refs/heads/main")      # main moved on, and this commit lost its line
+        _git(site, "commit", "-q", "--amend", "-m", "x")
+        msg = stopped(rdo.require_narrow_release_allowed, "upload")
+        assert "HEAD is behind origin/main" in msg and "reset to origin/main and run commit again" in msg and not room, msg
+        _git(site, "reset", "-q", "--hard", head1)
+        _git(site, "push", "-q", "--force", "origin", f"{head1}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        live[0] = dict(hm1)
+        assert rdo.release_sweep_claim() is None and allowed("pages") is None and not room, "what HEAD names is live: nothing more is owed"
+        live[0] = dict(man)
+        print("ok   the claim is read against the live site: an amended message, a pushed commit, a commit on top and an unreadable site all keep it; a deployed release owes nothing more")
+
+        # 1c. Every live write stops, with nothing written and no debt recorded, while the lane is closed or the sweep could not test the release.
+        export_stamp()
+        now = rl._now()
+        pend = lambda i: {"id": f"p{i}", "state": "shipped", "shippedAt": rl._iso(now),  # noqa: E731
+                          "postDeploySweep": {"state": "pending", "siteSha": f"{i:040x}", "queuedAt": rl._iso(now)}}
+        capped = [pend(i) for i in range(4)]
+        failed_other = dict(pend(9), postDeploySweep={"state": "failed", "failedGate": "g"})
+        own = lambda state, sha=head1: {"id": "mine", "state": "shipped", "site": {"sha": sha}, "dataLane": {"seeds": rdo._release_seeds()},  # noqa: E731
+                             "postDeploySweep": {"state": state}}
+        events.clear()
+        stages = ((rdo.stage_upload, "Nothing was written"), (rdo.stage_r2, "seeds were not uploaded"), (rdo.stage_pages, "Nothing was deployed"))
+        for label, line, want in (("cap", capped, "debt cap"), ("failed sweep", [failed_other], "FAILED"), ("unreadable line", None, "cannot be read"),
+                                  ("own debt on the line, another sweep failed", [own("pending"), failed_other], "FAILED"),
+                                  ("own sweep failed", capped[:1] + [own("failed")], "FAILED")):
+            line_now[0] = line
+            for stage_fn, state in stages:
+                msg = stopped(stage_fn)
+                assert want in msg and state in msg and "would owe the post-deploy sweep" in msg, (label, stage_fn.__name__, msg)
+                assert events == [] and not room, (label, stage_fn.__name__, events, list(room))
+            if want == "FAILED":
+                assert "release it through the code line (its full run clears the failed sweep)" in msg, msg
+        line_now[0] = capped + [own("pending")]
+        assert allowed("pages") == dict(hsp_claim, entry=room and list(room)[0]), "its own debt on the line: the count and age caps no longer stop this release"
+        room.clear()
+        events.clear()
+        line_now[0] = "room"
+
+        def app_problem(want: str) -> None:
+            for stage_fn, state in stages:
+                msg = stopped(stage_fn)
+                assert want in msg and state in msg, (want, stage_fn.__name__, msg)
+                assert events == [] and not room, (want, stage_fn.__name__, events, list(room))
+
+        _git(app, "reset", "-q", "--soft", app0)                       # the top-up is not committed at all
+        app_problem("uncommitted in isabi-app")
+        _git(app, "reset", "-q", "--soft", app_hsp)
+        _git(app, "checkout", "-q", "-b", "peer", "refs/remotes/origin/main")   # isabi-app's main moved: HEAD is behind it
+        (app / "css" / "app.css").write_bytes(b"body{margin:0}\n")
+        _git(app, "commit", "-q", "-am", "a peer's code change")
+        _git(app, "push", "-q", "origin", "peer:refs/heads/main")
+        _git(app, "checkout", "-q", "-")
+        app_problem("does not contain its origin/main")
+        _git(app, "push", "-q", "--force", "origin", f"{app0}:refs/heads/main")
+        (app / "build" / "g_wide.py").write_text("print('PASS')  # a code edit riding on the top-up\n", encoding="utf-8")
+        _git(app, "commit", "-q", "-am", "code on top of the top-up")
+        app_problem("more than top-up data over its main: build/g_wide.py")
+        _git(app, "reset", "-q", "--hard", app_hsp)
+        ind_peer = _pack_ind(_lane_tables(a=lambda t: t["trading.salesRows"][0].update(amount=11.0)), legacy=leg)
+        app_topup("a peer's trading top-up (landed first)", ind=ind_peer)
+        app_topup("this top-up, built on the older seed", ind=ind_v2)
+        live[0] = dict(man, industriesHash=_sha10(ind_peer))
+        app_problem("this release changes Hospitality, Trading, not Hospitality only")
+        live[0] = dict(man)
+        _git(app, "reset", "-q", "--hard", app_hsp)
+        assert events == [] and not room, f"a stopped stage writes nothing and records no debt, got {events}"
+        print("ok   upload, r2 and pages stop with nothing written: debt cap, a failed sweep (even with the own debt on the line), unreadable line, "
+              "isabi-app uncommitted / behind its main / carrying code, footprint moved since the check")
+
+        # 1d. The debt goes on the line before the first live write, once per release commit, and stays whatever happens after.
+        rdo.RELEASE_HOLDER = "theo-topup"   # (--holder, as main() sets it)
+        try:
+            with quiet():
+                rdo.stage_upload()
+        finally:
+            rdo.RELEASE_HOLDER = ""
+        assert events == ["debt", "write:d1 execute"], events
+        (entry,) = room.values()
+        assert _re.fullmatch(r"\d{8}T\d{6}Z-data[0-9a-f]{8}", entry["id"]) and rb._id_time(entry["id"]) is not None and entry["state"] in rb.STATES
+        assert entry["site"] == {"sha": head1} and entry["app"] == {"sha": app_hsp} and entry["holder"] == "theo-topup"
+        assert entry["postDeploySweep"]["state"] == "pending" and (entry["postDeploySweep"]["siteSha"], entry["postDeploySweep"]["appSha"]) == (head1, app_hsp)
+        assert entry["dataLane"] == {"lane": "hsp", "mode": "narrowed", "industries": ["hsp"],
+                                     "seeds": {"coreHash": c1, "recordsHash": hm1["recordsHash"], "industriesHash": i2}} and "Hospitality" in entry["summary"]
+        assert rb._is_data_lane_entry(entry) and rb._data_lane_label(entry) == "data top-up (Hospitality)"
+        assert rb._sweep_debt_status([entry])["unsweptReleases"] == 1 and rdo.sweep_debt([entry])["unsweptReleases"] == 1
+        events.clear()
+        with quiet():
+            rdo.stage_r2()
+        assert events and events[0].startswith("write:r2 object") and len(room) == 1, f"r2 finds the debt there and writes: {events}"
+        events.clear()
+        fake_lock.claim_deploy_or_exit = lambda *_a, **_k: (_ for _ in ()).throw(SystemExit(2))
+        assert stopped(rdo.stage_pages) == "2" and events == [] and len(room) == 1, "not the lock holder: the rows and seeds are written, the debt stays"
+        fake_lock.claim_deploy_or_exit = lambda *_a, **_k: events.append("claim-deploy")
+        rdo.subprocess = types.SimpleNamespace(run=fake_run, DEVNULL=subprocess.DEVNULL, CalledProcessError=subprocess.CalledProcessError)
+        deploy_rc[0] = 1
+        for site_after in (dict(hm1), None, dict(man)):   # the deploy reports a failure: live after all, unreadable, or not live
+            events.clear()
+            after_deploy[0] = lambda s=site_after: live.__setitem__(0, s)
+            assert stopped(rdo.stage_pages) == "1" and events == ["claim-deploy", "deploy"] and len(room) == 1, (site_after, events)
+            live[0] = dict(man)
+        after_deploy[0] = None
+        deploy_rc[0] = 0
+        events.clear()
+        with quiet():
+            rdo.stage_pages(holder="theo-topup")
+        assert events == ["claim-deploy", "deploy"] and len(room) == 1, events
+        row = json.loads((base / "lane-batches.log").read_text(encoding="utf-8").strip())
+        assert (row["event"], row["lane"], row["mode"], row["walk"], row["owesSweep"], row["site"], row["entry"]) == ("data_lane", "hsp", "narrowed", ["hsp", "hld"], True, head1, entry["id"]), row
+        assert isinstance(row["checkSecs"], (int, float)) and row["gates"] == 3, row
+        room.clear()
+        events.clear()
+        with quiet():
+            rdo.stage_pages()     # pages alone (upload and r2 done elsewhere): the debt still goes on the line before the deploy
+        assert events == ["debt", "claim-deploy", "deploy"], events
+        room.clear()
+        events.clear()
+        fake_lock._cf_request = lambda *_a, **_k: (_ for _ in ()).throw(rl.LockError("room down"))
+        export_stamp()   # (the upload above consumed it)
+        for stage_fn, state in stages:
+            msg = stopped(stage_fn)
+            assert "could not be put on the release line" in msg and state in msg and events == [], (stage_fn.__name__, msg, events)
+        fake_lock._cf_request = cf
+        bad_idx = rdo.head_blob("app/index.html").replace(f"&amp;i={i2}".encode("ascii"), b"")
+        (site / "app" / "index.html").write_bytes(bad_idx)
+        _git(site, "add", "-A")
+        _git(site, "commit", "-q", "-m", "index without &i=\n\nData-Lane: hsp narrowed")
+        msg = stopped(rdo.stage_pages)
+        assert "does not point at the industries seed" in msg and "deploy" not in events, (msg, events)
+        _git(site, "reset", "-q", "--hard", head1)
+        room.clear()
+        events.clear()
+        reg = rdo.register_sweep_debt(hsp_claim, head1, "theo-topup")
+        assert reg["created"] and rdo.register_sweep_debt(hsp_claim, head1) == {"id": reg["id"], "created": False, "moved": False} and len(room) == 1
+        # The release commit and the isabi-app commit are made again before they reached main (a rebase the guard
+        # itself asks for when isabi-app's main moved): the same entry is moved to them, so the sweep finds its commits.
+        _git(site, "push", "-q", "--force", "origin", f"{head0}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        _git(app, "commit", "-q", "--amend", "-m", "hospitality top-up (rebased)")
+        app_hsp2 = _git(app, "rev-parse", "HEAD")
+        _git(site, "commit", "-q", "--amend", "-m", "hsp topup (made again)\n\nData-Lane: hsp narrowed")
+        head2 = rdo.head_sha()
+        events.clear()
+        assert app_hsp2 != app_hsp and head2 != head1 and allowed("r2") == dict(hsp_claim, entry=reg["id"])
+        moved = room[reg["id"]]
+        assert events == ["debt-moved"] and len(room) == 1 and moved["site"] == {"sha": head2} and moved["app"] == {"sha": app_hsp2}, (events, moved)
+        assert (moved["postDeploySweep"]["siteSha"], moved["postDeploySweep"]["appSha"], moved["postDeploySweep"]["state"]) == (head2, app_hsp2, "pending")
+        assert moved["dataLane"]["mode"] == "narrowed" and moved["holder"] == "theo-topup"
+        # The same seeds released again after the first release went out (its commit is on main): the earlier debt is
+        # another release's, whether a sweep runs on it or not. A debt of its own, and no waiver of the cap.
+        _git(site, "push", "-q", "--force", "origin", f"{head1}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        for old_state in ("running", "pending"):
+            room.clear()
+            earlier = dict(moved, id="20261201T000000Z-dataearlier", site={"sha": head1},
+                           postDeploySweep=dict(moved["postDeploySweep"], state=old_state, siteSha=head1))
+            room[earlier["id"]] = dict(earlier)
+            events.clear()
+            got = allowed("pages")
+            assert events == ["debt"] and len(room) == 2 and got["entry"] != earlier["id"] and room[earlier["id"]] == earlier, (old_state, events, list(room))
+            assert room[got["entry"]]["site"] == {"sha": head2} and room[got["entry"]]["postDeploySweep"]["state"] == "pending"
+        room.clear()
+        events.clear()
+        line_now[0] = capped + [own("pending", head1)]
+        msg = stopped(rdo.stage_pages)
+        assert "debt cap" in msg and events == [] and not room, f"an earlier release's debt for the same seeds waives nothing: {msg}"
+        line_now[0] = "room"
+        # ... also where origin/main is behind (a stale ref, or main really not holding it yet): the earlier release
+        # is an ancestor of this one, which a commit from before a rebase never is.
+        _git(site, "reset", "-q", "--hard", head1)
+        _git(site, "commit", "-q", "--allow-empty", "-m", "the same seeds, released again on top of the first release")
+        _git(site, "push", "-q", "--force", "origin", f"{head0}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        earlier = dict(moved, id="20261201T000000Z-dataearlier", site={"sha": head1}, postDeploySweep=dict(moved["postDeploySweep"], siteSha=head1))
+        room[earlier["id"]] = dict(earlier)
+        got = allowed("pages")
+        assert events == ["debt"] and len(room) == 2 and got["entry"] != earlier["id"] and room[earlier["id"]] == earlier, (events, list(room))
+        room.clear()
+        events.clear()
+        line_now[0] = capped + [own("pending", head1)]
+        assert "debt cap" in stopped(rdo.stage_pages) and events == [] and not room
+        line_now[0] = "room"
+        # ... and an entry whose commit this checkout does not hold (another PC's release) is never taken for this one's.
+        far = dict(earlier, id="20261201T000000Z-datafaraway0", site={"sha": "f" * 40})
+        room[far["id"]] = dict(far)
+        got = allowed("pages")
+        assert events == ["debt"] and len(room) == 2 and got["entry"] != far["id"] and room[far["id"]] == far, (events, list(room))
+        room.clear()
+        events.clear()
+        line_now[0] = capped + [own("pending", "f" * 40)]
+        assert "debt cap" in stopped(rdo.stage_pages) and events == [] and not room
+        line_now[0] = "room"
+        _git(site, "reset", "-q", "--hard", head1)
+        _git(site, "push", "-q", "--force", "origin", f"{head1}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        _git(app, "reset", "-q", "--hard", app_hsp)
+        # A sweep that fails while the guard's checks run: the line is read once more right before the debt is written.
+        export_stamp()
+        reads: list[int] = []
+        rdo.read_release_line = lambda: (reads.append(1), [] if len(reads) == 1 else [failed_other])[1]
+        msg = stopped(rdo.stage_upload)
+        assert "FAILED" in msg and "Nothing was written" in msg and len(reads) == 2 and events == [] and not room, (msg, reads, events)
+        rdo.read_release_line = lambda: (list(room.values()) if line_now[0] == "room" else line_now[0])
+        _git(site, "reset", "-q", "--hard", head1)
+        _git(app, "reset", "-q", "--hard", app_hsp)
+        fake_lock._release_backend = lambda _c: "git"
+        assert "could not be put on the release line" in stopped(rdo.register_sweep_debt, hsp_claim, head1), "no release room on this checkout"
+        fake_lock._release_backend = lambda _c: "cloudflare"
+        room.clear()
+        events.clear()
+        rdo.subprocess = saved["subprocess"]
+        (out_dir / "dataonly_export_stamp.json").unlink(missing_ok=True)
+        print("ok   the debt goes on the line before the first live write (upload, else r2, else pages), one entry per release (it follows a rebase, never another release's), logged as data_lane, never taken back")
+
+        # 1e. A failed sweep never stages a rollback of data; revert-culprit refuses a data entry.
+        code_e = {"id": "20261212T000000Z-code0001", "state": "shipped", "shippedVersion": "19.6.600"}
+        cmd, note = rb._sweep_failure_notice([entry], None, "isabi-app/build/g_hsp.py")
+        assert cmd == "" and "data top-up (Hospitality)" in note and "no automatic rollback" in note and "code line" in note, (cmd, note)
+        assert rb._sweep_failure_notice([code_e, entry], {"version": "", "entryIds": [entry["id"]]}, "g")[0] == "", "the release blamed is a data top-up"
+        assert "--entry 20261212T000000Z-code0001 --solo" in rb._sweep_failure_notice([code_e, entry], {"version": "19.6.600", "entryIds": [code_e["id"]]}, "g")[0]
+        assert rb._sweep_failure_notice([code_e, entry], None, "g") == (
+            "python build/release_batch.py revert-culprit --from-failed-sweep --solo", "post-deploy sweep failed at g")
+        assert rb._sweep_failure_notice([code_e], {"version": "19.6.600", "entryIds": [code_e["id"]]}, "g")[1] == "culprit v19.6.600 at g"
+        failed = dict(entry, postDeploySweep=dict(entry["postDeploySweep"], state="failed", failedGate="isabi-app/build/g_hsp.py"))
+        orig_rb = (rb.read_state, rb._fetch_main)
+        rb.read_state = lambda _cwd=None: ("", {}, [failed])
+        rb._fetch_main = lambda _repo: None
+        try:
+            for kw in ({"from_failed_sweep": True}, {"entry_id": failed["id"]}):
+                try:
+                    rb.revert_culprit(site, dry=True, **kw)
+                    refusal = ""
+                except rb.BatchError as exc:
+                    refusal = str(exc)
+                assert "never rolled back through the code line" in refusal, (kw, refusal)
+        finally:
+            rb.read_state, rb._fetch_main = orig_rb
+        print("ok   a failed sweep blamed on a data top-up offers no rollback and says how it is put right; revert-culprit refuses a data entry")
+
+        # 2. Independent checking: another lane's data and a release commit landing keep the pass; code voids it.
+        _git(site, "reset", "-q", "--hard", head0)
+        with quiet():
+            rdo.run_desktop_suite_against_new_seed(plan=rdo.plan_data_release())
+        assert len(suite_env) == 1, "the same lane on the same code and data must reuse its pass"
+        core_b = json.dumps({"generated_at": "2026-11-21T00:00:00Z", "rows": 7}).encode("utf-8")
+        app_topup("a Manufacturing top-up landed", core=core_b, db=b"SQLITE-OTHER-LANE")
+        man_b = dict(man, coreHash=_sha10(core_b), core=f"./js/seed_core.json?d={_sha10(core_b)}", apiCore=f"./api/seed/core?d={_sha10(core_b)}")
+        _write_manifest(site / "app" / "js" / "seed_manifest.js", man_b)
+        (site / "app" / "index.html").write_bytes(
+            f'<!doctype html><html><script src="js/seed_manifest.js?v=19.6.999&amp;d={_sha10(core_b)}&amp;i={i1}"></script></html>'.encode("utf-8"))
+        (site / "build" / "notes.txt").write_text("a release tool moved\n", encoding="utf-8")
+        _git(site, "add", "-A")
+        _git(site, "commit", "-q", "-m", "its data-only release commit + a tool")
+        head_b = rdo.head_sha()
+        live[0] = dict(man_b)
+        plan_b = rdo.plan_data_release()
+        assert plan_b["lane"] == "hsp" and plan_b["narrow"], plan_b
+        with quiet():
+            rdo.run_desktop_suite_against_new_seed(plan=plan_b)
+        assert len(suite_env) == 1, "a Manufacturing release landing must keep the Hospitality lane's pass"
+        (app / "css" / "app.css").write_bytes(b"body{color:red}\n")
+        _git(app, "commit", "-q", "-am", "a code change")
+        stopped(rdo.run_desktop_suite_against_new_seed, plan=rdo.plan_data_release())
+        assert len(suite_env) == 2, "a code change must void the lane's pass"
+        _git(app, "reset", "-q", "--hard", "HEAD~1")
+        print("ok   a lane's pass survives another lane's data and release commit, and a tools-only move; a code change voids it")
+
+        # 3. What is not one sibling industry is not carried; the debt cap, a failed sweep and an unreadable line close the lane.
+        def refused(want: str) -> None:
+            p = rdo.plan_data_release()
+            assert not p["carry"] and not p["narrow"] and want in p["note"], (want, p)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rdo.stage_commit("must not carry")
+            assert "Nothing to commit" in buf.getvalue() and rdo.head_sha() == head_b, buf.getvalue()
+
+        both = _pack_ind(_lane_tables(a=lambda t: t["hospitality.venueRows"][0].update(amount=1.5),
+                                      b=lambda t: t["trading.salesRows"][0].update(amount=2.5)), legacy=leg)
+        (app / "js" / "seed_industries.json").write_bytes(both)
+        refused("more than one industry")
+        (app / "js" / "seed_industries.json").write_bytes(_pack_ind(_lane_tables(a=lambda t: t["holding.sisterExternalLegs"][1].update(amount=9.0)), legacy=leg))
+        refused("more than one industry")
+        (app / "js" / "seed_industries.json").write_bytes(_pack_ind(_lane_tables(), legacy=leg, cutoff="2026-12-05"))
+        refused("cannot be given to one industry")
+        (app / "js" / "seed_industries.json").write_bytes(ind_v2)
+        line_now[0] = capped
+        refused("debt cap")
+        line_now[0] = [failed_other]
+        refused("FAILED")
+        line_now[0] = None
+        refused("cannot be read")
+        line_now[0] = "room"
+        os.environ[rdo.DATA_LANES_ENV] = "trd,re"
+        refused("switched off")
+        os.environ.pop(rdo.DATA_LANES_ENV, None)
+        print("ok   two industries, a resort's sister leg, the cutoff date, the debt cap, a failed sweep, an unreadable line, a lane switched off: not carried, as before")
+
+        # 3b. ISABI_DATA_LANES=off is the release as it was: plan, text, environment, index bytes, message, stamp.
+        os.environ[rdo.DATA_LANES_ENV] = "off"
+        p_off = rdo.plan_data_release()
+        assert p_off == dict(p_off, on=False, lane="", narrow=False, carry=False, note=""), p_off
+        buf_off = io.StringIO()
+        with contextlib.redirect_stdout(buf_off):
+            rdo.stage_commit("switch off")
+        assert buf_off.getvalue().strip() == f"Nothing to commit: HEAD already names core {_sha10(core_b)} / records {man['recordsHash']}", buf_off.getvalue()
+        core_off = json.dumps({"generated_at": "2026-11-21T06:00:00Z", "rows": 70}).encode("utf-8")
+        app_topup("", ind=ind_v1, core=core_off, manifest=False, commit=False)   # as before the lanes: nothing asks for an isabi-app commit
+        idx_before = rdo.head_blob("app/index.html")
+        n_suite, n_gate = len(suite_env), len(gate_log())
+        (out_dir / "dataonly_suite_stamp.json").unlink(missing_ok=True)
+        os.environ["ISABI_GATE_INDUSTRIES"] = "hsp"     # inherited: with the lanes off the environment is left as it is
+        buf_off = io.StringIO()
+        with contextlib.redirect_stdout(buf_off):
+            rdo.stage_commit("mfg topup, switch off")
+        assert os.environ.pop("ISABI_GATE_INDUSTRIES") == "hsp"
+        assert suite_env[n_suite:] == ["hsp"] and gate_log()[n_gate:] == ["all:hsp", "mfg:hsp"], (suite_env, gate_log())
+        out_txt = buf_off.getvalue()
+        assert "lane" not in out_txt.lower() and "NOTE" not in out_txt and "&i=" not in out_txt, out_txt
+        assert f"[data-only] Running desktop suite (node build/verify_mfg.mjs) against candidate seed {_sha10(core_off)}/{man['recordsHash']}..." in out_txt
+        assert f"app/index.html loads seed_manifest.js?v=19.6.999&d={_sha10(core_off)}\n" in out_txt, out_txt
+        # (an &i= left by an earlier lanes-on release goes with the d= it belonged to: the URL names this release only)
+        assert rdo.head_blob("app/index.html") == idx_before.replace(f"&amp;d={_sha10(core_b)}&amp;i={i1}".encode("ascii"), f"&amp;d={_sha10(core_off)}".encode("ascii"))
+        assert _git(site, "log", "-1", "--format=%B").strip() == "mfg topup, switch off"
+        stamp_off = json.loads((out_dir / "dataonly_suite_stamp.json").read_text(encoding="utf-8"))
+        want_keys = {"coreHash", "recordsHash", "industriesHash", "dbSha", "snapshotSha", "isabiHead", "isabiAppHead", "shellVersion", "seedGates"}
+        assert set(stamp_off) == want_keys | {"passed", "ts", "unfiltered"} and stamp_off["unfiltered"] is False, stamp_off
+        export_stamp()
+        events.clear()
+        for stage_fn in (rdo.stage_upload, rdo.stage_r2):
+            with quiet():
+                stage_fn()
+        assert events and "debt" not in events and not room, f"a release with no lane owes nothing and is not stopped: {events}"
+        (out_dir / "dataonly_export_stamp.json").unlink(missing_ok=True)
+        events.clear()
+        _git(site, "reset", "-q", "--hard", head_b)
+        os.environ.pop(rdo.DATA_LANES_ENV, None)
+        print("ok   ISABI_DATA_LANES=off: no lane, the environment untouched, index.html with only its d= swapped, the message and the stamp as before, no debt")
+
+        # 4. Manufacturing: every check by default (no debt); its own lane only when switched on, and a real full pass clears the claim.
+        n_suite, n_gate = len(suite_env), len(gate_log())
+        core_c = json.dumps({"generated_at": "2026-11-22T00:00:00Z", "rows": 8}).encode("utf-8")
+        app_topup("", core=core_c, manifest=False, commit=False)   # default setting: the Manufacturing release asks for no isabi-app commit either
+        p_m = rdo.plan_data_release()
+        assert (p_m["lane"], p_m["narrow"], p_m["carry"]) == ("mfg", False, False), p_m
+        os.environ["ISABI_GATE_INDUSTRIES"] = "hsp"   # inherited by mistake: with the lanes on a full run must not be narrowed by it
+        with quiet():
+            rdo.stage_commit("mfg topup, lanes at default")
+        assert os.environ.pop("ISABI_GATE_INDUSTRIES") == "hsp"
+        assert suite_env[n_suite:] == ["-"] and gate_log()[n_gate:] == ["all:-", "mfg:-"], (suite_env, gate_log())
+        assert "Data-Lane" not in _git(site, "log", "-1", "--format=%B") and rdo.release_sweep_claim() is None and allowed("upload") is None
+        assert json.loads((out_dir / "dataonly_suite_stamp.json").read_text(encoding="utf-8"))["unfiltered"] is True
+        idx_m = rdo.head_blob("app/index.html").decode("utf-8")
+        assert f"seed_manifest.js?v=19.6.999&amp;d={_sha10(core_c)}&amp;i={i1}\"" in idx_m, idx_m
+        # 4b. The site unreadable: a lane release already on main counts only while it is recent and nothing on the line covers it.
+        def lane_release_on_main(when: str = "") -> str:
+            _git(site, "reset", "-q", "--hard", head_b)
+            _write_manifest(site / "app" / "js" / "seed_manifest.js", dict(man_b, generated_at="2026-12-03T00:00:00Z"))
+            _git(site, "add", "-A")
+            if when:
+                os.environ["GIT_COMMITTER_DATE"] = os.environ["GIT_AUTHOR_DATE"] = when
+            try:
+                _git(site, "commit", "-q", "-m", "an earlier lane release\n\nData-Lane: hsp narrowed")
+            finally:
+                os.environ.pop("GIT_COMMITTER_DATE", None)
+                os.environ.pop("GIT_AUTHOR_DATE", None)
+            x_sha = rdo.head_sha()
+            _git(site, "push", "-q", "--force", "origin", f"{x_sha}:refs/heads/main")
+            _git(site, "fetch", "-q", "origin")
+            with quiet():
+                rdo.stage_commit("mfg topup on top of it, lanes at default")
+            assert rdo.head_sha() != x_sha and "Data-Lane" not in _git(site, "log", "-1", "--format=%B")
+            return x_sha
+
+        x_recent = lane_release_on_main()
+        live[0] = None
+        line_now[0] = [failed_other]
+        assert rdo.release_sweep_claim() == dict(hsp_claim, carried=False), "recent, pushed, nothing on the line covers it: it may never have been deployed"
+        line_now[0] = [failed_other, {"id": "its-debt", "state": "shipped", "site": {"sha": x_recent}, "postDeploySweep": {"state": "ok"}}]
+        for setting in ("", "off"):
+            os.environ[rdo.DATA_LANES_ENV] = setting or "siblings"
+            assert rdo.release_sweep_claim() is None and allowed("upload") is None and not room, f"covered by its own entry ({setting or 'default'})"
+        lane_release_on_main("2026-01-05T10:00:00+0000")
+        line_now[0] = [failed_other]
+        for setting in ("", "off"):
+            os.environ[rdo.DATA_LANES_ENV] = setting or "siblings"
+            assert rdo.release_sweep_claim() is None and allowed("upload") is None and not room, f"long on main ({setting or 'default'})"
+        os.environ.pop(rdo.DATA_LANES_ENV, None)
+        live[0] = dict(man_b)
+        line_now[0] = "room"
+        _git(site, "push", "-q", "--force", "origin", f"{head_b}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        _git(site, "reset", "-q", "--hard", head_b)
+        os.environ[rdo.DATA_LANES_ENV] = "on"
+        app_topup("", db=b"SQLITE-C", manifest=False, commit=False)
+        p_n = rdo.plan_data_release()
+        assert (p_n["lane"], p_n["narrow"], p_n["carry"], p_n["walk"]) == ("mfg", True, False, ["mfg"]), p_n
+        assert "uncommitted in isabi-app" in stopped(rdo.stage_commit, "mfg, not committed in isabi-app")
+        app_topup("manufacturing top-up")
+        with quiet():
+            rdo.stage_commit("mfg topup, Manufacturing lane on")
+        assert suite_env[-1] == "mfg" and gate_log()[-2:] == ["all:mfg", "mfg:mfg"]
+        assert "Data-Lane: mfg narrowed" in _git(site, "log", "-1", "--format=%B")
+        mfg_claim = {"lane": "mfg", "mode": "narrowed", "industries": ["mfg"], "carried": False}
+        assert rdo.release_sweep_claim() == mfg_claim
+        got = allowed("upload")
+        assert got == dict(mfg_claim, entry=list(room)[0]) and room[got["entry"]]["dataLane"]["lane"] == "mfg", got
+        room.clear()
+        line_now[0] = None
+        msg = stopped(rdo.require_narrow_release_allowed, "upload")
+        assert "would owe the post-deploy sweep" in msg and "Nothing was written" in msg and "run `check`" in msg, msg
+        os.environ["ISABI_GATE_INDUSTRIES"] = "mfg"
+        os.environ[rdo.DATA_LANES_ENV] = "off"
+        with quiet():
+            rdo.run_desktop_suite_against_new_seed(plan=rdo.plan_data_release())   # lanes off, a filter left in the environment
+        os.environ.pop("ISABI_GATE_INDUSTRIES")
+        os.environ[rdo.DATA_LANES_ENV] = "on"
+        assert suite_env[-1] == "mfg" and rdo.release_sweep_claim() == mfg_claim, "a filtered run is no full pass: the sweep is still owed"
+        (out_dir / "dataonly_suite_stamp.json").unlink()
+        with quiet():
+            rdo.run_desktop_suite_against_new_seed(plan=rdo.plan_data_release())   # the line is unreadable: every check
+        assert suite_env[-1] == "-" and rdo.release_sweep_claim() is None, "a full pass on the same seeds and commits owes nothing"
+        assert allowed("upload") is None and not room
+        line_now[0] = "room"
+        os.environ.pop(rdo.DATA_LANES_ENV, None)
+        print("ok   Manufacturing runs every check by default and owes nothing, also offline on top of an earlier lane release; its lane (on) owes the sweep until a real full pass")
+
+        a_l = rdo.parse_cli_args(["lanes", "--rehearse", "hsp"])
+        assert a_l.stage == "lanes" and a_l.rehearse == "hsp"
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                rdo.parse_cli_args(["commit", "--rehearse", "hsp"])
+                bad = None
+            except SystemExit as exc:
+                bad = exc.code
+        assert bad == 2
+    finally:
+        os.environ.pop("TEST_LANE_LOG", None)
+        for k, v in saved_env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+        for k, v in saved.items():
+            setattr(rdo, k, v)
+
+
 def run_tests(*, wait_only: bool = False) -> None:
     saved_lock_env = {k: os.environ.pop(k, None) for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_LOCK_NOW")}
     try:
@@ -276,9 +1173,18 @@ def run_tests(*, wait_only: bool = False) -> None:
         assert "sys.argv" not in src_text, "release_data_only.py must remain free of sys.argv"
         print("ok   release_data_only.py has 0 sys.argv references")
         _test_extract_tar_security()
+        _test_lane_footprints()
+        with tempfile.TemporaryDirectory(prefix="verify-rdo-lanes-") as ltd:
+            _run_data_lane_tests(Path(ltd))
 
         orig_isabi, orig_app, orig_mods, orig_run = rdo.ISABI, rdo.ISABI_APP, rdo.mods, rdo._run_node_suite
         orig_git = rdo.git
+        orig_live = rdo.live_manifest
+
+        def _offline_live_manifest() -> dict:   # this gate is offline: the live site is never asked
+            raise OSError("offline")
+
+        rdo.live_manifest = _offline_live_manifest
         try:
             with tempfile.TemporaryDirectory(prefix="verify-rdo-") as td:
                 base = Path(td)
@@ -656,6 +1562,7 @@ def run_tests(*, wait_only: bool = False) -> None:
                     run_wrangler=_r2_wrangler,
                 )
                 rdo.mods = lambda: (types.SimpleNamespace(OUT_DIR=out_dir), fake_d)
+                rdo.live_manifest = lambda: rdo.head_manifest()   # (a hand-made commit that names a new industries seed: not a lane release)
                 with contextlib.redirect_stdout(io.StringIO()):
                     rdo.stage_r2()
                 expected_puts = {
@@ -703,6 +1610,7 @@ def run_tests(*, wait_only: bool = False) -> None:
             rdo.mods = orig_mods
             rdo._run_node_suite = orig_run
             rdo.git = orig_git
+            rdo.live_manifest = orig_live
     finally:
         for k, v in saved_lock_env.items():
             if v is not None:
