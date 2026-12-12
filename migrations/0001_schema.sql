@@ -1126,7 +1126,8 @@ CREATE INDEX IF NOT EXISTS idx_client_adv_notes_scope ON client_advisory_notes (
 
 -- Tracked actions of a client workspace. A roadmap action of the baseline seed gets a row here once it is changed
 -- (no row means the seed's own values); origin 'adviser' rows were added by the platform owner. An action never
--- changes company. metric_json holds the linked metric with its baseline and target.
+-- changes company. metric_json holds the linked metric with its baseline and target. edited = 1 once the platform
+-- owner saved the action's definition: until then a roadmap action reads title, date and metric from the seed.
 CREATE TABLE IF NOT EXISTS client_actions (
   tenant_slug TEXT NOT NULL,
   id TEXT NOT NULL,
@@ -1140,6 +1141,7 @@ CREATE TABLE IF NOT EXISTS client_actions (
   finding_code TEXT NOT NULL DEFAULT '',
   metric_json TEXT NOT NULL DEFAULT '{}',
   archived INTEGER NOT NULL DEFAULT 0,
+  edited INTEGER NOT NULL DEFAULT 0,
   created_by TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT '',
   updated_by TEXT NOT NULL DEFAULT '',

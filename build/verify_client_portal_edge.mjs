@@ -12,6 +12,7 @@ import { deflateRawSync } from 'node:zlib';
 import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
 import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
 import { ensureTenantProxySecret, signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
+import { computeTotpAtStep } from '../functions/_lib/totp.js';
 import { validateAggregatorClaimUpdate } from '../functions/_lib/client_aggregators.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2558,7 +2559,11 @@ check(
   stepUpOff();
   const oArchNoStep = await actPost(hOwner, { op: 'archive', id: addedId });
   const oProgressNoStep = await actPost(hOwner, { op: 'progress', id: addedId, note: 'Owner note without a step-up.' });
-  const ownerEv = ((oProgressNoStep.json?.actions || []).find(a => a.id === addedId) || {}).events || [];
+  const oStatusNoStep = await actPost(hOwner, { op: 'progress', id: 'rm_south_rent', status: 'done' });
+  stepUpOn();
+  const oProgress = await actPost(hOwner, { op: 'progress', id: addedId, note: 'Owner note behind the step-up.' });
+  stepUpOff();
+  const ownerEv = ((oProgress.json?.actions || []).find(a => a.id === addedId) || {}).events || [];
   check(
     oNoStep.status === 403 && oNoStep.json?.step_up_required === true
       && oBad.map(r => code(r)).join(',') === 'title_required,invalid_entity,invalid_due_date,invalid_metric,invalid_metric,invalid_metric_store,invalid_baseline,invalid_target,invalid_target,invalid_finding'
@@ -2573,8 +2578,10 @@ check(
       && ((ownAfterArchive.json?.actions || []).find(a => a.id === addedId) || {}).archived === true
       && seatOnArchived.status === 404 && oRestore.status === 200
       && oArchNoStep.status === 403 && oArchNoStep.json?.step_up_required === true
-      && oProgressNoStep.status === 200 && ownerEv[0]?.kind === 'note' && ownerEv[0]?.actorRole === 'adviser',
-    'Actions: the owner adds, edits, archives and restores behind a fresh step-up (a status note needs none); an action never changes company; an archived action leaves every client seat; every change is one event',
+      && oProgressNoStep.status === 403 && oProgressNoStep.json?.step_up_required === true && oStatusNoStep.status === 403
+      && count('client_actions', "AND id = 'rm_south_rent'") === 0
+      && oProgress.status === 200 && ownerEv[0]?.kind === 'note' && ownerEv[0]?.actorRole === 'adviser',
+    'Actions: every change the owner makes (add, edit, archive, restore, a status or a note) needs a fresh step-up; an action never changes company; an archived action leaves every client seat; every change is one event',
     JSON.stringify({ noStep: oNoStep.status, bad: oBad.map(r => code(r)), add: oAdd.status, edit: oEdit.status, same: oSame.status, arch: oArchive.status, seatArch: seatOnArchived.status })
   );
   const evRows = d1.db.prepare("SELECT action_id, kind FROM client_action_events WHERE tenant_slug = 'tenant_alpha' ORDER BY at, id").all();
@@ -2585,6 +2592,29 @@ check(
     evRows.map(e => `${e.action_id}:${e.kind}`).join(' ')
   );
 
+  // -- A roadmap action a seat only updated keeps reading the seed; once the owner edits it, the row is its definition
+  const reseed = async (fn) => {
+    const doc = JSON.parse((await (await r2.get('clients/tenant_alpha/seed.json')).text()));
+    fn(doc.actionPlan.find(r => r.id === 'rm_north_food'));
+    await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(doc));
+  };
+  await reseed((r) => { r.title = 'Renegotiate the two main suppliers'; r.metric.target_value = 7; r.due_date = '2026-08-31'; });
+  const afterReseed = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_north_food') || {};
+  stepUpOn();
+  const ownEdit = await actPost(hOwner, { op: 'save', id: 'rm_north_food', title: 'Owner wording', track: 'Cost plan', ownerRole: 'Operations Lead', dueDate: '2026-09-30', status: 'in_progress', findingCode: 'F11',
+    metric: { kind: 'rate', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', baselineValue: null, targetKind: 'relative_reduction_pct', targetValue: 9 }, expectedRev: afterReseed.rev });
+  stepUpOff();
+  await reseed((r) => { r.title = 'Seed wording after the owner edit'; r.metric.target_value = 3; });
+  const afterOwnEdit = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_north_food') || {};
+  check(
+    afterReseed.title === 'Renegotiate the two main suppliers' && afterReseed.metric?.targetValue === 7 && afterReseed.dueDate === '2026-08-31'
+      && afterReseed.status === 'in_progress' && (afterReseed.events || []).length === 2
+      && ownEdit.status === 200 && afterOwnEdit.title === 'Owner wording' && afterOwnEdit.metric?.targetValue === 9 && afterOwnEdit.dueDate === '2026-09-30'
+      && afterOwnEdit.source?.expectedImpact === '-2% cost',
+    'Actions: a roadmap action a seat only updated keeps its title, date and target from the seed (a corrected seed reaches it, its status and history stay); once the owner saves it, the stored row is its definition',
+    JSON.stringify({ reseed: [afterReseed.title, afterReseed.metric?.targetValue, afterReseed.status], own: [ownEdit.status, afterOwnEdit.title, afterOwnEdit.metric?.targetValue] })
+  );
+
   // -- Owner step-up inside the portal: only an Authenticator code that verifies writes a receipt
   const suShort = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: '12' }, headers: hOwner });
   const suWrong = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: '000000' }, headers: hOwner });
@@ -2593,6 +2623,36 @@ check(
     suShort.status === 400 && suWrong.status !== 200 && suWrong.json?.ok === false && !('user' in (suWrong.json || {})) && !receipt,
     'Advisory step-up: the owner verifies with an Authenticator code; a wrong code writes no receipt and the reply never carries the owner seat record',
     JSON.stringify({ short: suShort.status, wrong: suWrong.status })
+  );
+
+  // A real Authenticator: enrolled through the Command Center API, then verified from inside the portal
+  stepUpOn();
+  const totpApi = (body) => callApi('auth/totp', { method: 'POST', body, headers: hOwner });
+  const enrBegin = await totpApi({ action: 'enroll_begin' });
+  const secret = enrBegin.json?.secret || '';
+  const stepNow = () => Math.floor(Date.now() / 30000);
+  const enrConfirm = await totpApi({ action: 'enroll_confirm', code: await computeTotpAtStep(secret, stepNow()) });
+  stepUpOff();
+  const pubBefore = await notesPost(hOwner, { op: 'publish', kind: 'finding', entityKey: 'alpha_south', targetKey: 'F10', body: 'Behind a real code.', lang: 'en' });
+  const goodCode = await computeTotpAtStep(secret, stepNow() + 1);
+  const suGood = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: goodCode }, headers: hOwner });
+  const receiptRow = d1.db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'stepup_ok:sess-u1'").get();
+  const receiptDoc = receiptRow ? JSON.parse(receiptRow.payload_json) : {};
+  const pubAfter = await notesPost(hOwner, { op: 'publish', kind: 'finding', entityKey: 'alpha_south', targetKey: 'F10', body: 'Behind a real code.', lang: 'en' });
+  stepUpOff();
+  const suReplay = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: goodCode }, headers: hOwner });
+  const receiptAfterReplay = d1.db.prepare("SELECT 1 AS ok FROM edge_kv_store WHERE doc_key = 'stepup_ok:sess-u1'").get();
+  const suSeat = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: goodCode }, headers: hAdm });
+  check(
+    enrBegin.status === 200 && Boolean(secret) && enrConfirm.status === 200
+      && pubBefore.status === 403 && pubBefore.json?.step_up_required === true
+      && suGood.status === 200 && suGood.json?.ok === true && Number(suGood.json?.stepUpExpiresAtMs) > Date.now()
+      && JSON.stringify(Object.keys(suGood.json).sort()) === JSON.stringify(['ok', 'stepUpExpiresAtMs'])
+      && receiptDoc.userId === 'u1' && pubAfter.status === 200
+      && suReplay.status === 401 && suReplay.json?.ok === false && !('user' in (suReplay.json || {})) && !receiptAfterReplay
+      && suSeat.status !== 200 && !d1.db.prepare("SELECT 1 AS ok FROM edge_kv_store WHERE doc_key = 'stepup_ok:sess-u1'").get(),
+    'Advisory step-up: a valid Authenticator code of the owner writes the receipt of the owner session (reply carries the outcome only) and the publish then goes through; the same code replayed is refused and writes none; a seat cannot use the owner path',
+    JSON.stringify({ begin: enrBegin.status, confirm: enrConfirm.status, before: pubBefore.status, good: suGood.status, keys: Object.keys(suGood.json || {}), after: pubAfter.status, replay: suReplay.status, seat: suSeat.status })
   );
 
   const advSrc = fs.readFileSync(path.join(ROOT, 'functions', '_lib', 'client_portal.js'), 'utf8');

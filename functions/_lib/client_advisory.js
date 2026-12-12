@@ -218,6 +218,18 @@ export function actionFromRow(row, seedById) {
     targetValue: (typeof metricRaw.targetValue === 'number' && Number.isFinite(metricRaw.targetValue)) ? metricRaw.targetValue : null
   };
   const dueDate = String(row.due_date || '');
+  const status = ACTION_STATUSES.includes(String(row.status || '')) ? String(row.status) : 'not_started';
+  // A roadmap action the owner never edited keeps reading the seed: a seat's status change stores a row, but a
+  // corrected title, date or target in a later seed still reaches it
+  if (seed && Number(row.edited || 0) !== 1) {
+    return Object.assign({}, seed, {
+      status,
+      archived: Number(row.archived || 0) === 1,
+      rev: String(row.rev || ''),
+      updatedAt: String(row.updated_at || ''),
+      events: []
+    });
+  }
   return {
     id,
     entityKey: String(row.entity_key || ''),
@@ -228,7 +240,7 @@ export function actionFromRow(row, seedById) {
     dueDate,
     // The roadmap's own wording of the date ("Ongoing") stays until a real date is set
     dueText: (!dueDate && seed) ? seed.dueText : '',
-    status: ACTION_STATUSES.includes(String(row.status || '')) ? String(row.status) : 'not_started',
+    status,
     findingCode: String(row.finding_code || ''),
     metric,
     source: seed ? seed.source : { baseline: '', target: '', expectedImpact: '' },

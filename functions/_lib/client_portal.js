@@ -71,6 +71,7 @@ import {
   ACTION_STATUSES,
   ADVISER_ROLE,
   MAX_ACTIONS_PER_TENANT,
+  MAX_ACTION_EVENTS_RETURNED,
   MAX_NOTES_PER_TENANT,
   actionFromRow,
   changedActionFields,
@@ -997,6 +998,7 @@ async function ensureClientAuthSchema(db) {
        finding_code TEXT NOT NULL DEFAULT '',
        metric_json TEXT NOT NULL DEFAULT '{}',
        archived INTEGER NOT NULL DEFAULT 0,
+       edited INTEGER NOT NULL DEFAULT 0,
        created_by TEXT NOT NULL DEFAULT '',
        created_at TEXT NOT NULL DEFAULT '',
        updated_by TEXT NOT NULL DEFAULT '',
@@ -2010,10 +2012,14 @@ async function listTenantActions(env, tenantSlug, access, doc) {
   await ensureClientAuthSchema(env.DB);
   const [rowsRes, evRes] = await Promise.all([
     env.DB.prepare(
-      'SELECT id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json, archived, updated_at, rev FROM client_actions WHERE tenant_slug = ?1 ORDER BY created_at ASC, id ASC LIMIT 400'
+      'SELECT id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json, archived, edited, updated_at, rev FROM client_actions WHERE tenant_slug = ?1 ORDER BY created_at ASC, id ASC LIMIT 400'
     ).bind(tenantSlug).all().catch(() => ({ results: [] })),
     env.DB.prepare(
-      'SELECT id, action_id, entity_key, kind, from_status, to_status, note, changes_json, actor, actor_name, actor_role, at FROM client_action_events WHERE tenant_slug = ?1 ORDER BY at DESC, id DESC LIMIT 3000'
+      // The newest events of every action (never a tenant-wide cut that would empty the history of older actions)
+      `SELECT id, action_id, entity_key, kind, from_status, to_status, note, changes_json, actor, actor_name, actor_role, at FROM (
+         SELECT e.*, ROW_NUMBER() OVER (PARTITION BY action_id ORDER BY at DESC, id DESC) AS rn
+         FROM client_action_events e WHERE tenant_slug = ?1
+       ) WHERE rn <= ${MAX_ACTION_EVENTS_RETURNED} ORDER BY at DESC, id DESC`
     ).bind(tenantSlug).all().catch(() => ({ results: [] }))
   ]);
   return mergeActions(doc, rowsRes.results || [], evRes.results || [], scope);
@@ -2185,7 +2191,7 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
   let current = null;
   if (id) {
     row = await env.DB.prepare(
-      'SELECT id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json, archived, updated_at, rev FROM client_actions WHERE tenant_slug = ?1 AND id = ?2 LIMIT 1'
+      'SELECT id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json, archived, edited, updated_at, rev FROM client_actions WHERE tenant_slug = ?1 AND id = ?2 LIMIT 1'
     ).bind(tenantSlug, id).first().catch(() => null);
     current = row ? actionFromRow(row, seedById) : (seedById.get(id) || null);
     if (!current) {
@@ -2209,7 +2215,9 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
     && String(body.expectedRev == null ? '' : body.expectedRev) !== prevRev) {
     return actionConflict();
   }
-  if (op !== 'progress' && !(await hasFreshStepUpReceipt(env.DB, access.sessionId, access.userId))) {
+  // Every change the platform owner makes to the action plan needs a fresh Authenticator verification
+  // (a status or a note included: the client reads it at once). Client seats write with their own session.
+  if (scope.forOwner && !(await hasFreshStepUpReceipt(env.DB, access.sessionId, access.userId))) {
     return jsonResponse({ ok: false, code: 'step_up_required', step_up_required: true, error: 'Verify with your Authenticator before changing the action plan.' }, 403);
   }
 
@@ -2273,9 +2281,9 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
     env.DB.prepare(
       `INSERT INTO client_actions (
          tenant_slug, id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json,
-         archived, created_by, created_at, updated_by, updated_at, rev
+         archived, created_by, created_at, updated_by, updated_at, rev, edited
        )
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?13, ?14, ?15
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?13, ?14, ?15, ?17
        WHERE ?16 = '' OR EXISTS (SELECT 1 FROM client_actions WHERE tenant_slug = ?1 AND id = ?2)
        ON CONFLICT(tenant_slug, id) DO UPDATE SET
          title = excluded.title,
@@ -2286,13 +2294,16 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
          finding_code = excluded.finding_code,
          metric_json = excluded.metric_json,
          archived = excluded.archived,
+         edited = MAX(client_actions.edited, excluded.edited),
          updated_by = excluded.updated_by,
          updated_at = excluded.updated_at,
          rev = excluded.rev
        WHERE client_actions.rev = ?16`
     ).bind(
       tenantSlug, next.id, next.entityKey, next.origin, next.title, next.track, next.ownerRole, next.dueDate, next.status,
-      next.findingCode, JSON.stringify(next.metric || {}), next.archived ? 1 : 0, actor, nowIso, rev, prevRev
+      next.findingCode, JSON.stringify(next.metric || {}), next.archived ? 1 : 0, actor, nowIso, rev, prevRev,
+      // Only the owner's save makes the row the action's definition; any other change leaves the seed in charge
+      op === 'save' ? 1 : 0
     ),
     env.DB.prepare(
       `INSERT INTO client_action_events (
