@@ -222,10 +222,10 @@ export function actionFromRow(row, seedById) {
   // A roadmap action the owner never edited keeps reading the seed: a seat's status change stores a row, but a
   // corrected title, date or target in a later seed still reaches it
   const edited = Number(row.edited || 0) === 1;
-  if (seed && !edited) {
+  // The seed speaks for a row only while it names the same company: an action never changes company
+  const seedLive = Boolean(seed) && seed.entityKey === String(row.entity_key || '');
+  if (seedLive && !edited) {
     return Object.assign({}, seed, {
-      // The company is the row's own: an action never changes company, whatever a later seed says
-      entityKey: String(row.entity_key || ''),
       status,
       archived: Number(row.archived || 0) === 1,
       rev: String(row.rev || ''),
@@ -247,8 +247,9 @@ export function actionFromRow(row, seedById) {
     findingCode: String(row.finding_code || ''),
     metric,
     source: seed ? seed.source : { baseline: '', target: '', expectedImpact: '' },
-    // A roadmap action the seed no longer carries, never taken over by the owner, leaves the client with the seed
-    archived: Number(row.archived || 0) === 1 || (!seed && !edited && String(row.origin || 'adviser') === 'roadmap'),
+    // A roadmap action the seed no longer carries (or carries for another company), never taken over by the
+    // owner, leaves the client with the seed: served archived, with its stored copy, until the owner restores it
+    archived: Number(row.archived || 0) === 1 || (!seedLive && !edited && String(row.origin || 'adviser') === 'roadmap'),
     rev: String(row.rev || ''),
     updatedAt: String(row.updated_at || ''),
     events: []

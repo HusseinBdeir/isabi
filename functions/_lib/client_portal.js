@@ -2013,14 +2013,14 @@ async function listTenantActions(env, tenantSlug, access, doc) {
   const [rowsRes, evRes] = await Promise.all([
     env.DB.prepare(
       'SELECT id, entity_key, origin, title, track, owner_role, due_date, status, finding_code, metric_json, archived, edited, updated_at, rev FROM client_actions WHERE tenant_slug = ?1 ORDER BY created_at ASC, id ASC LIMIT 400'
-    ).bind(tenantSlug).all().catch(() => ({ results: [] })),
+    ).bind(tenantSlug).all(),
     env.DB.prepare(
       // The newest events of every action (never a tenant-wide cut that would empty the history of older actions)
       `SELECT id, action_id, entity_key, kind, from_status, to_status, note, changes_json, actor, actor_name, actor_role, at FROM (
          SELECT e.*, ROW_NUMBER() OVER (PARTITION BY action_id ORDER BY at DESC, id DESC) AS rn
          FROM client_action_events e WHERE tenant_slug = ?1
        ) WHERE rn <= ${MAX_ACTION_EVENTS_RETURNED} ORDER BY at DESC, id DESC`
-    ).bind(tenantSlug).all().catch(() => ({ results: [] }))
+    ).bind(tenantSlug).all()
   ]);
   return mergeActions(doc, rowsRes.results || [], evRes.results || [], scope);
 }
@@ -2205,6 +2205,9 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
     }
   }
   const prevRev = row ? String(row.rev || '') : '';
+  // Restoring a roadmap action the seed no longer speaks for makes the stored copy the owner's own
+  const seedRow = id ? seedById.get(id) : null;
+  const seedOwnsRow = Boolean(seedRow) && (!row || seedRow.entityKey === String(row.entity_key || ''));
   const actionConflict = async () => jsonResponse({
     ok: false,
     code: 'action_conflict',
@@ -2304,7 +2307,8 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
       next.findingCode, JSON.stringify(next.metric || {}), next.archived ? 1 : 0, actor, nowIso, rev, prevRev,
       // Only an owner save that changes the definition makes the row the action's definition: a status, a note,
       // an archive or a restore leave the seed in charge
-      (op === 'save' && (!current || evChanges.some(c => c !== 'status'))) ? 1 : 0
+      ((op === 'save' && (!current || evChanges.some(c => c !== 'status')))
+        || (op === 'restore' && next.origin === 'roadmap' && !seedOwnsRow)) ? 1 : 0
     ),
     env.DB.prepare(
       `INSERT INTO client_action_events (

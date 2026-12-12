@@ -2634,18 +2634,36 @@ check(
     d1.db.prepare("INSERT INTO client_action_events (tenant_slug, id, action_id, entity_key, kind, note, at) VALUES ('tenant_alpha', ?, 'rm_north_food', 'alpha_north', 'note', ?, ?)")
       .run(`ev_bulk${String(i).padStart(2, '0')}`, `bulk ${String(i).padStart(2, '0')}`, `2031-01-${String(i + 1).padStart(2, '0')}T00:00:00.000Z`);
   }
+  const southEditedBefore = d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().edited;
+  // Restoring the dropped action makes it the owner's own: it comes back for the client, with one event
+  const evBeforeRestore = count('client_action_events', "AND action_id = 'rm_south_rent'");
+  stepUpOn();
+  const goneRestore = await actPost(hOwner, { op: 'restore', id: 'rm_south_rent' });
+  const goneRestoreAgain = await actPost(hOwner, { op: 'restore', id: 'rm_south_rent' });
+  stepUpOff();
+  const admRestored = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_south_rent') || {};
+  const evAfterRestore = count('client_action_events', "AND action_id = 'rm_south_rent'");
+  // A failing read of the stored actions is an error, never a list rebuilt from the seed alone
+  const realPrepare = d1.prepare.bind(d1);
+  d1.prepare = (sql) => { if (/FROM client_actions WHERE tenant_slug = \?1 ORDER BY/.test(sql)) throw new Error('D1 down'); return realPrepare(sql); };
+  let readFail = null;
+  try { readFail = await actGet(hAdm); } catch (e) { readFail = { status: 500, thrown: true }; }
+  d1.prepare = realPrepare;
   const ownBulk = (await actGet(hOwner)).json?.actions || [];
   const northBulk = ownBulk.find(a => a.id === 'rm_north_food') || { events: [] };
   const addedBulk = ownBulk.find(a => a.id === addedId) || { events: [] };
   check(
     southSave.status === 200 && southAfter.title === 'Reopen the lease talks (corrected)' && southAfter.status === 'done' && (southAfter.events || [])[0]?.note === 'Lease signed.'
-      && d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().edited === 0
+      && southEditedBefore === 0
       && d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_north_food'").get().edited === 1
       && !admGone.some(a => a.id === 'rm_south_rent') && (ownGone.find(a => a.id === 'rm_south_rent') || {}).archived === true
       && admGone.some(a => a.id === 'rm_north_food') && (ownGone.find(a => a.id === 'rm_north_food') || {}).archived === false
       && northBulk.events.length === 30 && northBulk.events[0].note === 'bulk 30' && northBulk.events[29].note === 'bulk 01'
-      && addedBulk.events.length >= 5,
-    'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat unless the owner had made it his own; each action returns its own newest 30 events',
+      && addedBulk.events.length >= 5
+      && goneRestore.status === 200 && goneRestoreAgain.status === 200 && admRestored.archived === false && admRestored.title === 'Reopen the lease talks'
+      && admRestored.status === 'done' && evAfterRestore === evBeforeRestore + 1
+      && readFail.status >= 500 && !(readFail.json && readFail.json.actions),
+    'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat until the owner restores it (it is then his own, one event); each action returns its own newest 30 events; a failed read of the stored actions is an error, never the seed alone',
     JSON.stringify({ save: southSave.status, title: southAfter.title, gone: [admGone.map(a => a.id), ownGone.filter(a => a.archived).map(a => a.id)], bulk: [northBulk.events.length, northBulk.events[0]?.note], added: addedBulk.events.length })
   );
 
