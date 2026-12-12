@@ -358,6 +358,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_changed_old_entries.py", "python"),   # the owner's workbook-edits notice: derived rows (#HLD-, #LT-SAL-/EXP-/AP-) and moved rows never listed
     ("isabi-app", "build/verify_close_twins.py", "python"),          # top-up reconcile: one-difference twins (cross-entity Extended side under WTC, stakeholder slips)
     ("isabi-app", "build/verify_cash_table_heal.py", "python"),      # top-up: every External / Conversion row has one app record
+    ("isabi-app", "build/verify_excel_error_cells.py", "python"),    # top-up: an Excel error in a number or date cell is held (new row) or stops the run, named
     ("isabi", "build/verify_gemini_tier_routing.mjs", "node"),       # semantic tier routing + Gemini 4 hygiene
     ("isabi", "build/verify_seat_ai_mask_edge.mjs", "node"),         # zero canViewHub('books'), 12-seat JS/Python parity, Edge & server.py AI mask
     ("isabi", "build/verify_release_log_sync.mjs", "node"),          # parity gate's release-log status sync keeps hand-written lines
