@@ -2550,6 +2550,11 @@ check(
   const ptsOk = normalizeActionMetric({ kind: 'rate', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', targetKind: 'rate_points', targetValue: 1.7 }, advSeed, 'alpha_north');
   const lineDocTwice = { ...advSeed, diagnosticConfig: [{ entity_key: 'alpha_north', action_line_parts: { store_ebitda: ['food_cost'] } }] };
   const twice = normalizeActionMetric({ kind: 'rate', fields: ['store_ebitda', 'food_cost'], siteIds: [], baselinePeriod: '2026-09' }, lineDocTwice, 'alpha_north');
+  const sharedPart = normalizeActionMetric({ kind: 'rate', fields: ['store_ebitda', 'company_net_profit'], siteIds: [], baselinePeriod: '2026-09' },
+    { ...advSeed, diagnosticConfig: [{ entity_key: 'alpha_north', action_line_parts: { store_ebitda: ['food_cost'], company_net_profit: ['food_cost'] } }] }, 'alpha_north');
+  // (the same two lines with no common part are a valid metric)
+  const sharedPartFree = normalizeActionMetric({ kind: 'rate', fields: ['store_ebitda', 'company_net_profit'], siteIds: [], baselinePeriod: '2026-09' },
+    { ...advSeed, diagnosticConfig: [{ entity_key: 'alpha_north', action_line_parts: { store_ebitda: ['food_cost'] } }] }, 'alpha_north');
   const oAdd = await actPost(hOwner, newAct);
   const addedId = oAdd.json?.id || '';
   const added = (oAdd.json?.actions || []).find(a => a.id === addedId);
@@ -2574,6 +2579,7 @@ check(
     oNoStep.status === 403 && oNoStep.json?.step_up_required === true
       && oBad.map(r => code(r)).join(',') === 'title_required,invalid_entity,invalid_due_date,invalid_metric,invalid_metric,invalid_metric_store,invalid_baseline,invalid_target,invalid_target,invalid_finding,invalid_target,invalid_target'
       && ptsOk.ok === true && ptsOk.value.targetKind === 'rate_points' && twice.ok === false && twice.code === 'invalid_metric'
+      && sharedPart.ok === false && sharedPart.code === 'invalid_metric' && sharedPartFree.ok === true
       && oBad.every(r => r.status === 422)
       && oAdd.status === 200 && /^ca_[0-9a-f]{16}$/.test(addedId) && added && added.origin === 'adviser' && added.entityKey === 'alpha_south' && added.findingCode === 'F07'
       && added.events.length === 1 && added.events[0].kind === 'created' && added.events[0].actorRole === 'adviser' && added.events[0].actorName === ''
@@ -2693,6 +2699,11 @@ check(
   // Restoring the dropped action makes it the owner's own: it comes back for the client, with one event
   const evBeforeRestore = count('client_action_events', "AND action_id = 'rm_south_rent'");
   stepUpOn();
+  // An owner save would bring the dropped action back as his own: it is checked for a clash like any live action
+  // (the owner's added action of this company already measures the line as a rate)
+  const goneSaveClash = await actPost(hOwner, { op: 'save', id: 'rm_south_rent', title: 'Reopen the lease talks', track: 'Rent', ownerRole: 'Country Lead', dueDate: '', status: 'stalled', findingCode: 'F10',
+    metric: { kind: 'amount', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', baselineValue: null, targetKind: 'none', targetValue: null } });
+  const goneEditedAfterClash = d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().edited;
   const goneRestore = await actPost(hOwner, { op: 'restore', id: 'rm_south_rent' });
   const goneRestoreAgain = await actPost(hOwner, { op: 'restore', id: 'rm_south_rent' });
   stepUpOff();
@@ -2718,12 +2729,13 @@ check(
       && northBulk.events.length === 30 && northBulk.events[0].note === 'bulk 30' && northBulk.events[29].note === 'bulk 01'
       && addedBulk.events.length >= 5
       && goneProgress.status === 200 && goneArchivedStored === 0 && backAgain.archived === false && backAgain.status === 'stalled' && backAgain.title === 'Reopen the lease talks (again)'
+      && goneSaveClash.status === 422 && code(goneSaveClash) === 'metric_overlap' && goneSaveClash.json?.conflictId === addedId && goneEditedAfterClash === 0
       && goneRestore.status === 200 && goneRestoreAgain.status === 200 && admRestored.archived === false && admRestored.title === 'Reopen the lease talks'
       && admRestored.status === 'stalled' && evAfterRestore === evBeforeRestore + 1
       && readFail.status >= 500 && !(readFail.json && readFail.json.actions)
       && snapFail.status === 200 && snapFail.json?.actions === null && snapFail.json?.actionsUnavailable === true && Boolean(snapFail.json?.snapshot?.stores),
-    'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat until the owner restores it (it is then his own, one event); each action returns its own newest 30 events; a failed read of the stored actions is an error on the actions route and an "unavailable" flag on the snapshot (the rest of the portal still loads), never the seed alone',
-    JSON.stringify({ save: southSave.status, title: southAfter.title, gone: [admGone.map(a => a.id), ownGone.filter(a => a.archived).map(a => a.id)], bulk: [northBulk.events.length, northBulk.events[0]?.note], added: addedBulk.events.length })
+    'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat until the owner restores it (it is then his own, one event), and an owner save that would bring it back measuring a line another way is refused; each action returns its own newest 30 events; a failed read of the stored actions is an error on the actions route and an "unavailable" flag on the snapshot (the rest of the portal still loads), never the seed alone',
+    JSON.stringify({ save: southSave.status, title: southAfter.title, clash: [goneSaveClash.status, code(goneSaveClash), goneEditedAfterClash], gone: [admGone.map(a => a.id), ownGone.filter(a => a.archived).map(a => a.id)], bulk: [northBulk.events.length, northBulk.events[0]?.note], added: addedBulk.events.length })
   );
 
   // -- Owner step-up inside the portal: only an Authenticator code that verifies writes a receipt

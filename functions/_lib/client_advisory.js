@@ -131,10 +131,16 @@ export function normalizeActionMetric(raw, doc, entityKey) {
   for (const f of fields) {
     if (!known.has(f) || f === 'sales') return fail('invalid_metric', 'Unknown metric line.');
   }
-  // A total and one of its own parts in the same metric would add the same money twice
-  for (const f of fields) {
-    const inside = actionLineSet(doc, entityKey, [f]);
-    if (fields.some(g => g !== f && inside.has(g))) return fail('invalid_metric', 'A line of this metric is already inside another of its lines.');
+  // Two lines of one metric that hold the same money (a total and its part, or two totals with a common part)
+  // would add it twice
+  for (let i = 0; i < fields.length; i++) {
+    const a = actionLineSet(doc, entityKey, [fields[i]]);
+    for (let j = i + 1; j < fields.length; j++) {
+      const b = actionLineSet(doc, entityKey, [fields[j]]);
+      for (const f of a) {
+        if (b.has(f)) return fail('invalid_metric', 'Two lines of this metric hold the same money.');
+      }
+    }
   }
   const baselinePeriod = str(m.baselinePeriod !== undefined ? m.baselinePeriod : m.baseline_period, 10);
   if (!PERIOD_MONTH_RE.test(baselinePeriod) && !PERIOD_YEAR_RE.test(baselinePeriod)) {

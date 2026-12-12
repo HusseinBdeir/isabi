@@ -2285,7 +2285,9 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
 
   // Money is counted once only when every action on it shares one measurement: a saved or restored action that
   // would read a line another live action already measures in another way is refused
-  if ((op === 'save' || op === 'restore') && !next.archived && next.metric && next.metric.kind !== 'none') {
+  // (checked on the state the write leaves: a stored archive keeps the action out of the totals)
+  const archivedAfter = (op === 'archive' || op === 'restore') ? Boolean(next.archived) : Boolean(row && Number(row.archived || 0) === 1);
+  if ((op === 'save' || op === 'restore') && !archivedAfter && next.metric && next.metric.kind !== 'none') {
     const others = await listTenantActions(env, tenantSlug, access, loaded.doc);
     const clash = findMetricConflict(loaded.doc, others, next);
     if (clash) {
@@ -2303,7 +2305,7 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
   const rev = advisoryRev();
   // Only archive and restore write the archived flag: an action served archived because the seed dropped it
   // keeps its stored flag through a status change or an edit
-  const storedArchived = (op === 'archive' || op === 'restore') ? Boolean(next.archived) : Boolean(row && Number(row.archived || 0) === 1);
+  const storedArchived = archivedAfter;
   const fromStatus = current ? current.status : '';
   const statusMoved = Boolean(current) && ACTION_STATUSES.includes(next.status) && next.status !== current.status;
   // The change and the event that records it land together or not at all: the event is written only when
