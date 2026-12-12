@@ -791,6 +791,30 @@ const SAFE_QR_TOKEN_RE = /^qrt_[a-z0-9]{2,6}_[a-f0-9]{12,24}$/;
 const POS_BAND_ID_RE = /^WB-[A-F0-9]{12}$/;
 const POS_BAND_KEY_RE = /^[a-f0-9]{16}$/;
 const POS_BAND_MAX_LIMIT_USD = 5000;
+const POS_BAND_KEEP_MS = 24 * 3600000;
+
+// A blocked band takes nothing new, but lines already on it may still be reduced or voided.
+function posBandReductionOk(bt, type, op) {
+  if (!bt || !bt.band || bt.band.status !== 'blocked' || !['upsert_line', 'upsert_lines'].includes(type)) return false;
+  const have = new Map((Array.isArray(bt.lines) ? bt.lines : []).filter(l => l && l.lineId && !l.voided).map(l => [String(l.lineId), Number(l.qty || 0)]));
+  const inLines = Array.isArray(op.lines) ? op.lines : [op.line && typeof op.line === 'object' ? op.line : op];
+  return inLines.length > 0 && inLines.every(l => {
+    const lid = String((l && (l.lineId || l.id)) || '').trim();
+    if (!have.has(lid)) return false;
+    const q = Number(l.qty || 0);
+    return Boolean(l.voided) || (Number.isFinite(q) && q <= have.get(lid));
+  });
+}
+
+// Settled bands leave the room two hours later (blocked bands whose tab moved away, a day later).
+function prunePosRoomBands(tables, nowMs) {
+  for (const [tid, t] of Object.entries(tables || {})) {
+    if (!t || !t.band || (t.lines || []).some(l => l && !l.voided && Number(l.qty || 0) > 0)) continue;
+    const st = t.band.status;
+    const at = Date.parse(st === 'closed' ? (t.band.closedAt || '') : (st === 'blocked' ? (t.band.blockedAt || '') : ''));
+    if ((st === 'closed' || st === 'blocked') && Number.isFinite(at) && nowMs - at > (st === 'closed' ? 2 * 3600000 : POS_BAND_KEEP_MS)) delete tables[tid];
+  }
+}
 const POS_MAX_SALES_PER_REQUEST = 100;
 const POS_MAX_SALE_JSON_BYTES = 20000;
 
@@ -1192,7 +1216,9 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
       memberLockId: memId,
       memberLockLabel: asciiPosText(obj.member_lock_unit || obj.memberLockLabel || (memObj ? memObj.unit : ''), 48),
       qrToken,
-      qrSecure: isDrawnFloorQrToken(obj.company || company, obj.code || obj.label || id, obj.qr_token || obj.qrToken),
+      // Secure only when the Command Center marked the token as drawn at random (qr_drawn) and it is not the
+      // one its code gives (a table renamed after a code-derived token keeps that token and stays insecure).
+      qrSecure: obj.qr_drawn === true && isDrawnFloorQrToken(obj.company || company, obj.code || obj.label || id, obj.qr_token || obj.qrToken),
       active: true,
       sortOrder: Number.isFinite(Number(obj.sort_order)) ? Number(obj.sort_order) : 0,
       updatedAt: String(obj.updated_at || updatedAt || ''),
@@ -1528,7 +1554,8 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
       if (bandTid) {
         const bt = tables[bandTid];
         if (!bt || !bt.band) continue;
-        if (bt.band.status !== 'active' && ['open_table', 'upsert_lines', 'upsert_line', 'add_line', 'fire_course', 'transfer_table', 'merge_table', 'merge_tables'].includes(type)) continue;
+        if (bt.band.status !== 'active' && ['open_table', 'upsert_lines', 'upsert_line', 'add_line', 'fire_course', 'transfer_table', 'merge_table', 'merge_tables'].includes(type)
+          && !posBandReductionOk(bt, type, op)) continue;
       }
     }
 
@@ -1812,6 +1839,7 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
     }
     appliedOpIds.push(opId);
   }
+  if (touchedIds.size) prunePosRoomBands(tables, Date.parse(nowIso) || Date.now());
 
   return {
     seq,
@@ -1820,7 +1848,7 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
     appliedIds: appliedList,
     recentAudit: audit,
     appliedOpIds,
-    touchedTables: Array.from(touchedIds).map(id => tables[id]),
+    touchedTables: Array.from(touchedIds).map(id => tables[id]).filter(Boolean),
   };
 }
 
@@ -2446,7 +2474,15 @@ async function mirrorPosStockDepletion(db, siteKey, day, nowIso) {
       `SELECT COUNT(*) AS n, COALESCE(SUM(voided), 0) AS v, COALESCE(SUM(rev), 0) AS r, COALESCE(MAX(updated_at), '') AS u
        FROM kiosk_pos_stock_events WHERE site_key = ?1 AND day = ?2`
     ).bind(siteKey, day).first();
-    return JSON.stringify([a || {}, b || {}]);
+    // Phase 6 idea #2: an Owner's re-freeze mark for this day landing mid-pass makes the pass run again, so a
+    // re-total that read the rows before the mark cannot leave them without it.
+    let m = null;
+    try {
+      const lo = POS_REFREEZE_DOC_PREFIX + depletionRowPrefix(siteKey, day);
+      m = await db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), \'\') AS u FROM edge_kv_store WHERE doc_key >= ?1 AND doc_key < ?2')
+        .bind(lo, lo + '~').first();
+    } catch (_) { m = null; }
+    return JSON.stringify([a || {}, b || {}, m || {}]);
   };
   let changed = 0;
   for (let pass = 0; pass < 4; pass++) {
@@ -2467,6 +2503,16 @@ async function mirrorPosStockDepletion(db, siteKey, day, nowIso) {
 const POS_REFREEZE_DOC_PREFIX = 'pos_refreeze:';
 const POS_REFREEZE_MAX_DAYS_BACK = 2;
 const POS_REFREEZE_OPS = new Set(['pos_refreeze_day']);
+
+// The calendar day in Beirut (the tills' day) at a moment; UTC+2 when the runtime has no time zones.
+function posBeirutDay(iso) {
+  const ms = Date.parse(String(iso || '')) || Date.now();
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Beirut', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+  } catch (_) {
+    return new Date(ms + 2 * 3600000).toISOString().slice(0, 10);
+  }
+}
 
 async function readPosRefreezeMarks(db, rowPrefix) {
   const out = new Map();
@@ -2489,12 +2535,11 @@ async function handlePosRefreezeDay(env, body, siteKey, session, nowIso) {
   const m = prefixRe.exec(rowId);
   if (!posCompanyOf(siteKey) || !m) return kioskJson({ ok: false, error: 'Choose a till day of this resort.' }, 400);
   const day = `${m[1].slice(0, 4)}-${m[1].slice(4, 6)}-${m[1].slice(6, 8)}`;
-  // Till days are Beirut days, up to a day ahead of the server's UTC date.
-  const today = String(nowIso).slice(0, 10);
+  // Till days are Beirut days: today in Beirut and the two days before.
+  const today = posBeirutDay(nowIso);
   const todayMs = Date.parse(today + 'T00:00:00Z');
-  const latest = new Date(todayMs + 86400000).toISOString().slice(0, 10);
   const earliest = new Date(todayMs - POS_REFREEZE_MAX_DAYS_BACK * 86400000).toISOString().slice(0, 10);
-  if (day > latest || day < earliest) {
+  if (day > today || day < earliest) {
     return kioskJson({ ok: false, error: 'Only today and the two days before can be frozen again.' }, 409);
   }
   const row = await env.DB.prepare('SELECT rev, voided, payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2')

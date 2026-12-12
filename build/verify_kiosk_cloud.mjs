@@ -2300,6 +2300,21 @@ console.log('Phase 6 idea #2: the Owner freezes a recent till day again from tod
   ok('idea #2: a stale re-total that dropped the re-freeze is corrected by the day\'s next re-total (the mark is honoured)',
     row3.refrozen_at === mark.at && close9(ginOf(row3), 45 / 700), row3);
 
+  // Red-team round 1: an Owner's mark landing while a till re-total of that day is writing is taken by that
+  // same re-total (the mark is part of its change check), so it cannot leave the row without it.
+  putRowR('hsp_menu', 'MNU-LAU-RFZGT', gtR(42));
+  let raceMarkAt = '';
+  d1.db.beforeDeplWrite = async () => {
+    raceMarkAt = new Date(Date.now() + 5).toISOString();
+    d1.db.prepare("INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) VALUES (?, ?, ?, 'owner', 1)")
+      .run('pos_refreeze:' + row0.id, JSON.stringify({ at: raceMarkAt, by: 'Race Owner', log: [{ at: raceMarkAt, by: 'Race Owner' }] }), raceMarkAt);
+  };
+  await call({ op: 'pos_sales', site: 'LAUNA', sales: [rfzSale('sale-rfz-race', DAY, 'Refreeze Bar', 1)] }, { key: KEY_TILL_ONLY });
+  d1.db.beforeDeplWrite = null;
+  const rowRace = rfzRow(DAY, 'Refreeze Bar');
+  ok('idea #2: a mark landing mid re-total is taken by that re-total (no stale row left behind)',
+    raceMarkAt && rowRace.refrozen_at === raceMarkAt && rowRace.refrozen_by === 'Race Owner' && close9(ginOf(rowRace), 42 / 700), { raceMarkAt, rowRace });
+
   // Only recent days; never another resort's row; never a row that is not there.
   const oldDay = isoDay(-5);
   await call({ op: 'pos_sales', site: 'LAUNA', sales: [rfzSale('sale-rfz-old1', oldDay, 'Refreeze Bar', 1)] }, { key: KEY_TILL_ONLY });
@@ -2332,7 +2347,12 @@ console.log('Phase 6: guest QR menu fields, table token security, wristbands on 
   putRowP('hsp_menu', 'MNU-LAU-P6ENTRY', { company: 'La Una', sku: 'LAU-P6-ENTRY', item: 'Day Pass', category: 'Entrance & Admission', price_ttc: 20 });
   putRowP('hsp_menu', 'MNU-LAU-P6HIDE', { company: 'La Una', sku: 'LAU-P6-HIDE', item: 'Staff Juice', category: 'Soft Drinks', price_ttc: 2, guest_visible: false });
   putRowP('hsp_menu', 'MNU-LAU-P6KIDS', { company: 'La Una', sku: 'LAU-P6-KIDS', item: 'Kids Pass', category: 'Entrance & Admission', price_ttc: 10, guest_visible: true });
-  putRowP('hsp_floor', 'FLR-LAUNA-P6R', { company: 'La Una', code: 'P6R', label: 'Random Token', zone: 'Pool Deck', outlet: 'Pool Bar', qr_token: 'qrt_launa_9f3a1c2b4d5e6f70' });
+  putRowP('hsp_floor', 'FLR-LAUNA-P6R', { company: 'La Una', code: 'P6R', label: 'Random Token', zone: 'Pool Deck', outlet: 'Pool Bar', qr_token: 'qrt_launa_9f3a1c2b4d5e6f70', qr_drawn: true });
+  // Red-team round 1: a random-looking token not marked drawn, a table renamed after a code-derived token, and a
+  // "drawn" mark on a token its own code gives: none is secure.
+  putRowP('hsp_floor', 'FLR-LAUNA-P6X', { company: 'La Una', code: 'P6X', label: 'Unmarked', zone: 'Pool Deck', outlet: 'Pool Bar', qr_token: 'qrt_launa_77aa66bb55cc44dd' });
+  putRowP('hsp_floor', 'FLR-LAUNA-P6Y', { company: 'La Una', code: 'P6Y', label: 'Renamed', zone: 'Pool Deck', outlet: 'Pool Bar', qr_token: appDerivedToken('launa', 'OLD1') });
+  putRowP('hsp_floor', 'FLR-LAUNA-P6Z', { company: 'La Una', code: 'P6Z', label: 'Marked Derived', zone: 'Pool Deck', outlet: 'Pool Bar', qr_token: appDerivedToken('launa', 'P6Z'), qr_drawn: true });
   putRowP('hsp_floor', 'FLR-LAUNA-P6D', { company: 'La Una', code: 'P6D', label: 'Code Token', zone: 'Pool Deck', outlet: 'Pool Bar', qr_token: appDerivedToken('launa', 'P6D') });
   putRowP('hsp_floor', 'FLR-LAUNA-P6N', { company: 'La Una', code: 'P6N', label: 'No Token', zone: 'Pool Deck', outlet: 'Pool Bar' });
   const cat = await call({ op: 'pos_catalog_sync', resort: 'LAUNA' }, { key: KEY_TILL_ONLY });
@@ -2346,8 +2366,9 @@ console.log('Phase 6: guest QR menu fields, table token security, wristbands on 
     { spritz: it('LAU-P6-SPRITZ'), entry: it('LAU-P6-ENTRY') });
   ok('NEGATIVE: a QR token worked out from the table code (or none at all) is never marked secure; a drawn one is',
     ft('P6R').qrSecure === true && ft('P6R').qrToken === 'qrt_launa_9f3a1c2b4d5e6f70'
-    && ft('P6D').qrSecure === false && ft('P6N').qrSecure === false && /^qrt_[a-z]{3}_[a-f0-9]{12}$/.test(ft('P6N').qrToken || ''),
-    { r: ft('P6R'), d: ft('P6D'), n: ft('P6N') });
+    && ft('P6D').qrSecure === false && ft('P6N').qrSecure === false && /^qrt_[a-z]{3}_[a-f0-9]{12}$/.test(ft('P6N').qrToken || '')
+    && ft('P6X').qrSecure === false && ft('P6Y').qrSecure === false && ft('P6Z').qrSecure === false,
+    { r: ft('P6R'), d: ft('P6D'), n: ft('P6N'), x: ft('P6X'), y: ft('P6Y'), z: ft('P6Z') });
 
   // Wristbands through the HTTP fallback (pos_floor_sync), same rules as the room server.
   const bkey = 'a1b2c3d4e5f60718';
@@ -2366,9 +2387,20 @@ console.log('Phase 6: guest QR menu fields, table token security, wristbands on 
   f = await fsync([{ opId: 'p6-b5', type: 'band_block', tableId: bid, blocked: true, actorName: 'Sup' },
     { opId: 'p6-b6', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-2', sku: 'LAU-P6-SPRITZ', qty: 1, price: 12 } }]);
   ok('NEGATIVE: a blocked band takes no new items', band().band.status === 'blocked' && !(band().lines || []).some(l => l.lineId === 'ln-p6-2'), band());
+  f = await fsync([{ opId: 'p6-b5b', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-1', sku: 'LAU-P6-SPRITZ', name: 'Pool Spritz', qty: 1, price: 12, rev: 2, outlet: 'Pool Bar' } },
+    { opId: 'p6-b5c', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-1', sku: 'LAU-P6-SPRITZ', name: 'Pool Spritz', qty: 3, price: 12, rev: 3 } }]);
+  ok('a blocked band\'s existing line may still be reduced, never raised', (band().lines || []).find(l => l.lineId === 'ln-p6-1')?.qty === 1
+    && (f.json.appliedOpIds || []).includes('p6-b5b') && !(f.json.appliedOpIds || []).includes('p6-b5c'), band().lines);
   f = await fsync([{ opId: 'p6-b7', type: 'close_table', tableId: bid, saleId: 'sale-p6-band' }, { opId: 'p6-b8', type: 'guest_ack', reqId: 'gr-x', status: 'accepted' }]);
   ok('settling a band in full closes it; a guest request answer is taken (and changes nothing here)',
     band().band.status === 'closed' && !(band().lines || []).length && (f.json.appliedOpIds || []).includes('p6-b8'), { band: band(), applied: f.json.appliedOpIds });
+  // A settled band leaves the room two hours later (the next op that changes something prunes it).
+  const roomDoc = () => JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'pos_floor_room:launa'")[0].payload_json);
+  const aged = roomDoc();
+  aged.tables[bid].band.closedAt = new Date(Date.now() - 3 * 3600000).toISOString();
+  d1.db.prepare("UPDATE edge_kv_store SET payload_json = ? WHERE doc_key = 'pos_floor_room:launa'").run(JSON.stringify(aged));
+  f = await fsync([{ opId: 'p6-b9', type: 'set_status', tableId: 'FLR-LAUNA-P6R', status: 'reserved' }]);
+  ok('a band settled over two hours ago leaves the room', !(f.json.tables || {})[bid] && !roomDoc().tables[bid], Object.keys(f.json.tables || {}).filter(k => /^WB-/.test(k)));
 
   // A band sale settled at the gate: each line's stock leaves the outlet where it was rung.
   const bandSale = Object.assign(sale('sale-p6-band'), {
