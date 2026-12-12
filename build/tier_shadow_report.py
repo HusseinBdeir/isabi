@@ -784,7 +784,8 @@ def _drill_word_refusal(word: str) -> str:
     w = word.replace("’", "'")
     if len(w) < 2 or re.fullmatch(r"<[^>]*>|\.\.\.|x+", w, re.I):
         return "is no answer: ask the owner and quote what they said"
-    if _DRILL_WORD_NO_RE.search(w) or not _DRILL_WORD_YES_RE.search(w):
+    # A question back ("Did it?", "اي تمرين؟") is no answer, whatever words it holds (red-team round 3, Low).
+    if "?" in w or "؟" in w or _DRILL_WORD_NO_RE.search(w) or not _DRILL_WORD_YES_RE.search(w):
         return ("does not read as a plain yes. Only an answer that the push reached the owner's phone fills "
                 "OWNER_PHONE_DRILL (ask again if it was unclear); if it did not, run python build/release_batch.py "
                 "sweep-drill again and ask once a phone took it")

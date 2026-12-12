@@ -473,7 +473,8 @@ def _switch_checks(room_cls, frow, write_log) -> None:
               f"one about another drill fills nothing ({nos}, {c_nokey}, {c_oldkey})")
         # Red-team round 2: Arabizi noes and non-answers are no yes either; a plain yes in each language is.
         not_yes = [w for w in ("ma wosel", "Ma wosel", "la2", "mesh wasel", "idk", "let me check", "I will check later",
-                               "Which drill?", "hmm", "Negative") if not TSR._drill_word_refusal(w)]
+                               "Which drill?", "hmm", "Negative", "Did it?", "eh?", "اي تمرين؟")
+                   if not TSR._drill_word_refusal(w)]
         yes_ok = [w for w in ("eh wosel", "Oui, reçu", "نعم وصل", "Yes, it reached my phone", "It arrived", "Got it")
                   if TSR._drill_word_refusal(w)]
         check(not not_yes and not yes_ok,
