@@ -7,7 +7,9 @@
 export const ADVISORY_NOTE_KINDS = ['letter', 'finding', 'store'];
 export const ACTION_STATUSES = ['not_started', 'in_progress', 'done', 'stalled'];
 export const ACTION_METRIC_KINDS = ['none', 'rate', 'amount'];
-export const ACTION_TARGET_KINDS = ['none', 'value', 'relative_reduction_pct', 'monthly_saving'];
+// value: where the line should stand. The others are an action's own part of the line: a cut in % of the line,
+// a cut in points of net sales (a rate only), or a saving a month
+export const ACTION_TARGET_KINDS = ['none', 'value', 'relative_reduction_pct', 'rate_points', 'monthly_saving'];
 export const ADVISER_ROLE = 'adviser';
 export const ALL_ENTITIES = '*';
 
@@ -129,6 +131,11 @@ export function normalizeActionMetric(raw, doc, entityKey) {
   for (const f of fields) {
     if (!known.has(f) || f === 'sales') return fail('invalid_metric', 'Unknown metric line.');
   }
+  // A total and one of its own parts in the same metric would add the same money twice
+  for (const f of fields) {
+    const inside = actionLineSet(doc, entityKey, [f]);
+    if (fields.some(g => g !== f && inside.has(g))) return fail('invalid_metric', 'A line of this metric is already inside another of its lines.');
+  }
   const baselinePeriod = str(m.baselinePeriod !== undefined ? m.baselinePeriod : m.baseline_period, 10);
   if (!PERIOD_MONTH_RE.test(baselinePeriod) && !PERIOD_YEAR_RE.test(baselinePeriod)) {
     return fail('invalid_baseline', 'Enter the baseline as a month (YYYY-MM) or a year (YYYY).');
@@ -148,6 +155,7 @@ export function normalizeActionMetric(raw, doc, entityKey) {
       return fail('invalid_target', 'Enter a valid target value.');
     }
     if (targetKind === 'relative_reduction_pct' && targetValue > 100) return fail('invalid_target', 'A reduction cannot exceed 100%.');
+    if (targetKind === 'rate_points' && (kind !== 'rate' || targetValue > 100)) return fail('invalid_target', 'A cut in points of net sales needs a line measured as a share of sales.');
     if (targetKind === 'value' && kind === 'rate' && targetValue > 1000) return fail('invalid_target', 'Enter a valid target value.');
   }
   return { ok: true, value: { kind, fields, siteIds, baselinePeriod, baselineValue, targetKind, targetValue } };

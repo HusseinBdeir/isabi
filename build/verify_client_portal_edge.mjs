@@ -13,7 +13,7 @@ import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
 import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
 import { ensureTenantProxySecret, signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
 import { computeTotpAtStep } from '../functions/_lib/totp.js';
-import { findMetricConflict } from '../functions/_lib/client_advisory.js';
+import { findMetricConflict, normalizeActionMetric } from '../functions/_lib/client_advisory.js';
 import { validateAggregatorClaimUpdate } from '../functions/_lib/client_aggregators.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2544,7 +2544,12 @@ check(
     actPost(hOwner, { ...newAct, metric: { ...newAct.metric, targetValue: true } }),
     actPost(hOwner, { ...newAct, metric: { ...newAct.metric, targetKind: 'relative_reduction_pct', targetValue: 140 } }),
     actPost(hOwner, { ...newAct, findingCode: 'X1' }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, kind: 'amount', targetKind: 'rate_points', targetValue: 2 } }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, targetKind: 'rate_points', targetValue: 140 } }),
   ]);
+  const ptsOk = normalizeActionMetric({ kind: 'rate', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', targetKind: 'rate_points', targetValue: 1.7 }, advSeed, 'alpha_north');
+  const lineDocTwice = { ...advSeed, diagnosticConfig: [{ entity_key: 'alpha_north', action_line_parts: { store_ebitda: ['food_cost'] } }] };
+  const twice = normalizeActionMetric({ kind: 'rate', fields: ['store_ebitda', 'food_cost'], siteIds: [], baselinePeriod: '2026-09' }, lineDocTwice, 'alpha_north');
   const oAdd = await actPost(hOwner, newAct);
   const addedId = oAdd.json?.id || '';
   const added = (oAdd.json?.actions || []).find(a => a.id === addedId);
@@ -2567,7 +2572,8 @@ check(
   const ownerEv = ((oProgress.json?.actions || []).find(a => a.id === addedId) || {}).events || [];
   check(
     oNoStep.status === 403 && oNoStep.json?.step_up_required === true
-      && oBad.map(r => code(r)).join(',') === 'title_required,invalid_entity,invalid_due_date,invalid_metric,invalid_metric,invalid_metric_store,invalid_baseline,invalid_target,invalid_target,invalid_finding'
+      && oBad.map(r => code(r)).join(',') === 'title_required,invalid_entity,invalid_due_date,invalid_metric,invalid_metric,invalid_metric_store,invalid_baseline,invalid_target,invalid_target,invalid_finding,invalid_target,invalid_target'
+      && ptsOk.ok === true && ptsOk.value.targetKind === 'rate_points' && twice.ok === false && twice.code === 'invalid_metric'
       && oBad.every(r => r.status === 422)
       && oAdd.status === 200 && /^ca_[0-9a-f]{16}$/.test(addedId) && added && added.origin === 'adviser' && added.entityKey === 'alpha_south' && added.findingCode === 'F07'
       && added.events.length === 1 && added.events[0].kind === 'created' && added.events[0].actorRole === 'adviser' && added.events[0].actorName === ''

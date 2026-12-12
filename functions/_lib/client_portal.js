@@ -2285,7 +2285,7 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
 
   // Money is counted once only when every action on it shares one measurement: a saved or restored action that
   // would read a line another live action already measures in another way is refused
-  if ((op === 'save' || op === 'restore') && next.metric && next.metric.kind !== 'none') {
+  if ((op === 'save' || op === 'restore') && !next.archived && next.metric && next.metric.kind !== 'none') {
     const others = await listTenantActions(env, tenantSlug, access, loaded.doc);
     const clash = findMetricConflict(loaded.doc, others, next);
     if (clash) {
