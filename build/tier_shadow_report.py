@@ -24,6 +24,13 @@ the release room as a `drill` row (never a batch, never a miss), and every PC co
 any PC. A PC's newest drill stands for that PC: one no device took replaces its older ones (run it again there), while
 a drill another PC's phone took still counts and is named. A drill row can be withdrawn like any row. Why a count is
 not one every PC is in goes out as `fleet.held` (one entry per reason, in the order found), so THEO's card can say it.
+
+A PC THEO pairs counts as part of the fleet too (owner 2026-12-12, "#1"): a PC with no row in the room and no word was
+not counted at all, while the report still said "counted on every PC". THEO's host service writes the PCs its fleet saw
+within 14 days (~/.theo/isabi-tier-known-pcs.json, theo-hub unsaved-work.js writeReleaseTiersKnownPcs), and the live
+log's count waits for each of them to say its word like a PC with rows: one that never said a word holds it (`unheard`),
+and one THEO still sees is never counted as retired. A list THEO has not renewed within a day, or none, holds the count
+too (`paired`): the fleet could not be read.
 """
 from __future__ import annotations
 
@@ -63,6 +70,11 @@ FLEET_ADD_MAX_CALLS = 40      # 2,000 of this PC's rows sent in one run (a first
 # unchecked (it may hold a row it could not send); one silent for 14 days counts as retired and is named, not waited for.
 FLEET_PC_STALE_S = 24 * 3600
 FLEET_PC_RETIRED_S = 14 * 24 * 3600
+# THEO's list of the PCs it pairs (theo-hub unsaved-work.js RELEASE_TIERS_KNOWN_NAME, written by its host service):
+# {"v": 1, "at": when THEO last read its fleet, "pcs": [{"pc": the PC's name in the room, "seenAt": when THEO last saw it}]}.
+FLEET_KNOWN_ENV = "ISABI_TIER_FLEET_KNOWN"
+FLEET_KNOWN_NAME = "isabi-tier-known-pcs.json"
+FLEET_KNOWN_MAX_PCS = 64
 
 
 def _is_evidence(b: dict) -> bool:
@@ -238,10 +250,52 @@ def _room_base(room) -> str:
 
 
 def _held(kind: str, pc: str = "", at: str = "", n: int = 0) -> dict:
-    """One reason the count is not one every PC is in (THEO's card words it): `kind` room, own, stale, newer, unsent,
-    behind, silent (sync_fleet) or one-pc (summarize_shadow_log); the PC it waits for, the time it waits since (its
-    last word, or its newest row) and a count where one applies."""
+    """One reason the count is not one every PC is in (THEO's card words it): `kind` room, own, paired, stale, newer,
+    unsent, behind, silent, unheard (sync_fleet) or one-pc (summarize_shadow_log); the PC it waits for, the time it
+    waits since (its last word, or its newest row) and a count where one applies."""
     return {"kind": kind, "pc": pc[:64], "at": at[:32], "n": max(0, int(n))}
+
+
+def known_pcs_path(override: str | pathlib.Path | None = None) -> pathlib.Path:
+    if override:
+        return pathlib.Path(override)
+    env_p = (os.environ.get(FLEET_KNOWN_ENV) or "").strip()
+    return pathlib.Path(env_p) if env_p else pathlib.Path.home() / ".theo" / FLEET_KNOWN_NAME
+
+
+def read_known_pcs(source: str | pathlib.Path | list | None = None, *,
+                   now_ms: int | None = None) -> tuple[list[dict] | None, str]:
+    """The PCs THEO pairs: ([{"pc", "seenAt" (ms)}], "") from a list of those or from THEO's file (None: its default
+    path), or (None, why it could not be read). THEO's file must be its own shape and renewed within a day (by this
+    PC's clock: THEO wrote it here). The 14-day cut on `seenAt` is sync_fleet's, on the room's clock."""
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    if isinstance(source, list):
+        items = source
+    else:
+        p = known_pcs_path(source)
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None, "THEO has not written its list of paired PCs on this PC (its host service writes it)"
+        except (OSError, ValueError) as exc:
+            return None, f"THEO's list of paired PCs could not be read ({_short(exc)})"
+        if not isinstance(doc, dict) or doc.get("v") != 1 or not isinstance(doc.get("pcs"), list):
+            return None, "THEO's list of paired PCs is not in a shape this report reads"
+        at_ms = _parse_iso_ms(str(doc.get("at") or ""))
+        if not at_ms or now - at_ms > FLEET_PC_STALE_S * 1000:
+            age = f"{(now - at_ms) / 3_600_000:.0f} h old" if at_ms else "undated"
+            return None, f"THEO's list of paired PCs is {age} (THEO's host service renews it while it reads its fleet)"
+        items = doc["pcs"]
+    best: dict[str, int] = {}
+    for it in items[:FLEET_KNOWN_MAX_PCS * 2]:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("pc") or "")
+        seen = it.get("seenAt")
+        seen_ms = _as_int(seen) if isinstance(seen, int) else _parse_iso_ms(str(seen or ""))
+        if RT.FLEET_PC_RE.match(name) and seen_ms > 0:
+            best[name] = max(best.get(name, 0), seen_ms)
+    return [{"pc": k, "seenAt": v} for k, v in sorted(best.items())][:FLEET_KNOWN_MAX_PCS], ""
 
 
 def _iso_of_ms(ms: int) -> str:
@@ -252,14 +306,16 @@ def _iso_of_ms(ms: int) -> str:
 
 
 def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path: pathlib.Path,
-               drill: dict | None = None) -> tuple[list[dict], set[str], dict]:
+               drill: dict | None = None,
+               known: tuple[list[dict] | None, str] | None = None) -> tuple[list[dict], set[str], dict]:
     """Send this PC's rows the release room lacks (its drill receipt's row, `drill`, among them), read every row added
     since the last read, and say this PC's word.
 
     Returns (every PC's rows as last read, the ids withdrawn in the room, info). `info["checked"]` is True only when the
     room was read to its end, holds every row of this PC's log the report counts, and every other PC that reported in
     the last 14 days said within a day that the room holds all of its rows. `info["held"]` says why not, one entry per
-    reason (_held)."""
+    reason (_held). `known` is read_known_pcs()'s answer (None: no list is checked): every PC THEO saw within 14 days
+    must have said its word as well, rows or none, and is never counted as retired; a list not read holds the count."""
     c = _read_fleet_cache(cache_path)
     base = _room_base(room)
     if base and c.base and c.base != base:   # this PC now reads another room: nothing cached is that room's
@@ -337,6 +393,17 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
             problems.append(f"this PC's word did not reach the release room ({_short(exc)})")
             held.append(_held("own", pc))
         now_ms = server_ms or int(time.time() * 1000)
+        # The PCs THEO pairs, seen within 14 days (by the room's clock: THEO stamps them on its store's), less this one.
+        known_seen: dict[str, int] = {}
+        if known is not None:
+            known_list, known_err = known
+            if known_list is None:
+                problems.append(known_err or "THEO's list of paired PCs could not be read")
+                held.append(_held("paired"))
+            else:
+                known_seen = {str(k["pc"]): _as_int(k.get("seenAt")) for k in known_list
+                              if str(k.get("pc") or "") != pc and now_ms - _as_int(k.get("seenAt")) <= FLEET_PC_RETIRED_S * 1000}
+            info["known"] = sorted(known_seen) if known_list is not None else None
         # Each other PC's newest row here (its own clock): a PC still adding rows is never retired, and one whose rows
         # are newer than its last word (by more than an hour of clock drift) has not said they are all here.
         newest_at: dict[str, str] = {}
@@ -353,8 +420,8 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
             age = max(0, now_ms - said_ms) / 1000
             row_ms = _parse_iso_ms(newest_at.get(ppc, ""))
             rows_age = max(0, now_ms - row_ms) / 1000 if row_ms else None
-            if age > FLEET_PC_RETIRED_S and (rows_age is None or rows_age > FLEET_PC_RETIRED_S):
-                state = "retired"
+            if age > FLEET_PC_RETIRED_S and (rows_age is None or rows_age > FLEET_PC_RETIRED_S) and ppc not in known_seen:
+                state = "retired"   # a PC THEO still sees is never retired: its word is only stale
             elif age > FLEET_PC_STALE_S:
                 state = "stale"
             elif row_ms and row_ms > said_ms + 3600 * 1000:
@@ -387,12 +454,18 @@ def sync_fleet(local: list[tuple[int, str, dict]], *, room, pc: str, cache_path:
         # not all be here. One whose newest row is 14 days old counts as retired.
         for rp, at in sorted((k, v) for k, v in newest_at.items() if k not in said):
             at_ms = _parse_iso_ms(at)
-            if at_ms and now_ms - at_ms > FLEET_PC_RETIRED_S * 1000:
+            if at_ms and now_ms - at_ms > FLEET_PC_RETIRED_S * 1000 and rp not in known_seen:
                 info["reports"].append({"pc": rp, "state": "retired", "hoursAgo": round((now_ms - at_ms) / 3_600_000, 1), "unsent": 0})
                 continue
             info["reports"].append({"pc": rp, "state": "silent", "hoursAgo": None, "unsent": 0})
             problems.append(f"{rp} has rows here but never said it sent them all")
             held.append(_held("silent", rp, at))
+        # A PC THEO pairs with no row here and no word (owner 2026-12-12, "#1"): its THEO service runs no tier report
+        # that reads the room (none, or an older one), so any batch it led or miss it found is not in this count.
+        for kp in sorted(k for k in known_seen if k not in said and k not in newest_at):
+            info["reports"].append({"pc": kp, "state": "unheard", "hoursAgo": None, "unsent": 0})
+            problems.append(f"{kp} is paired with THEO but never said a word to the release room")
+            held.append(_held("unheard", kp))
     except Exception as exc:   # noqa: BLE001 - any failure leaves the count unchecked, never a crash
         problems.append(_short(exc))
         held.insert(0, _held("room"))   # the room not read (or read only in part): the first reason
@@ -421,12 +494,14 @@ def summarize_shadow_log(
     fleet=None,
     fleet_cache: str | pathlib.Path | None = None,
     pc: str | None = None,
+    known_pcs: str | pathlib.Path | list | None = None,
 ) -> dict:
     """The Phase 5 report. `fleet`: None decides by itself (the live log counts every PC's rows through the release
     room; any other log, or ISABI_TIER_FLEET=off, this log alone); False, this log alone; or a room object with
     `pull(after)` / `add(rows)` / `report(pc, unsent, newest)` (release_tiers.FleetRoom; tests pass a stand-in).
     The switch is offered on the live log only from a count every PC is in; a test's or a named log offers it on its
-    own rows, as before."""
+    own rows, as before. `known_pcs`: the PCs THEO pairs (read_known_pcs: a list, or a path to THEO's file); None reads
+    THEO's own file for the live log's count through the room and no list anywhere else (a test's stand-in room)."""
     p = RT.shadow_log_path(path)
     local = _read_log_lines(p)
     me = RT.fleet_pc(pc)
@@ -465,8 +540,11 @@ def summarize_shadow_log(
             fleet_info["withdrawn"] = sorted(({"id": k, **v} for k, v in cached.tombs.items()),
                                              key=lambda w: str(w.get("at") or ""), reverse=True)[:10]
         else:
+            # Every PC THEO pairs (owner 2026-12-12, "#1"): read for the live log's own count, or as a caller names it.
+            known = (read_known_pcs(known_pcs) if known_pcs is not None
+                     else read_known_pcs() if (fleet is None and live_log) else None)
             fleet_rows, withdrawn, got = sync_fleet(local, room=room, pc=me, cache_path=fleet_cache_path(fleet_cache),
-                                                    drill=send_drill)
+                                                    drill=send_drill, known=known)
             fleet_info.update(got)
             by_id.update({r["id"]: r for r in fleet_rows})
     elif live_log:   # --local or ISABI_TIER_FLEET=off on the live log: one PC's count, offered nowhere
@@ -569,8 +647,11 @@ def _fleet_line(rep: dict) -> str:
     mode = f.get("mode")
     retired = [r["pc"] for r in (f.get("reports") or []) if r.get("state") == "retired"]
     retired_txt = f" ({', '.join(retired)} silent 14 days: counted as retired)" if retired else ""
+    known = f.get("known")
+    paired_txt = (f"; THEO's other paired PCs said their word: {', '.join(known)}" if known
+                  else "; THEO pairs no other PC" if known is not None else "")
     if mode == "room" and f.get("checked"):
-        return f"  Counted on every PC through the release room: {pcs or 'no batch yet'}{retired_txt}"
+        return f"  Counted on every PC through the release room: {pcs or 'no batch yet'}{retired_txt}{paired_txt}"
     if mode == "room":
         return (f"  Fleet count NOT checked ({f.get('error') or 'the release room was not read'}): the counts below may "
                 f"lack another PC's batches or misses, so no tier is offered until it is. Counted: {pcs or 'nothing'}")

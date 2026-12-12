@@ -1690,6 +1690,137 @@ def main() -> int:
               and f_forged["phoneDrill"]["ok"] == 2,
               "4e.8 a row marked drill that carries a miss or no drill's key is no drill (its miss still counts); a phone "
               "count above the devices pushed to is held to them")
+
+        # ------------------------------------------------------------- 4f. every PC THEO pairs is in the count
+        # Owner 2026-12-12 ("#1"): a PC with no row in the room and no word was not counted at all, while the report
+        # said "counted on every PC". THEO's list of the PCs it pairs makes each of them say its word too.
+        print("4f. every PC THEO pairs is in the fleet count")
+        k_dir = fl_dir / "known"
+        k_dir.mkdir(parents=True, exist_ok=True)
+        log_ka = k_dir / "a.jsonl"
+        _write_log(log_ka, [_frow(300 + i, "cosmetic", f"2026-12-11T01:{10 + i}:00Z") for i in range(10)]
+                   + [_frow(320 + i, "shared", f"2026-12-11T02:{10 + i}:00Z") for i in range(5)])
+        room_k = FakeRoom(room_id="room-k")
+        hour = 3600 * 1000
+
+        def rep_k(known, cache: str = "a-cache.json", rm=None) -> dict:
+            return TSR.summarize_shadow_log(log_ka, drill_receipt=drill_ok_p, fleet=rm or room_k,
+                                            fleet_cache=k_dir / cache, pc="PcA", known_pcs=known)
+
+        def _ks(f: dict) -> list[tuple[str, str]]:
+            return [(h["kind"], h["pc"]) for h in f["fleet"]["held"]]
+
+        k_none = rep_k([])
+        k_q = rep_k([{"pc": "PcQ", "seenAt": room_now - hour}])
+        t_kq = TSR.format_report(k_q)
+        room_k.report("PcQ", 0, "")
+        k_q_said = rep_k([{"pc": "PcQ", "seenAt": room_now - hour}])
+        check(k_none["fleet"]["checked"] and k_none["switchSetting"] == "cosmetic" and k_none["fleet"]["known"] == []
+              and "THEO pairs no other PC" in TSR.format_report(k_none)
+              and not k_q["fleet"]["checked"] and k_q["switchSetting"] == "" and k_q["switchWaitsForFleet"]
+              and _ks(k_q) == [("unheard", "PcQ")] and k_q["fleet"]["held"][0]["at"] == ""
+              and {"pc": "PcQ", "state": "unheard", "hoursAgo": None, "unsent": 0} in k_q["fleet"]["reports"]
+              and "PcQ is paired with THEO but never said a word to the release room" in t_kq
+              and k_q_said["fleet"]["checked"] and k_q_said["switchSetting"] == "cosmetic" and _ks(k_q_said) == []
+              and "THEO's other paired PCs said their word: PcQ" in TSR.format_report(k_q_said),
+              "4f.1 a PC THEO pairs with no row and no word holds the count (unheard, named, no tier offered) until it "
+              f"says its word, rows or none ({_ks(k_q)})")
+        del room_k.pcs["PcQ"]
+        k_old_seen = rep_k([{"pc": "PcQ", "seenAt": room_now - 15 * 24 * hour}])
+        k_self = rep_k([{"pc": "PcA", "seenAt": room_now}])
+        k_dup = rep_k([{"pc": "PcQ", "seenAt": room_now - 15 * 24 * hour}, {"pc": "PcQ", "seenAt": room_now - hour},
+                       {"pc": "bad/name", "seenAt": room_now}, {"pc": "PcU"}, "x"])
+        check(k_old_seen["fleet"]["checked"] and k_old_seen["fleet"]["known"] == []
+              and k_self["fleet"]["checked"] and k_self["fleet"]["known"] == []
+              and _ks(k_dup) == [("unheard", "PcQ")] and k_dup["fleet"]["known"] == ["PcQ"],
+              "4f.2 a PC THEO has not seen for 14 days is not waited for, this PC's own name is not another PC, and a "
+              "name the room would not take or a PC with no time seen is no paired PC (the newest sighting counts)")
+
+        # A PC THEO still sees is never retired: its old word is stale, its old rows with no word are silent.
+        room_k.report("PcQ", 0, "")
+        room_k._insert("t-" + "e" * 32, "PcR", {"id": "t-" + "e" * 32, "pc": "PcR", "n": 0, "at": "2026-12-11T06:00:00Z",
+                                               "source": "lead", "lockId": "lk-r", "releaseScope": "full", "releaseTier": "shared"})
+        room_k.now_ms = room_now + 15 * 24 * hour   # 15 days on: Q's word and R's row are both 15 days old
+        seen_now = [{"pc": "PcQ", "seenAt": room_k.now_ms - hour}, {"pc": "PcR", "seenAt": room_k.now_ms - hour}]
+        k_unknown = rep_k([])
+        k_known = rep_k(seen_now)
+        room_k.now_ms = room_now
+        check(k_unknown["fleet"]["checked"] and "PcQ, PcR silent 14 days: counted as retired" in TSR.format_report(k_unknown)
+              and not k_known["fleet"]["checked"] and _ks(k_known) == [("stale", "PcQ"), ("silent", "PcR")]
+              and not any(r["state"] == "retired" for r in k_known["fleet"]["reports"]),
+              "4f.3 a PC THEO still sees is never counted as retired: its 15-day-old word reads stale and its 15-day-old "
+              f"rows with no word read silent ({_ks(k_known)})")
+
+        # THEO's file: read for the live log's own count; none, an old one or a bad one holds it (paired).
+        kf = k_dir / "known-pcs.json"
+
+        def _kfile(at_ms: int, pcs: list, v: int = 1) -> None:
+            kf.write_text(json.dumps({"v": v, "at": TSR._iso_of_ms(at_ms), "pcs": pcs}), encoding="utf-8")
+
+        real_now = int(time.time() * 1000)
+        _kfile(real_now - hour, [{"pc": "PcS", "seenAt": TSR._iso_of_ms(room_now - hour)}])
+        kf_fresh = TSR.read_known_pcs(kf)
+        _kfile(real_now - 30 * hour, [{"pc": "PcS", "seenAt": TSR._iso_of_ms(room_now - hour)}])
+        kf_old = TSR.read_known_pcs(kf)
+        _kfile(real_now, [], v=2)
+        kf_shape = TSR.read_known_pcs(kf)
+        kf_missing = TSR.read_known_pcs(k_dir / "none.json")
+        kf.write_text("{not json", encoding="utf-8")
+        kf_bad = TSR.read_known_pcs(kf)
+        check(kf_fresh == ([{"pc": "PcS", "seenAt": room_now - hour}], "") and kf_old[0] is None and "30 h old" in kf_old[1]
+              and kf_shape[0] is None and kf_missing[0] is None and "has not written" in kf_missing[1]
+              and kf_bad[0] is None and "could not be read" in kf_bad[1],
+              "4f.4 THEO's list is read only in its own shape, renewed within a day: an old, missing, unreadable or "
+              f"other-shaped list is no list ({kf_old[1][:60]})")
+        k_live = k_dir / "live.jsonl"
+        _write_log(k_live, [_frow(340 + i, "cosmetic", f"2026-12-11T01:{10 + i}:00Z") for i in range(10)]
+                   + [_frow(360 + i, "shared", f"2026-12-11T02:{10 + i}:00Z") for i in range(5)])
+        room_l = FakeRoom(room_id="room-l")
+
+        class _RoomL:
+            @staticmethod
+            def available() -> bool:
+                return True
+
+            def __new__(cls, *a, **k):
+                return room_l
+
+        saved_room_cls_k, saved_live_k = TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG
+        saved_known_env = os.environ.get(TSR.FLEET_KNOWN_ENV)
+        saved_backend_k = os.environ.pop("ISABI_RELEASE_BACKEND", None)
+        try:
+            TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG = _RoomL, k_live
+            os.environ[TSR.FLEET_KNOWN_ENV] = str(k_dir / "none.json")
+            l_missing = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet_cache=k_dir / "l-cache.json", pc="PcA")
+            _kfile(real_now - 30 * hour, [])
+            os.environ[TSR.FLEET_KNOWN_ENV] = str(kf)
+            l_old = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet_cache=k_dir / "l-cache.json", pc="PcA")
+            _kfile(real_now, [{"pc": "PcS", "seenAt": TSR._iso_of_ms(room_now - hour)}])
+            l_unheard = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet_cache=k_dir / "l-cache.json", pc="PcA")
+            room_l.report("PcS", 0, "")
+            l_ok = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet_cache=k_dir / "l-cache.json", pc="PcA")
+            l_named = TSR.summarize_shadow_log(log_ka, drill_receipt=drill_ok_p, fleet_cache=k_dir / "n-cache.json", pc="PcA")
+            del room_l.pcs["PcS"]
+            l_stand_in = TSR.summarize_shadow_log(k_live, drill_receipt=drill_ok_p, fleet=room_l,
+                                                  fleet_cache=k_dir / "s-cache.json", pc="PcA")
+        finally:
+            TSR.RT.FleetRoom, TSR.RT.DEFAULT_SHADOW_LOG = saved_room_cls_k, saved_live_k
+            if saved_known_env is None:
+                os.environ.pop(TSR.FLEET_KNOWN_ENV, None)
+            else:
+                os.environ[TSR.FLEET_KNOWN_ENV] = saved_known_env
+            if saved_backend_k is not None:
+                os.environ["ISABI_RELEASE_BACKEND"] = saved_backend_k
+        check(_ks(l_missing) == [("paired", "")] and not l_missing["fleet"]["checked"] and l_missing["switchSetting"] == ""
+              and "has not written its list of paired PCs" in l_missing["fleet"]["error"]
+              and _ks(l_old) == [("paired", "")] and "30 h old" in l_old["fleet"]["error"]
+              and _ks(l_unheard) == [("unheard", "PcS")] and l_unheard["switchSetting"] == ""
+              and l_ok["fleet"]["checked"] and l_ok["switchSetting"] == "cosmetic" and l_ok["fleet"]["known"] == ["PcS"]
+              and l_named["fleet"]["mode"] == "local" and l_named["switchSetting"] == "cosmetic"
+              and l_stand_in["fleet"]["checked"] and "known" not in l_stand_in["fleet"],
+              "4f.5 the live log's own count reads THEO's list (ISABI_TIER_FLEET_KNOWN or ~/.theo): none or a day-old one "
+              "holds it (paired), a paired PC with no word holds it (unheard); a named log and a caller's own room read "
+              f"no list ({_ks(l_missing)}, {_ks(l_old)})")
     finally:
         for k, v in fl_saved.items():
             if v is None:
