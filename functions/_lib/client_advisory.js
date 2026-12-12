@@ -153,6 +153,60 @@ export function normalizeActionMetric(raw, doc, entityKey) {
   return { ok: true, value: { kind, fields, siteIds, baselinePeriod, baselineValue, targetKind, targetValue } };
 }
 
+/** The lines a metric reads, with the lines each of them contains (tenant data: diagnosticConfig.action_line_parts). */
+export function actionLineSet(doc, entityKey, fields) {
+  const cfg = (doc && Array.isArray(doc.diagnosticConfig) ? doc.diagnosticConfig : []).find(c => c && String(c.entity_key || '') === entityKey);
+  const parts = (cfg && cfg.action_line_parts && typeof cfg.action_line_parts === 'object' && !Array.isArray(cfg.action_line_parts)) ? cfg.action_line_parts : {};
+  const out = new Set();
+  const stack = (Array.isArray(fields) ? fields : []).map(String);
+  while (stack.length) {
+    const f = stack.pop();
+    if (out.has(f)) continue;
+    out.add(f);
+    for (const p of (Array.isArray(parts[f]) ? parts[f] : [])) stack.push(String(p));
+  }
+  return out;
+}
+
+/** How an action is measured: two actions with the same key share one measured outcome (their targets may differ). */
+export function actionMeasurementKey(entityKey, metric) {
+  const m = metric || {};
+  return [
+    entityKey, m.kind,
+    (Array.isArray(m.fields) ? m.fields.map(String) : []).slice().sort().join('+'),
+    (Array.isArray(m.siteIds) ? m.siteIds.map(String) : []).slice().sort().join('+'),
+    String(m.baselinePeriod || ''),
+    (typeof m.baselineValue === 'number' && Number.isFinite(m.baselineValue)) ? String(m.baselineValue) : ''
+  ].join('|');
+}
+
+/**
+ * The first live action that reads the same money as the candidate in another way (a shared line, in stores that
+ * intersect, but another kind, line set, store set or baseline), or null. Money is counted once only when every
+ * action on it shares one measurement, so such an action is refused at save.
+ */
+export function findMetricConflict(doc, actions, candidate) {
+  const cm = candidate && candidate.metric;
+  if (!cm || (cm.kind !== 'rate' && cm.kind !== 'amount')) return null;
+  const cKey = actionMeasurementKey(candidate.entityKey, cm);
+  const cLines = actionLineSet(doc, candidate.entityKey, cm.fields);
+  const cSites = Array.isArray(cm.siteIds) ? cm.siteIds.map(String) : [];
+  for (const a of (actions || [])) {
+    if (!a || a.id === candidate.id || a.archived || a.entityKey !== candidate.entityKey) continue;
+    const m = a.metric;
+    if (!m || (m.kind !== 'rate' && m.kind !== 'amount')) continue;
+    if (actionMeasurementKey(a.entityKey, m) === cKey) continue;
+    const lines = actionLineSet(doc, a.entityKey, m.fields);
+    let shared = false;
+    for (const f of cLines) { if (lines.has(f)) { shared = true; break; } }
+    if (!shared) continue;
+    const sites = Array.isArray(m.siteIds) ? m.siteIds.map(String) : [];
+    if (cSites.length && sites.length && !cSites.some(x => sites.includes(x))) continue;
+    return a;
+  }
+  return null;
+}
+
 /** The roadmap actions the baseline seed carries, in the API shape. Rows that fail validation are skipped. */
 export function seedActionPlan(doc) {
   const companies = new Set(tenantCompanyKeys(doc));

@@ -75,6 +75,7 @@ import {
   MAX_NOTES_PER_TENANT,
   actionFromRow,
   changedActionFields,
+  findMetricConflict,
   mergeActions,
   scopeAdvisoryNotes,
   seedActionPlan,
@@ -1975,6 +1976,14 @@ async function handleClientAggregatorClaim(request, env, tenantSlug, access, bod
 // actions of the baseline seed overlaid by client_actions rows; every change writes a client_action_events row
 // in the same batch as the change it records.
 
+/** A snapshot as sent to the portal: the seed's action plan stays on the server (the portal gets the merged list). */
+function withoutActionPlan(doc) {
+  if (!doc || typeof doc !== 'object') return doc;
+  const out = Object.assign({}, doc);
+  delete out.actionPlan;
+  return out;
+}
+
 function advisoryScope(access) {
   const allowed = Array.isArray(access && access.allowedEntities) ? access.allowedEntities : [];
   return {
@@ -2002,7 +2011,7 @@ async function listTenantAdvisoryNotes(env, tenantSlug, access) {
   await ensureClientAuthSchema(env.DB);
   const res = await env.DB.prepare(
     'SELECT id, kind, entity_key, period, target_key, title, body, lang, pub_title, pub_body, pub_lang, published_at, author_role, updated_at, rev FROM client_advisory_notes WHERE tenant_slug = ?1 ORDER BY period DESC, id ASC LIMIT 400'
-  ).bind(tenantSlug).all().catch(() => ({ results: [] }));
+  ).bind(tenantSlug).all();
   return scopeAdvisoryNotes(res.results || [], advisoryScope(access));
 }
 
@@ -2140,7 +2149,8 @@ async function handleClientAdvisoryNotes(request, env, tenantSlug, access, body,
   if (!writeRes || !writeRes.meta || Number(writeRes.meta.changes || 0) !== 1) {
     return noteConflict();
   }
-  return jsonResponse({ ok: true, tenantSlug, id, notes: await listTenantAdvisoryNotes(env, tenantSlug, access) });
+  // The change is stored: a failed refresh of the list must not read as a failed save
+  return jsonResponse({ ok: true, tenantSlug, id, notes: await listTenantAdvisoryNotes(env, tenantSlug, access).catch(() => null) });
 }
 
 async function handleClientActions(request, env, tenantSlug, access, body, parseError, ctx) {
@@ -2273,6 +2283,21 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
     evKind = archived ? 'archived' : 'restored';
   }
 
+  // Money is counted once only when every action on it shares one measurement: a saved or restored action that
+  // would read a line another live action already measures in another way is refused
+  if ((op === 'save' || op === 'restore') && next.metric && next.metric.kind !== 'none') {
+    const others = await listTenantActions(env, tenantSlug, access, loaded.doc);
+    const clash = findMetricConflict(loaded.doc, others, next);
+    if (clash) {
+      return jsonResponse({
+        ok: false,
+        code: 'metric_overlap',
+        error: 'Another action already measures this money in a different way.',
+        conflictId: clash.id,
+        conflictTitle: clash.title
+      }, 422);
+    }
+  }
   const nowIso = new Date().toISOString();
   const actor = String(access.email || access.userId || '');
   const rev = advisoryRev();
@@ -2376,10 +2401,12 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities),
     listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
     listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities),
-    listTenantAdvisoryNotes(env, tenantSlug, access),
+    listTenantAdvisoryNotes(env, tenantSlug, access).catch(() => null),
     listTenantActions(env, tenantSlug, access, loaded.doc).catch(() => null)
   ]);
-  const actionsUnavailable = actions === null;
+  // The snapshot survives a failed read of the commentary or the tracker: it says so (the portal then shows
+  // neither, never an empty letter or the seed alone) instead of failing the whole portal
+  const actionsUnavailable = actions === null || advisoryNotes === null;
   // Stamped from exactly what this caller is sent, so a draft the client cannot read never moves its ETag
   const advStamp = (await sha256Hex(JSON.stringify([advisoryNotes, actions]))).slice(0, 16);
   const presetsStamp = presets.length ? presets.map(p => `${p.id}:${p.updatedAt}`).join(',') : '0';
@@ -2408,8 +2435,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   const scopedDoc = scopeClientSnapshotForAccess(loaded.doc, access.allowedEntities);
   // The seed's action plan is the server's base layer; the portal is sent the merged `actions` only (never the
   // seed wording of an action the owner edited or archived)
-  const outDoc = (scopedDoc && typeof scopedDoc === 'object') ? Object.assign({}, scopedDoc) : scopedDoc;
-  if (outDoc && typeof outDoc === 'object') delete outDoc.actionPlan;
+  const outDoc = withoutActionPlan(scopedDoc);
   return jsonResponse({
     ok: true,
     tenantSlug,
@@ -2782,7 +2808,7 @@ async function handleClientWorkbook(request, env, tenantSlug, access, rawBytes, 
         tenantSlug,
         fileName: rawName,
         summary: built.summary,
-        previewSnapshot: scopeClientSnapshotForAccess(built.doc, access.allowedEntities),
+        previewSnapshot: withoutActionPlan(scopeClientSnapshotForAccess(built.doc, access.allowedEntities)),
       });
     }
 

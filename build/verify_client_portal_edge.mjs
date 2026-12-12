@@ -13,6 +13,7 @@ import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
 import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
 import { ensureTenantProxySecret, signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
 import { computeTotpAtStep } from '../functions/_lib/totp.js';
+import { findMetricConflict } from '../functions/_lib/client_advisory.js';
 import { validateAggregatorClaimUpdate } from '../functions/_lib/client_aggregators.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2592,6 +2593,43 @@ check(
     evRows.map(e => `${e.action_id}:${e.kind}`).join(' ')
   );
 
+  // -- Money is counted once only when every action on it shares one measurement: an action that would read the
+  //    same line another way is refused; the same measurement with another target is welcome
+  const northFood = { kind: 'rate', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', baselineValue: null, targetKind: 'monthly_saving', targetValue: 10 };
+  const mkNorth = (title, metric) => ({ op: 'save', entityKey: 'alpha_north', title, track: '', ownerRole: '', dueDate: '', status: 'not_started', findingCode: '', metric });
+  stepUpOn();
+  const ovStore = await actPost(hOwner, mkNorth('Store-level food', { ...northFood, siteIds: ['tenant_alpha_s1'] }));
+  const ovKind = await actPost(hOwner, mkNorth('Food as an amount', { ...northFood, kind: 'amount' }));
+  const ovBase = await actPost(hOwner, mkNorth('Food from another baseline', { ...northFood, baselinePeriod: '2026' }));
+  const ovTyped = await actPost(hOwner, mkNorth('Food from a stated baseline', { ...northFood, baselineValue: 40 }));
+  const ovSame = await actPost(hOwner, mkNorth('Food, same measurement', northFood));
+  const ovOtherLine = await actPost(hOwner, mkNorth('Margin work', { ...northFood, fields: ['store_ebitda'] }));
+  stepUpOff();
+  const liveNorth = [
+    { id: 'a', entityKey: 'e1', archived: false, metric: { kind: 'amount', fields: ['hq_total'], siteIds: [], baselinePeriod: '2026', baselineValue: null } },
+    { id: 'b', entityKey: 'e1', archived: true, metric: { kind: 'rate', fields: ['rent'], siteIds: [], baselinePeriod: '2026', baselineValue: null } },
+    { id: 'c', entityKey: 'e2', archived: false, metric: { kind: 'rate', fields: ['rent'], siteIds: [], baselinePeriod: '2025', baselineValue: null } },
+    { id: 'd', entityKey: 'e1', archived: false, metric: { kind: 'rate', fields: ['power'], siteIds: ['s1'], baselinePeriod: '2026', baselineValue: null } },
+  ];
+  const lineDoc = { diagnosticConfig: [{ entity_key: 'e1', action_line_parts: { hq_total: ['hq_staff'] } }] };
+  const cand = (metric, id = 'new') => ({ id, entityKey: 'e1', metric });
+  const unit = [
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'amount', fields: ['hq_staff'], siteIds: [], baselinePeriod: '2026', baselineValue: null }))?.id,
+    findMetricConflict({}, liveNorth, cand({ kind: 'amount', fields: ['hq_staff'], siteIds: [], baselinePeriod: '2026', baselineValue: null })),
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'rate', fields: ['rent'], siteIds: [], baselinePeriod: '2024', baselineValue: null })),
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'rate', fields: ['power'], siteIds: ['s2'], baselinePeriod: '2026', baselineValue: null })),
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'rate', fields: ['power'], siteIds: [], baselinePeriod: '2026', baselineValue: null }))?.id,
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'amount', fields: ['hq_total'], siteIds: [], baselinePeriod: '2026', baselineValue: null }, 'a')),
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'none', fields: [], siteIds: [] })),
+  ];
+  check(
+    [ovStore, ovKind, ovBase, ovTyped].every(r => r.status === 422 && code(r) === 'metric_overlap' && r.json?.conflictId === 'rm_north_food')
+      && ovSame.status === 200 && ovOtherLine.status === 200
+      && JSON.stringify(unit) === JSON.stringify(['a', null, null, null, 'd', null, null]),
+    'Actions: an action that would measure a line another live action already measures in another way (other stores, kind or baseline) is refused 422 metric_overlap; the same measurement with its own target and another line are saved; a total and its part clash through the tenant line map; archived actions, other companies and other stores do not',
+    JSON.stringify({ refused: [ovStore, ovKind, ovBase, ovTyped].map(r => `${r.status}:${code(r)}`), same: ovSame.status, other: ovOtherLine.status, unit })
+  );
+
   // -- A roadmap action a seat only updated keeps reading the seed; once the owner edits it, the row is its definition
   const reseed = async (fn) => {
     const doc = JSON.parse((await (await r2.get('clients/tenant_alpha/seed.json')).text()));
@@ -2635,6 +2673,17 @@ check(
       .run(`ev_bulk${String(i).padStart(2, '0')}`, `bulk ${String(i).padStart(2, '0')}`, `2031-01-${String(i + 1).padStart(2, '0')}T00:00:00.000Z`);
   }
   const southEditedBefore = d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().edited;
+  // A status change on an action served archived only because the seed dropped it never stores the archive:
+  // when a later seed carries the action again, it is back for the client with that status
+  const droppedPlanRow = { id: 'rm_south_rent', entity_key: 'alpha_south', origin: 'roadmap', title: 'Reopen the lease talks (again)', track: 'Rent', owner_role: 'Country Lead',
+    due_date: '', due_text: 'Ongoing', status: 'in_progress', finding_code: 'F10', metric: { kind: 'none' }, source: {} };
+  stepUpOn();
+  const goneProgress = await actPost(hOwner, { op: 'progress', id: 'rm_south_rent', status: 'stalled' });
+  stepUpOff();
+  const goneArchivedStored = d1.db.prepare("SELECT archived FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().archived;
+  await reseedSouth((doc) => { doc.actionPlan.push(droppedPlanRow); });
+  const backAgain = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_south_rent') || {};
+  await reseedSouth((doc) => { doc.actionPlan = doc.actionPlan.filter(r => r.id !== 'rm_south_rent'); });
   // Restoring the dropped action makes it the owner's own: it comes back for the client, with one event
   const evBeforeRestore = count('client_action_events', "AND action_id = 'rm_south_rent'");
   stepUpOn();
@@ -2662,8 +2711,9 @@ check(
       && admGone.some(a => a.id === 'rm_north_food') && (ownGone.find(a => a.id === 'rm_north_food') || {}).archived === false
       && northBulk.events.length === 30 && northBulk.events[0].note === 'bulk 30' && northBulk.events[29].note === 'bulk 01'
       && addedBulk.events.length >= 5
+      && goneProgress.status === 200 && goneArchivedStored === 0 && backAgain.archived === false && backAgain.status === 'stalled' && backAgain.title === 'Reopen the lease talks (again)'
       && goneRestore.status === 200 && goneRestoreAgain.status === 200 && admRestored.archived === false && admRestored.title === 'Reopen the lease talks'
-      && admRestored.status === 'done' && evAfterRestore === evBeforeRestore + 1
+      && admRestored.status === 'stalled' && evAfterRestore === evBeforeRestore + 1
       && readFail.status >= 500 && !(readFail.json && readFail.json.actions)
       && snapFail.status === 200 && snapFail.json?.actions === null && snapFail.json?.actionsUnavailable === true && Boolean(snapFail.json?.snapshot?.stores),
     'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat until the owner restores it (it is then his own, one event); each action returns its own newest 30 events; a failed read of the stored actions is an error on the actions route and an "unavailable" flag on the snapshot (the rest of the portal still loads), never the seed alone',
