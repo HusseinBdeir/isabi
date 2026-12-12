@@ -95,6 +95,10 @@ def main() -> int:  # noqa: PLR0915
             RB.SCOPED_FIRST_ENV,
             RB._DRIVE_SCOPED_FIRST_ENV,
             RB.MICRO_LANE_MAX_BYPASS_ENV,
+            RB.EXACT_FIRST_ENV,
+            RB._DRIVE_EXACT_FIRST_ENV,
+            RB.PREFLIGHT_FULL_ENV,
+            RB.RECHECK_LOG_DIR_ENV,
             RB.POST_SWEEP_ENV,
             RB.POST_SWEEP_DIR_ENV,
             RB.TICKETS_ENV,
@@ -1970,6 +1974,370 @@ def main() -> int:  # noqa: PLR0915
                 "and sees main move merges again on the new main inside the slot; kept passes are read again after the wait"
                 + ("" if ok_7e else f" ({json.dumps({'red': [st_red, red_secs, msg_red[:120]], 'clash': [st_cl, msg_cl[:120]], 'moved': [st_mv, exec_mv, (tk_mv.get('main') or {}).get('app'), new_main_7e], 'passes': [st_pv1, st_pv2, sha_pv[:7], exec_pv], 'asks': slot_asks_7e})})"),
             )
+
+            # ------------------------------------------------------------------ 8. Phase 6: checked before the lock, on the exact code
+            # Owner 2026-12-12 ("exact-code checks"): a change whose full preflight ran on main as it is leads alone and
+            # first; one whose main moved by checks or release tools only reuses every pass those files do not reach; one
+            # whose main moved otherwise is checked again before the lock (drive), at most EXACT_RECHECK_MAX times.
+            # verify_release_batch.py turns both switches off for every other section; here they are at their defaults.
+            os.environ.pop(RB.EXACT_FIRST_ENV, None)
+            os.environ.pop(RB.PREFLIGHT_FULL_ENV, None)
+            os.environ[RB.RECHECK_LOG_DIR_ENV] = str(tmp / "ticket-runs")
+            _clear_waiting()
+            for repo_p in (D, D.parent / "isabi-app"):
+                git(repo_p, "pull", "-q", "--ff-only", "origin", "main")
+            cur_v8 = RB.shell_ver_of((D.parent / "isabi-app" / "sw.js").read_bytes()) or "19.6.109"
+            put(D / "functions" / "_lib" / "d1_store.js", f"export const MIN_SYNC_SHELL_VER = '{cur_v8}';\n")
+            put(D.parent / "isabi-app" / "server.py", f"MIN_SYNC_SHELL_VER = '{cur_v8}'\n")
+            for repo_p in (D, D.parent / "isabi-app"):
+                git(repo_p, "add", "-A")
+                git(repo_p, "commit", "-q", "--allow-empty", "-m", "chore: MIN_SYNC_SHELL_VER window for section 8")
+                git(repo_p, "push", "-q", "origin", "HEAD:main")
+
+            def _e8(eid: str) -> dict:
+                return next((x for x in RB.read_line(S1) if x["id"] == eid), {})
+
+            # No re-check ever starts a real process here: each case that expects one records it; the others too.
+            real_spawn_rc = RB._spawn_recheck
+            spawn_log8: list[str] = []
+
+            def _stub_spawn8(cwd_p: pathlib.Path, eid: str, *, by: str) -> tuple[bool, str]:
+                spawn_log8.append(eid)
+                return True, "8.log"
+
+            RB._spawn_recheck = _stub_spawn8
+
+            def _ready8(eid: str) -> str:
+                """Whether the driver, with main fetched as it is now, reads this change as ready ('' = ready)."""
+                app_d8 = D.parent / "isabi-app"
+                for repo_p in (D, app_d8):
+                    git(repo_p, "fetch", "-q", "origin")
+                return RB._exact_ready(D, app_d8, _e8(eid), RB._main_shas(D, app_d8))
+
+            def _ship_rec8() -> dict:
+                recs = [json.loads(ln) for ln in (tmp / "batches.log").read_text(encoding="utf-8").splitlines() if ln.strip()]
+                return next((r for r in reversed(recs) if "event" not in r), {})
+
+            def _push_main8(sess: pathlib.Path, files: dict[str, str], msg: str) -> None:
+                """A commit straight onto main from another session (release tools or checks, as the tools lane pushes)."""
+                git(sess, "fetch", "-q", "origin")
+                git(sess, "checkout", "-q", "-B", "tmp-8-main", "origin/main")
+                for rel_p, body in files.items():
+                    put(sess / rel_p, body)
+                git(sess, "add", "-A")
+                git(sess, "commit", "-q", "-m", msg)
+                git(sess, "push", "-q", "origin", "HEAD:main")
+
+            # 8a. Ready first: a full ticket on this main leads alone, ahead of a suites-only one; no suite runs again.
+            os.environ[RB.PREFLIGHT_FULL_ENV] = "off"
+            e8_a = _pf_join(S1, "s1", "ex 8a suites", "wt/ex-8a-suites", {"js/app.js": V.APP_JS + "// ex8a suites\n"})
+            os.environ.pop(RB.PREFLIGHT_FULL_ENV, None)
+            e8_b = _pf_join(S2, "s2", "ex 8a full", "wt/ex-8a-full", {"js/ex8b_module.js": "// ex8b\n"})
+            lvl_a, lvl_b = (_e8(e8_a["id"]).get("ticket") or {}).get("level"), (_e8(e8_b["id"]).get("ticket") or {}).get("level")
+            calls.clear()
+            st_8a, msg_8a = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            keys_8a = [k for k, _a in calls]
+            rec_8a = _ship_rec8()
+            ok_8a = (lvl_a == "suites" and lvl_b == "full" and st_8a == "DONE"
+                     and _e8(e8_b["id"]).get("state") == "shipped" and _e8(e8_a["id"]).get("state") == "waiting"
+                     and _e8(e8_a["id"]).get("scopedBypassCount") == 1
+                     and rec_8a.get("exactFirst") is True and rec_8a.get("changes") == 1
+                     and not any(k.startswith("main:") for k in keys_8a) and "deploy" in keys_8a)
+            check(ok_8a, "8a ready first: a change whose full preflight ran on this main leads alone ahead of a suites-only "
+                         "ticket (counted as passed over once), and its batch runs no suite again"
+                  + ("" if ok_8a else f" ({[lvl_a, lvl_b, st_8a, msg_8a[:160], keys_8a, rec_8a.get('exactFirst'), _e8(e8_a['id']).get('scopedBypassCount'), _ready8(e8_b['id'])]})"))
+
+            # 8b. Re-checked before the lock: main moved by a release, so drive starts the full preflight again in the
+            # background and leads nothing for it; once that passes, the change leads alone and runs no suite again.
+            spawned8: list[str] = []
+            RB._spawn_recheck = lambda cwd_p, eid, *, by: (spawned8.append(eid), (True, "8b.log"))[1]
+            try:
+                V.tick()
+                st_8b1, msg_8b1 = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+                rc_8b = dict(_e8(e8_a["id"]).get("recheck") or {})
+                V.tick()
+                st_rc, msg_rc = quiet(RB.ticket_entry, D, e8_a["id"], by="driver", recheck=True)
+                lvl_rc = (_e8(e8_a["id"]).get("ticket") or {}).get("level")
+                V.tick()
+                calls.clear()
+                st_8b2, msg_8b2 = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+                keys_8b = [k for k, _a in calls]
+                rec_8b = _ship_rec8()
+            finally:
+                RB._spawn_recheck = _stub_spawn8
+            ok_8b = (st_8b1 == "WAITING" and spawned8 == [e8_a["id"]] and rc_8b.get("n") == 1
+                     and st_rc == "PASSED" and lvl_rc == "full"
+                     and st_8b2 == "DONE" and _e8(e8_a["id"]).get("state") == "shipped"
+                     and rec_8b.get("exactFirst") is True and rec_8b.get("rechecks") == {e8_a["id"]: 1}
+                     and not any(k.startswith("main:") for k in keys_8b))
+            check(ok_8b, "8b re-checked before the lock: after a release drive runs the change's full preflight again in the "
+                         "background (lock free, nothing led for it), then leads it alone with no suite run again"
+                  + ("" if ok_8b else f" ({[st_8b1, msg_8b1[:200], spawned8, rc_8b, st_rc, msg_rc[:160], lvl_rc, st_8b2, msg_8b2[:160], keys_8b, rec_8b.get('rechecks')]})"))
+
+            # 8c. EXACT_RECHECK_MAX re-checks, then the line as before; a check already running is waited for, never doubled.
+            _clear_waiting()
+            os.environ[RB.PREFLIGHT_FULL_ENV] = "off"
+            e8_c = _pf_join(S1, "s1", "ex 8c", "wt/ex-8c", {"js/app.js": V.APP_JS + "// ex8c\n"})
+            os.environ.pop(RB.PREFLIGHT_FULL_ENV, None)
+            spawned8c: list[str] = []
+            RB._spawn_recheck = lambda cwd_p, eid, *, by: (spawned8c.append(eid), (True, "8c.log"))[1]
+            try:
+                app_d = D.parent / "isabi-app"
+                RB._set_fields(S1, e8_c["id"], {"recheck": {"n": RB.EXACT_RECHECK_MAX, "at": RL._iso(RL._now())}})
+                # Just marked, and no run on the entry yet: its process may still be starting, so drive waits...
+                step_grace = RB._exact_drive_step(D, app_d, RB._waiting(RB.read_line(D)), holder="driver", say=lambda _s: None)
+                old_at = RL._iso(RL._now() - __import__("datetime").timedelta(seconds=RB.EXACT_RECHECK_START_GRACE_S + 60))
+                RB._set_fields(S1, e8_c["id"], {"recheck": {"n": RB.EXACT_RECHECK_MAX, "at": old_at}})
+                # ...and past that, with EXACT_RECHECK_MAX used up, the change goes through the line as before.
+                step_cap = RB._exact_drive_step(D, app_d, RB._waiting(RB.read_line(D)), holder="driver", say=lambda _s: None)
+                long_at = RL._iso(RL._now() - __import__("datetime").timedelta(seconds=RB.EXACT_RECHECK_WAIT_MAX_S + 60))
+                RB._set_fields(S1, e8_c["id"], {"recheck": None, "ticketRun": {"at": long_at, "beat": RL._iso(RL._now()),
+                                                                                 "pc": "other-pc", "pid": 1, "by": "owner"}})
+                step_long = RB._exact_drive_step(D, app_d, RB._waiting(RB.read_line(D)), holder="driver", say=lambda _s: None)
+                now8 = RL._iso(RL._now())
+                RB._set_fields(S1, e8_c["id"], {"recheck": None, "ticketRun": {"at": now8, "beat": now8, "pc": "other-pc",
+                                                                                 "pid": 1, "by": "owner"}})
+                step_live = RB._exact_drive_step(D, app_d, RB._waiting(RB.read_line(D)), holder="driver", say=lambda _s: None)
+                RB._set_fields(S1, e8_c["id"], {"ticketRun": None})
+                step_new = RB._exact_drive_step(D, app_d, RB._waiting(RB.read_line(D)), holder="driver", say=lambda _s: None)
+                n_new = int((_e8(e8_c["id"]).get("recheck") or {}).get("n") or 0)
+            finally:
+                RB._spawn_recheck = _stub_spawn8
+            ok_8c = (step_grace == "wait" and step_cap == "lead" and step_long == "lead" and step_live == "wait"
+                     and step_new == "wait" and spawned8c == [e8_c["id"]] and n_new == 1)
+            check(ok_8c, f"8c after {RB.EXACT_RECHECK_MAX} re-checks the change goes through the line as before (not while "
+                         "the last one may still be starting); a check running on another PC is waited for and not "
+                         f"started twice, but not past {RB.EXACT_RECHECK_WAIT_MAX_S // 60} min; a new one is counted"
+                  + ("" if ok_8c else f" ({[step_grace, step_cap, step_long, step_live, step_new, spawned8c, n_new]})"))
+
+            # 8d. main gained only a check nobody runs (isabi-app) and a release tool (isabi) since the preflight: the
+            # change is ready, its batch is built on main as it is now, and every pass is reused.
+            _clear_waiting()
+            S6 = V.session(tmp, "S6")
+            e8_d = _pf_join(S2, "s2", "ex 8d", "wt/ex-8d", {"js/ex8d_module.js": "// ex8d\n"},
+                            gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            _push_main8(S6.parent / "isabi-app", {"build/verify_ex8d_unlisted.mjs": "// a check nothing runs yet\n"}, "check only")
+            _push_main8(S6, {"build/ex8d_release_notes.py": "# a release tool\n"}, "release tool only")
+            V.tick()
+            ready_8d = _ready8(e8_d["id"])
+            calls.clear()
+            st_8d, msg_8d = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            keys_8d = [k for k, _a in calls]
+            rec_8d = _ship_rec8()
+            pf_8d = rec_8d.get("passesFrom") or {}
+            ok_8d = (ready_8d == "" and st_8d == "DONE" and _e8(e8_d["id"]).get("state") == "shipped"
+                     and rec_8d.get("exactFirst") is True and int(pf_8d.get("units") or 0) >= 4 and not pf_8d.get("rerunCount")
+                     and not any(k.startswith("main:") or k.startswith("gates:") for k in keys_8d))
+            check(ok_8d, "8d main gained only a check nobody runs and a release tool since the preflight: the change is ready, "
+                         "and its batch on main as it is now reuses every pass (no suite, no gate run again)"
+                  + ("" if ok_8d else f" ({[ready_8d, st_8d, msg_8d[:200], keys_8d, pf_8d, _ship_rec8().get('passesSkipped')]})"))
+
+            # 8e. ...but a gate the change names was edited on main: that one gate runs again, the suites do not; and a
+            # main that changed sync_app.py is not ready at all.
+            e8_e = _pf_join(S2, "s2", "ex 8e", "wt/ex-8e", {"js/ex8e_module.js": "// ex8e\n"},
+                            gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            _push_main8(S6.parent / "isabi-app", {"build/verify_totp_e2e.mjs": "// totp e2e, stricter\n"}, "gate edited")
+            V.tick()
+            calls.clear()
+            st_8e, msg_8e = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            keys_8e = [k for k, _a in calls]
+            pf_8e = _ship_rec8().get("passesFrom") or {}
+            e8_s = _pf_join(S2, "s2", "ex 8e sync", "wt/ex-8e-sync", {"js/ex8e_sync.js": "// ex8e sync\n"})
+            sync_src = (S6 / "build" / "sync_app.py").read_text(encoding="utf-8") if (S6 / "build" / "sync_app.py").is_file() else ""
+            _push_main8(S6, {"build/sync_app.py": sync_src + "# a new release gate list would go here\n"}, "sync_app.py moved")
+            V.tick()
+            ready_8s = _ready8(e8_s["id"])
+            ok_8e = (st_8e == "DONE" and "gates:isabi-app: node build/verify_totp_e2e.mjs" in keys_8e
+                     and not any(k.startswith("main:") for k in keys_8e) and int(pf_8e.get("rerunCount") or 0) >= 1
+                     and "sync_app.py" in ready_8s)
+            check(ok_8e, "8e a gate the change names was edited on main since its preflight: that gate runs again and the "
+                         "suites do not; a main that changed sync_app.py makes no change ready"
+                  + ("" if ok_8e else f" ({[st_8e, msg_8e[:160], keys_8e, pf_8e, ready_8s]})"))
+
+            # 8f. The switches: ISABI_EXACT_FIRST=off beats everything (drive's default and an explicit on); on by default
+            # only in drive, or through drive's handoff; ISABI_PREFLIGHT_FULL=off brings back suites-only preflights.
+            os.environ[RB.EXACT_FIRST_ENV] = "off"
+            sw_off = (not RB._exact_first_enabled(default=True) and not RB._exact_first_enabled(explicit=True)
+                      and not RB._preflight_full_default())   # one switch brings back the line as it was, preflights too
+            os.environ.pop(RB.EXACT_FIRST_ENV, None)
+            sw_def = RB._exact_first_enabled(default=True) and not RB._exact_first_enabled(default=False)
+            os.environ[RB._DRIVE_EXACT_FIRST_ENV] = "1"
+            sw_hand = RB._exact_first_enabled(default=False)
+            os.environ.pop(RB._DRIVE_EXACT_FIRST_ENV, None)
+            os.environ[RB.PREFLIGHT_FULL_ENV] = "off"
+            pf_off = not RB._preflight_full_default()
+            os.environ.pop(RB.PREFLIGHT_FULL_ENV, None)
+            check(sw_off and sw_def and sw_hand and pf_off and RB._preflight_full_default(),
+                  "8f ISABI_EXACT_FIRST=off turns Phase 6 off whatever asks for it; on by default in drive only (and its "
+                  "lead through the handoff); ISABI_PREFLIGHT_FULL=off brings back suites-only preflights")
+
+            # 8g. A re-check that fails takes the ticket away, as any failed preflight does: that change waits for its
+            # session, and nobody else waits for it.
+            _clear_waiting()
+            e8_g = _pf_join(S1, "s1", "ex 8g", "wt/ex-8g", {"js/ex8g_module.js": "// ex8g\n"})
+            V.tick(int(RB.PASS_MAX_AGE_H * 3600) + 60)   # its passes ran out: the re-check runs the suites again
+
+            def _fail_desktop_8g(unit: dict, log_p: pathlib.Path, env_d: dict, cwd_p: pathlib.Path) -> int:
+                if unit.get("key") == "main:desktop":
+                    log_p.write_text("8g desktop suite failed\n", encoding="utf-8")
+                    return 1
+                return fake_exec(unit, log_p, env_d, cwd_p)
+
+            RB._lead_exec = _fail_desktop_8g
+            try:
+                st_8g, msg_8g = quiet(RB.ticket_entry, D, e8_g["id"], by="driver", recheck=True)
+            finally:
+                RB._lead_exec = fake_exec
+            g8 = _e8(e8_g["id"])
+            ok_8g = st_8g == "FAILED" and g8.get("state") == "waiting" and not g8.get("ticket") and bool(g8.get("ticketVoid"))
+            check(ok_8g, "8g a re-check that fails takes the change's ticket away (it waits for its session, alone)"
+                  + ("" if ok_8g else f" ({[st_8g, msg_8g[:200], g8.get('state'), bool(g8.get('ticket')), g8.get('ticketVoid')]})"))
+
+            # 8h. Rule 2's own guard: trees that differ in more than the files main gained (here the shell number, asked
+            # for with --version) get no pass copied, and the suites run again.
+            _clear_waiting()
+            e8_h = _pf_join(S2, "s2", "ex 8h", "wt/ex-8h", {"js/ex8h_module.js": "// ex8h\n"})
+            _push_main8(S6.parent / "isabi-app", {"build/verify_ex8h_unlisted.mjs": "// another check nothing runs\n"}, "check only")
+            V.tick()
+            for repo_p in (D, D.parent / "isabi-app"):
+                git(repo_p, "fetch", "-q", "origin")
+            cur_8h = str(RB._version_plan(D, D.parent / "isabi-app")["floor"])
+            maj, mnr, pat = (cur_8h.split(".") + ["0", "0", "0"])[:3]
+            forced_8h = f"{maj}.{mnr}.{int(pat) + 7}"
+            calls.clear()
+            os.environ[RB._DRIVE_EXACT_FIRST_ENV] = "1"
+            try:
+                for repo_p in (D, D.parent / "isabi-app"):
+                    git(repo_p, "fetch", "-q", "origin")
+                st_8h, msg_8h = quiet(RB.lead, D, holder="driver", version=forced_8h)
+            finally:
+                os.environ.pop(RB._DRIVE_EXACT_FIRST_ENV, None)
+            keys_8h = [k for k, _a in calls]
+            rec_8h = _ship_rec8()
+            ok_8h = (st_8h == "SHIPPED" and _e8(e8_h["id"]).get("state") == "shipped" and rec_8h.get("version") == forced_8h
+                     and rec_8h.get("exactFirst") is True and "passesFrom" not in rec_8h and "main:desktop" in keys_8h)
+            check(ok_8h, "8h trees that differ from the checked ones in more than main's new check (a shell number asked "
+                         "for) get no pass copied: the suites run again"
+                  + ("" if ok_8h else f" ({[st_8h, msg_8h[:200], rec_8h.get('version'), forced_8h, rec_8h.get('passesFrom'), keys_8h]})"))
+
+            # 8i. The ready change clashes with main as it is now: it alone is left out, once, and the batch forms in line
+            # order from the rest (no ready-first mark, nobody counted as passed over).
+            _clear_waiting()
+            os.environ[RB.PREFLIGHT_FULL_ENV] = "off"
+            e8_i1 = _pf_join(S1, "s1", "ex 8i suites", "wt/ex-8i-suites", {"js/ex8i_a.js": "// ex8i a\n"})
+            os.environ.pop(RB.PREFLIGHT_FULL_ENV, None)
+            e8_i2 = _pf_join(S2, "s2", "ex 8i clash", "wt/ex-8i-clash",
+                             {"js/ex8i_b.js": "// ex8i b\n", "build/verify_ex8i.mjs": "// the change's own check\n"})
+            _push_main8(S6.parent / "isabi-app", {"build/verify_ex8i.mjs": "// main's own check of the same name\n"}, "check only")
+            V.tick()
+            ready_8i = _ready8(e8_i2["id"])
+            st_8i, msg_8i = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            rec_8i = _ship_rec8()
+            i2 = _e8(e8_i2["id"])
+            ok_8i = (ready_8i == "" and st_8i == "DONE" and i2.get("state") == "left_out" and not i2.get("gateFailed")
+                     and _e8(e8_i1["id"]).get("state") == "shipped" and not rec_8i.get("exactFirst")
+                     and not rec_8i.get("bypassedFull") and rec_8i.get("leftOut") == 1 and rec_8i.get("changes") == 1)
+            check(ok_8i, "8i a ready change that clashes with main is left out once (a clash, not a failed gate), and the "
+                         "batch forms in line order from the rest with no ready-first mark"
+                  + ("" if ok_8i else f" ({[ready_8i, st_8i, msg_8i[:200], i2.get('state'), rec_8i.get('exactFirst'), rec_8i.get('bypassedFull'), rec_8i.get('leftOut')]})"))
+
+            # 8j. Rule 1's barriers: never past a change the ready one has passed over MICRO_LANE_MAX_BYPASS times, past
+            # the owner's --no-ticket change, or past one that touches a file it touches.
+            _clear_waiting()
+            app_d = D.parent / "isabi-app"
+
+            def _pick8() -> str:
+                for repo_p in (D, app_d):
+                    git(repo_p, "fetch", "-q", "origin")
+                fr = RB._hold_pick(D, app_d, RB._waiting(RB.read_line(D)))
+                got = RB._select_exact_first(D, app_d, RB.read_line(D), fr, solo_ids=set(), own_ids=set())
+                return got["cand"]["id"] if got else ""
+
+            os.environ[RB.PREFLIGHT_FULL_ENV] = "off"
+            e8_j1 = _pf_join(S1, "s1", "ex 8j suites", "wt/ex-8j-suites", {"js/ex8j_a.js": "// ex8j a\n"})
+            os.environ.pop(RB.PREFLIGHT_FULL_ENV, None)
+            e8_j2 = _pf_join(S2, "s2", "ex 8j full", "wt/ex-8j-full", {"js/ex8j_b.js": "// ex8j b\n"})
+            pick_free = _pick8()
+            RB._set_fields(S1, e8_j1["id"], {"scopedBypassCount": RB.MICRO_LANE_MAX_BYPASS})
+            pick_starved = _pick8()
+            t_j1 = dict(_e8(e8_j1["id"]).get("ticket") or {})
+            RB._set_fields(S1, e8_j1["id"], {"scopedBypassCount": 0, "ticket": dict(t_j1, waived=True, why="owner's word")})
+            pick_waived = _pick8()
+            _clear_waiting()
+            os.environ[RB.PREFLIGHT_FULL_ENV] = "off"
+            _pf_join(S1, "s1", "ex 8j shared a", "wt/ex-8j-sh-a", {"js/ex8j_shared.js": "// shared a\n"})
+            os.environ.pop(RB.PREFLIGHT_FULL_ENV, None)
+            _pf_join(S2, "s2", "ex 8j shared b", "wt/ex-8j-sh-b", {"js/ex8j_shared.js": "// shared b\n"})
+            pick_shared = _pick8()
+            ok_8j = pick_free == e8_j2["id"] and pick_starved == "" and pick_waived == "" and pick_shared == ""
+            check(ok_8j, "8j ready first never goes past a change passed over twice already, the owner's --no-ticket change, "
+                         "or one that touches the same file"
+                  + ("" if ok_8j else f" ({[pick_free, e8_j2['id'], pick_starved, pick_waived, pick_shared]})"))
+
+            # 8k. ISABI_EXACT_FIRST=off: the line as before. A full ticket on this main behind a suites one ships with it
+            # in one batch; no re-check is marked or started.
+            _clear_waiting()
+            os.environ[RB.EXACT_FIRST_ENV] = "off"
+            spawned8k: list[str] = []
+            RB._spawn_recheck = lambda cwd_p, eid, *, by: (spawned8k.append(eid), (True, "8k.log"))[1]
+            try:
+                e8_k1 = _pf_join(S1, "s1", "ex 8k suites", "wt/ex-8k-suites", {"js/ex8k_a.js": "// ex8k a\n"})
+                V.feature(S2.parent / "isabi-app", "wt/ex-8k-full", {"js/ex8k_b.js": "// ex8k b\n"})
+                V.tick()
+                quiet(RB.preflight, S2, holder="s2", summary="ex 8k full", app_branch="wt/ex-8k-full", full=True)
+                e8_k2 = quiet(RB.join, S2, holder="s2", summary="ex 8k full", app_branch="wt/ex-8k-full")
+                V.tick()
+                lvl_k1 = (_e8(e8_k1["id"]).get("ticket") or {}).get("level")
+                st_8k, msg_8k = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+                rec_8k = _ship_rec8()
+                k_marks = [_e8(x["id"]).get("recheck") for x in (e8_k1, e8_k2)]
+            finally:
+                RB._spawn_recheck = _stub_spawn8
+                os.environ.pop(RB.EXACT_FIRST_ENV, None)
+            ok_8k = (lvl_k1 == "suites" and st_8k == "DONE" and rec_8k.get("changes") == 2 and not rec_8k.get("exactFirst")
+                     and not spawned8k and not any(k_marks))
+            check(ok_8k, "8k ISABI_EXACT_FIRST=off: plain preflights run the suites only, and drive leads a full ticket and "
+                         "a suites one together in line order, with no re-check marked or started"
+                  + ("" if ok_8k else f" ({[lvl_k1, st_8k, msg_8k[:200], rec_8k.get('changes'), rec_8k.get('exactFirst'), spawned8k, k_marks]})"))
+
+            # 8l. What rule 2's reach cannot see makes no change ready: a release script moved (it says how lead runs
+            # each step), or a file that is not code or JSON (a check may read it without naming it).
+            _clear_waiting()
+            app_s2 = S2.parent / "isabi-app"
+            e8_l1 = _pf_join(S2, "s2", "ex 8l script", "wt/ex-8l-script", {"js/ex8l_a.js": "// ex8l a\n"})
+            _push_main8(S6, {"build/release_ex8.py": "# a release script\n"}, "release script")
+            V.tick()
+            ready_l1 = _ready8(e8_l1["id"])
+            e8_l2 = _pf_join(S2, "s2", "ex 8l data", "wt/ex-8l-data", {"js/ex8l_b.js": "// ex8l b\n"})
+            _push_main8(S6, {"build/ex8_budget.txt": "1\n"}, "a data file under build/")
+            V.tick()
+            ready_l2 = _ready8(e8_l2["id"])
+            ok_8l = "release script" in ready_l1 and "without naming it" in ready_l2
+            check(ok_8l, "8l a release script or a file that is not code or JSON moving on main makes no change ready"
+                  + ("" if ok_8l else f" ({[ready_l1, ready_l2]})"))
+
+            # 8m. A file a gate is handed as an argument is in its reach: main edits only that file, so that gate runs
+            # again while the suites do not.
+            _clear_waiting()
+            _push_main8(S6.parent / "isabi-app", {"build/verify_ex8_other.mjs": "// handed to the runner\n"}, "check only")
+            V.tick()
+            gate_8m = "isabi-app: node build/verify_ex8_runner.mjs build/verify_ex8_other.mjs"
+            e8_m = _pf_join(S2, "s2", "ex 8m", "wt/ex-8m",
+                            {"js/ex8m_module.js": "// ex8m\n", "build/verify_ex8_runner.mjs": "// runs the file it is given\n"},
+                            gates=[gate_8m])
+            _push_main8(S6.parent / "isabi-app", {"build/verify_ex8_other.mjs": "// handed to the runner, stricter\n"}, "check only")
+            V.tick()
+            calls.clear()
+            st_8m, msg_8m = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            keys_8m = [k for k, _a in calls]
+            pf_8m = _ship_rec8().get("passesFrom") or {}
+            ok_8m = (st_8m == "DONE" and _e8(e8_m["id"]).get("state") == "shipped" and f"gates:{gate_8m}" in keys_8m
+                     and not any(k.startswith("main:") for k in keys_8m) and int(pf_8m.get("rerunCount") or 0) >= 1)
+            check(ok_8m, "8m a file a gate is handed as an argument counts as read by it: main edits only that file, the "
+                         "gate runs again, the suites do not"
+                  + ("" if ok_8m else f" ({[st_8m, msg_8m[:200], keys_8m, pf_8m, _ship_rec8().get('passesSkipped'), _ready8(e8_m['id']), (_e8(e8_m['id']).get('ticket') or {}).get('level')]})"))
+            _clear_waiting()
+            RB._spawn_recheck = real_spawn_rc
         finally:
             RB._lead_exec, RB._spawn_lead, RB._sleep, RB._mono = real_exec, real_spawn, real_sleep, real_mono
             shutil.rmtree(tmp, ignore_errors=True)
