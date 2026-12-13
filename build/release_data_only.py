@@ -387,12 +387,37 @@ POST_SWEEP_MAX_AGE_ENV = "ISABI_POST_SWEEP_MAX_AGE_S"
 BATCH_LOG_ENV = "ISABI_RELEASE_BATCH_LOG"
 # Files a top-up writes in isabi-app: data, not code, so a lane's pass does not depend on their committed copies
 # (the lane's own data is hashed from disk instead, _expected_lane_stamp).
-_APP_DATA_PATHS = frozenset({
-    "js/seed_core.json", "js/seed_records.json", "js/seed_industries.json", "js/seed_manifest.js",
-    "js/seed_demo_core.json", "js/seed_demo_records.json", "js/seed_demo_industries.json",
-    "data/mfg.db", "data/mfg_snapshot.json", "data/industry_legacy_id_map.json",
+_SIBLING_APP_DATA_PATHS = frozenset({
+    "js/seed_industries.json", "js/seed_manifest.js", "data/industry_legacy_id_map.json",
 })
+_MFG_APP_DATA_PATHS = frozenset({
+    "js/seed_core.json", "js/seed_records.json", "js/seed_manifest.js",
+    "js/seed_demo_core.json", "js/seed_demo_records.json", "js/seed_demo_industries.json",
+    "data/mfg.db", "data/mfg_snapshot.json",
+})
+_APP_DATA_PATHS = _MFG_APP_DATA_PATHS | _SIBLING_APP_DATA_PATHS
 _SITE_DATA_PATHS = frozenset({"app/js/seed_manifest.js", "app/index.html"})
+_INDUSTRY_NAME_LANE = {
+    "manufacturing": "mfg", "hospitality": "hsp", "trading": "trd",
+    "real estate": "re", "holding": "hld", "insurance": "ins",
+}
+_BUCKET_PREFIX_LANE = (
+    ("hsp", "hsp"), ("hospitality", "hsp"),
+    ("trd", "trd"), ("trading", "trd"),
+    ("re", "re"), ("realestate", "re"), ("real_estate", "re"),
+    ("hld", "hld"), ("holding", "hld"),
+    ("ins", "ins"), ("insurance", "ins"),
+    ("mfg", "mfg"), ("manufacturing", "mfg"),
+)
+_MFG_REGISTRY_D1_TABLES = frozenset({
+    "products", "items", "product_types", "uoms", "sites", "regions", "equipment", "drivers",
+    "staff_roles", "expense_categories", "expense_subcategories", "fx_rates", "vat_rates",
+    "currencies", "gl_accounts",
+})
+_MFG_ID_RE = re.compile(
+    r"^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)(?:\d+|_[0-9a-f]{10,16})"
+    r"|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+)(?:-i\d+)?$"
+)
 
 
 def data_lanes_setting(env: dict | None = None) -> frozenset:
@@ -998,7 +1023,7 @@ _STAGE_STATE = {"upload": "Nothing was written", "r2": "The seeds were not uploa
                 "pages": "Nothing was deployed (D1 and R2 may hold the new data already)"}
 
 
-def app_release_problems(want: dict) -> list[str]:
+def app_release_problems(want: dict, *, lane: str = "") -> list[str]:
     """Why the post-deploy sweep could not test this release at isabi-app's HEAD; [] when it can. The sweep (and the
     code line's sync step after it) reads what isabi-app holds at the commit the debt names, so that commit must:
     sit on top of isabi-app's main and add only top-up data files (it reaches main unchanged, by a plain push);
@@ -1015,10 +1040,18 @@ def app_release_problems(want: dict) -> list[str]:
     elif git(["merge-base", "--is-ancestor", main_ref, "HEAD"], cwd=ISABI_APP, check=False).returncode != 0:
         out.append("isabi-app's HEAD does not contain its origin/main (rebase the top-up commit onto it)")
     else:
-        extra = [f for f in git(["diff", "--name-only", main_ref, "HEAD"], cwd=ISABI_APP).stdout.split("\n")
-                 if f.strip() and f.strip() not in _APP_DATA_PATHS]
+        diff_files = [f.strip() for f in git(["diff", "--name-only", main_ref, "HEAD"], cwd=ISABI_APP).stdout.split("\n") if f.strip()]
+        extra = [f for f in diff_files if f not in _APP_DATA_PATHS]
         if extra:
             out.append("isabi-app's HEAD carries more than top-up data over its main: " + ", ".join(extra[:6]))
+        elif lane in SIBLING_LANES:
+            other_lane = [f for f in diff_files if f not in _SIBLING_APP_DATA_PATHS]
+            if other_lane:
+                out.append(f"isabi-app's HEAD carries files outside the {LANE_LABELS[lane]} lane over its main: " + ", ".join(other_lane[:6]))
+        elif lane == "mfg":
+            other_lane = [f for f in diff_files if f not in _MFG_APP_DATA_PATHS]
+            if other_lane:
+                out.append("isabi-app's HEAD carries files outside the Manufacturing lane over its main: " + ", ".join(other_lane[:6]))
     dirty = [ln.strip() for ln in git(["status", "--porcelain", "--untracked-files=no", "--", "js", "data"], cwd=ISABI_APP).stdout.splitlines() if ln.strip()]
     if dirty:
         out.append("uncommitted in isabi-app: " + ", ".join(dirty[:6]))
@@ -1104,7 +1137,7 @@ def require_narrow_release_allowed(stage: str = "upload", holder: str = "") -> d
             f"or it was not made by the commit stage): reset to origin/main and run commit again. {state}."
         )
     hm = head_manifest()
-    problems = app_release_problems(hm)
+    problems = app_release_problems(hm, lane=claim["lane"])
     for kind, key in (("core", "coreHash"), ("records", "recordsHash"), ("industries", "industriesHash")):
         if hm.get(key) and _file_sha10(_seed_file(kind)) != hm[key]:
             problems.append(f"js/seed_{kind}.json on disk in isabi-app is not the one this release names ({hm[key]})")
@@ -1729,9 +1762,160 @@ def _say_plan(plan: dict) -> None:
         print(f"[data-only] NOTE: {plan['note']}.", flush=True)
 
 
-def stage_lanes(rehearse: str = "") -> None:
+def _unswept_data_entries(line: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for e in line or ():
+        if not isinstance(e, dict) or e.get("state") != "shipped" or e.get("stopwatchClaim"):
+            continue
+        if not isinstance(e.get("dataLane"), dict):
+            continue
+        ps = e.get("postDeploySweep")
+        if isinstance(ps, dict) and str(ps.get("state") or "") in ("pending", "running", "failed"):
+            out.append(e)
+    return out
+
+
+def forget_sweep_debt(entry_id: str, why: str = "") -> dict:
+    """Clear the sweep debt of an abandoned data-lane release whose commits never reached origin/main and whose
+    seeds are not live. Fails closed on an active lock, non-data entries, running/failed/ok sweeps, unreachable
+    origin/main, shallow clones, commits present on origin/main, or seeds served live."""
+    L = lock_mod()
+    if L._release_backend(ISABI) != "cloudflare":
+        raise SystemExit("ABORT: this checkout has no release room")
+    try:
+        res = L._cf_request("GET", "/queue")
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        raise SystemExit(f"ABORT: the release line cannot be read ({exc})") from None
+    if not isinstance(res, dict) or not isinstance(res.get("entries"), list):
+        raise SystemExit("ABORT: the release line returned an unreadable response")
+    lock = res.get("lock")
+    if isinstance(lock, dict) and lock.get("lockId") and not L.is_expired(lock, 0):
+        raise SystemExit(
+            f"ABORT: the release lock is currently held ({L.describe(lock)}); wait for it to finish or release the "
+            "lock before forgetting an abandoned debt."
+        )
+    items = [it for it in res["entries"] if isinstance(it, dict) and isinstance(it.get("entry"), dict)]
+    hits = [it for it in items if str(it["entry"].get("id") or "") == entry_id]
+    if not hits:
+        hits = [it for it in items if entry_id and str(it["entry"].get("id") or "").endswith("-" + entry_id)]
+    if not hits:
+        raise SystemExit(f"ABORT: {entry_id!r} is not on the release line (run `lanes` to list entries)")
+    if len(hits) > 1:
+        raise SystemExit(f"ABORT: {entry_id!r} matches {len(hits)} entries; pass the full entry id")
+    item = hits[0]
+    entry = item["entry"]
+    eid = str(entry.get("id") or item.get("id") or "")
+    version = str(item.get("version") or "")
+    if entry.get("state") != "shipped" or entry.get("stopwatchClaim"):
+        raise SystemExit(f"ABORT: {eid} is not a shipped sweep-debt entry (state: {entry.get('state')!r})")
+    dl = entry.get("dataLane")
+    if not isinstance(dl, dict):
+        raise SystemExit(f"ABORT: {eid} is not a data-lane release; only an abandoned data-lane debt can be forgotten here")
+    ps = entry.get("postDeploySweep")
+    if not isinstance(ps, dict):
+        raise SystemExit(f"ABORT: {eid} carries no postDeploySweep record")
+    ps_state = str(ps.get("state") or "")
+    if ps_state == "failed":
+        raise SystemExit(
+            f"ABORT: {eid}'s post-deploy sweep FAILED; a failed sweep freeze is cleared only by shipping a full "
+            "release through the code line."
+        )
+    if ps_state == "running":
+        raise SystemExit(f"ABORT: a post-deploy sweep is currently running on {eid}; wait for it to finish")
+    if ps_state != "pending":
+        raise SystemExit(f"ABORT: {eid}'s sweep is not pending (state: {ps_state!r})")
+
+    sha_re = re.compile(r"^[0-9a-f]{40}$")
+    site_shas = list(dict.fromkeys(
+        s for s in (str((entry.get("site") or {}).get("sha") or ""), str(ps.get("siteSha") or "")) if sha_re.match(s)
+    ))
+    app_shas = list(dict.fromkeys(
+        s for s in (str((entry.get("app") or {}).get("sha") or ""), str(ps.get("appSha") or "")) if sha_re.match(s)
+    ))
+    if not site_shas:
+        raise SystemExit(f"ABORT: {eid} carries no valid site commit SHA; cannot verify whether it reached main")
+
+    def _assert_not_on_main(repo: Path, label: str, shas: list[str]) -> None:
+        if not (repo / ".git").exists():
+            raise SystemExit(f"ABORT: {label} is not a git checkout; cannot verify origin/main")
+        sh = git(["rev-parse", "--is-shallow-repository"], cwd=repo, check=False)
+        if sh.returncode != 0 or sh.stdout.strip().lower() == "true":
+            raise SystemExit(f"ABORT: {label} is a shallow checkout; cannot prove commits never reached origin/main")
+        ft = git(["-c", "http.version=HTTP/1.1", "fetch", "--quiet", "origin", "main"], cwd=repo, check=False)
+        if ft.returncode != 0:
+            raise SystemExit(f"ABORT: could not fetch {label} origin/main; cannot verify whether {eid} shipped")
+        if git(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"], cwd=repo, check=False).returncode != 0:
+            raise SystemExit(f"ABORT: {label} has no refs/remotes/origin/main")
+        for sha in shas:
+            has_obj = git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo, check=False)
+            if has_obj.returncode != 0:
+                continue  # after fetching full origin/main, an absent commit cannot be on origin/main
+            anc = git(["merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], cwd=repo, check=False)
+            if anc.returncode == 0:
+                hint = (
+                    "this release shipped and must be swept by post-sweep, not forgotten"
+                    if label == "isabi"
+                    else "finish pushing isabi or revert isabi-app before forgetting this debt"
+                )
+                raise SystemExit(f"ABORT: commit {sha[:7]} is already on {label} origin/main; {hint}")
+            if anc.returncode != 1:
+                raise SystemExit(f"ABORT: could not check {sha[:7]} against {label} origin/main (exit {anc.returncode})")
+
+    _assert_not_on_main(ISABI, "isabi", site_shas)
+    if app_shas:
+        _assert_not_on_main(ISABI_APP, "isabi-app", app_shas)
+
+    live = _live_manifest_or_none()
+    if live is None:
+        raise SystemExit("ABORT: the live manifest cannot be read, so we cannot verify that this release's seeds are not live")
+    lane = str(dl.get("lane") or "")
+    seeds = dl.get("seeds") if isinstance(dl.get("seeds"), dict) else {}
+    if lane == "mfg":
+        c_h, r_h = str(seeds.get("coreHash") or ""), str(seeds.get("recordsHash") or "")
+        if not c_h or not r_h:
+            raise SystemExit(f"ABORT: {eid} carries incomplete Manufacturing seed hashes")
+        if str(live.get("coreHash") or "") == c_h and str(live.get("recordsHash") or "") == r_h:
+            raise SystemExit(
+                f"ABORT: the live site is serving {eid}'s Manufacturing seeds ({c_h}/{r_h}); push its commits so "
+                "post-sweep can verify it instead of forgetting it."
+            )
+    else:
+        i_h = str(seeds.get("industriesHash") or "")
+        if not i_h:
+            raise SystemExit(f"ABORT: {eid} carries no industriesHash")
+        if str(live.get("industriesHash") or "") == i_h:
+            raise SystemExit(
+                f"ABORT: the live site is serving {eid}'s industries seed ({i_h}); push its commits so post-sweep "
+                "can verify it instead of forgetting it."
+            )
+
+    try:
+        done = L._cf_request("POST", "/queue/cas", {"entryId": eid, "expectedVersion": version, "entry": None})
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        raise SystemExit(f"ABORT: could not clear {eid} from the release line ({exc})") from None
+    if not isinstance(done, dict) or not done.get("swapped"):
+        raise SystemExit(f"ABORT: {eid} changed on the release line while checking; run `lanes` and try again")
+
+    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    log_data_lane({
+        "at": now_iso, "event": "data_lane_forgotten", "pc": socket.gethostname(),
+        "entry": eid, "lane": lane, "site": site_shas[0], "app": app_shas[0] if app_shas else "",
+        "seeds": seeds, "why": why,
+    })
+    label = LANE_LABELS.get(lane, lane or "data")
+    print(f"Forgot abandoned {label} sweep debt: {eid} (site {site_shas[0][:7]}"
+          + (f", app {app_shas[0][:7]}" if app_shas else "") + (f"; {why}" if why else "") + ").")
+    print("Note: if `upload` or `r2` already ran before this release was abandoned, the next top-up or code release will reconcile D1/R2.")
+    return {"id": eid, "lane": lane, "forgotten": True}
+
+
+def stage_lanes(rehearse: str = "", forget: str = "", why: str = "") -> None:
     """Read-only: the lanes that are on, what the seeds on disk change, the lane they would go out in, the sweep
-    debt and each lane's checks. `rehearse` runs one lane's checks against the seeds on disk and keeps no pass."""
+    debt and each lane's checks. `rehearse` runs one lane's checks against the seeds on disk and keeps no pass.
+    `forget` clears the sweep debt of an abandoned data-lane release whose commits never reached main."""
+    if forget:
+        forget_sweep_debt(forget, why=why)
+        return
     setting = data_lanes_setting()
     print(f"{DATA_LANES_ENV}: " + (", ".join(i for i in DATA_LANES if i in setting) if setting else "off (the release as before the lanes)"))
     line = read_release_line()
@@ -1742,6 +1926,11 @@ def stage_lanes(rehearse: str = "") -> None:
         max_rel, max_age = _sweep_limits()
         print(f"sweep debt           : {debt['unsweptReleases']}/{max_rel} unswept narrow release(s), oldest "
               f"{int((debt['oldestAgeS'] or 0) // 60)}m of {max_age // 60}m" + (f" -> {debt['reason']}" if debt["forceFull"] else ""))
+        for ent in _unswept_data_entries(line):
+            dl = ent.get("dataLane") or {}
+            ps = ent.get("postDeploySweep") or {}
+            s_sha = str((ent.get("site") or {}).get("sha") or ps.get("siteSha") or "")[:7] or "?"
+            print(f"  unswept data entry : {ent.get('id')}  lane={dl.get('lane', '?')}  sweep={ps.get('state', '?')}  site={s_sha}")
     fp = data_footprint()
     print(f"seeds on disk        : Manufacturing {'changed' if fp['mfg'] else 'as live'}; sibling industries "
           + ("as live" if not fp["siblingsChanged"] else
@@ -1792,7 +1981,8 @@ def stage_commit(message: str = "", skip_suite: bool = False) -> None:
         # A lane's release owes the sweep, and the sweep tests the isabi-app commit: it must hold these very seeds,
         # on top of isabi-app's main, with its own manifest naming them (checked again before every live write).
         problems = app_release_problems({"coreHash": core_h, "recordsHash": recs_h,
-                                         "industriesHash": ind_h or str(hm.get("industriesHash") or "")})
+                                         "industriesHash": ind_h or str(hm.get("industriesHash") or "")},
+                                        lane=plan["lane"])
         if problems:
             raise SystemExit(
                 "ABORT: the post-deploy sweep this release will owe could not test it at isabi-app's HEAD: "
@@ -1847,12 +2037,402 @@ def batch_counts(files: list[Path]) -> tuple[Counter, Counter]:
     return ups, dels
 
 
-def stage_export() -> None:
+_INSERT_SQL_RE = re.compile(r"^\s*INSERT(?:\s+OR\s+REPLACE)?\s+INTO\s+\"?([A-Za-z0-9_]+)\"?\s*\(([^)]+)\)\s*VALUES\s*\((.*)\)\s*;?\s*$", re.I | re.S)
+_DELETE_IN_SQL_RE = re.compile(r"^\s*DELETE\s+FROM\s+\"?([A-Za-z0-9_]+)\"?\s+WHERE\s+\"?([A-Za-z0-9_]+)\"?\s+IN\s*\((.*)\)\s*;?\s*$", re.I | re.S)
+_DELETE_EQ_SQL_RE = re.compile(r"^\s*DELETE\s+FROM\s+\"?([A-Za-z0-9_]+)\"?\s+WHERE\s+(.+?)\s*;?\s*$", re.I | re.S)
+_EQ_CLAUSE_RE = re.compile(r"^\s*\"?([A-Za-z0-9_]+)\"?\s*=\s*(.+?)\s*$")
+_CHAR_CALL_RE = re.compile(r"^char\(([\d,\s]+)\)$", re.I)
+
+
+def _split_sql_csv(raw: str) -> list[str]:
+    """Split top-level SQL comma-separated expressions, respecting '...' ('') strings and (...) nesting."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_str = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < n and raw[i + 1] == "'":
+                    cur.append("'")
+                    i += 1
+                else:
+                    in_str = False
+        else:
+            if ch == "'":
+                in_str = True
+                cur.append(ch)
+            elif ch == "(":
+                depth += 1
+                cur.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+                i += 1
+                continue
+            else:
+                cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail or parts:
+        parts.append(tail)
+    return parts
+
+
+def _split_sql_top(raw: str, sep: str) -> list[str]:
+    """Split a SQL expression on top-level `sep` (e.g. `||` or case-insensitive ` AND `)."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_str = False
+    i = 0
+    n = len(raw)
+    sep_len = len(sep)
+    sep_up = sep.upper()
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < n and raw[i + 1] == "'":
+                    cur.append("'")
+                    i += 1
+                else:
+                    in_str = False
+            i += 1
+            continue
+        if ch == "'":
+            in_str = True
+            cur.append(ch)
+            i += 1
+        elif ch == "(":
+            depth += 1
+            cur.append(ch)
+            i += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+            i += 1
+        elif depth == 0 and raw[i : i + sep_len].upper() == sep_up:
+            parts.append("".join(cur).strip())
+            cur = []
+            i += sep_len
+        else:
+            cur.append(ch)
+            i += 1
+    parts.append("".join(cur).strip())
+    return parts
+
+
+def _decode_sql_expr(expr: str) -> str | None:
+    s = expr.strip()
+    if not s or s.upper() == "NULL":
+        return None
+    while s.startswith("(") and s.endswith(")"):
+        # Only strip matching outer parentheses that wrap the entire expression.
+        depth = 0
+        in_str = False
+        wraps = True
+        idx = 0
+        while idx < len(s):
+            ch = s[idx]
+            if in_str:
+                if ch == "'":
+                    if idx + 1 < len(s) and s[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    in_str = False
+            else:
+                if ch == "'":
+                    in_str = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and idx < len(s) - 1:
+                        wraps = False
+                        break
+            idx += 1
+        if not wraps or depth != 0:
+            break
+        s = s[1:-1].strip()
+    if s.upper() == "NULL":
+        return None
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        # Verify this is one string literal rather than `'a' || 'b'`.
+        inner: list[str] = []
+        i = 1
+        closed_at = -1
+        while i < len(s):
+            if s[i] == "'":
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    inner.append("'")
+                    i += 2
+                    continue
+                closed_at = i
+                break
+            inner.append(s[i])
+            i += 1
+        if closed_at == len(s) - 1:
+            return "".join(inner)
+    chunks = _split_sql_top(s, "||")
+    if len(chunks) > 1:
+        out: list[str] = []
+        for ch in chunks:
+            part = _decode_sql_expr(ch)
+            if part is None:
+                return None
+            out.append(part)
+        return "".join(out)
+    cm = _CHAR_CALL_RE.match(s)
+    if cm:
+        try:
+            return "".join(chr(int(tok.strip())) for tok in cm.group(1).split(",") if tok.strip())
+        except ValueError:
+            return s
+    return s
+
+
+def _parse_sql_insert(stmt: str) -> tuple[str, dict[str, str | None]] | None:
+    m = _INSERT_SQL_RE.match(stmt)
+    if not m:
+        return None
+    table = m.group(1)
+    cols = [c.strip().strip('"`') for c in m.group(2).split(",") if c.strip()]
+    vals = _split_sql_csv(m.group(3))
+    if len(cols) != len(vals):
+        return None
+    return table, {c: _decode_sql_expr(v) for c, v in zip(cols, vals)}
+
+
+def _parse_sql_delete(stmt: str) -> tuple[str, list[dict[str, str | None]]] | None:
+    mi = _DELETE_IN_SQL_RE.match(stmt)
+    if mi:
+        table, col = mi.group(1), mi.group(2)
+        items = [_decode_sql_expr(v) for v in _split_sql_csv(mi.group(3)) if v.strip()]
+        return table, [{col: val} for val in items]
+    me = _DELETE_EQ_SQL_RE.match(stmt)
+    if me:
+        table = me.group(1)
+        clauses = _split_sql_top(me.group(2), " AND ")
+        pk: dict[str, str | None] = {}
+        for cl in clauses:
+            mc = _EQ_CLAUSE_RE.match(cl)
+            if not mc:
+                return None
+            pk[mc.group(1)] = _decode_sql_expr(mc.group(2))
+        return (table, [pk]) if pk else None
+    return None
+
+
+def _bucket_lane(val: str) -> str:
+    low = str(val or "").strip().lower()
+    if not low:
+        return ""
+    for pref, lane in _BUCKET_PREFIX_LANE:
+        if low == pref or low.startswith(pref + "_") or low.startswith(pref + ".") or low.startswith(pref + ":"):
+            return lane
+    return ""
+
+
+def _spine_id_lane(rid: str) -> str:
+    s = str(rid or "")
+    for pref, lane in _SPINE_ID_LANE:
+        if s.startswith(pref):
+            return lane
+    return ""
+
+
+def _classify_d1_insert(table: str, row: dict[str, str | None], cmap: dict[str, str]) -> set[str]:
+    if table == "companies":
+        for cand in (row.get("key") or "", row.get("name") or ""):
+            if str(cand).strip():
+                ln = _company_lane(cand, cmap)
+                if ln:
+                    return {ln}
+        ind_ln = _INDUSTRY_NAME_LANE.get(str(row.get("industry") or "").strip().lower(), "")
+        return {ind_ln} if ind_ln else {"unknown"}
+
+    if table == "industry_custom_rows":
+        lanes: set[str] = set()
+        co = str(row.get("company") or "").strip()
+        if co:
+            co_ln = _company_lane(co, cmap)
+            lanes.add(co_ln or "unknown")
+        b_ln = _bucket_lane(str(row.get("bucket") or ""))
+        if b_ln:
+            lanes.add(b_ln)
+        id_ln = _spine_id_lane(str(row.get("row_id") or ""))
+        if id_ln:
+            lanes.add(id_ln)
+        return lanes or {"unknown"}
+
+    if table == "industry_row_edits":
+        lanes = set()
+        ek = str(row.get("edit_key") or "").strip()
+        parts = ek.split("::")
+        if parts and parts[0].upper() == "WF" and len(parts) >= 2:
+            b_ln = _bucket_lane(parts[1])
+            if b_ln:
+                lanes.add(b_ln)
+        elif parts:
+            for p in parts[:2]:
+                b_ln = _bucket_lane(p)
+                if b_ln:
+                    lanes.add(b_ln)
+                    break
+        if len(parts) >= 3:
+            id_ln = _spine_id_lane(parts[-1])
+            if id_ln:
+                lanes.add(id_ln)
+        pj = row.get("payload_json")
+        if isinstance(pj, str) and pj.strip().startswith("{"):
+            try:
+                pobj = json.loads(pj)
+            except ValueError:
+                pobj = None
+            if isinstance(pobj, dict):
+                co = str(pobj.get("company") or "").strip()
+                if co:
+                    lanes.add(_company_lane(co, cmap) or "unknown")
+        return lanes or {"unknown"}
+
+    lanes = set()
+    co = str(row.get("company") or "").strip()
+    if co:
+        lanes.add(_company_lane(co, cmap) or "unknown")
+    rid = str(row.get("id") or row.get("staff_key") or "").strip()
+    id_ln = _spine_id_lane(rid)
+    if id_ln:
+        lanes.add(id_ln)
+    pj = row.get("payload_json")
+    if isinstance(pj, str) and pj.strip().startswith("{"):
+        try:
+            pobj = json.loads(pj)
+        except ValueError:
+            pobj = None
+        if isinstance(pobj, dict):
+            cp = str(pobj.get("counterparty") or "").strip()
+            if cp:
+                cp_ln = _company_lane(cp, cmap)
+                if cp_ln:
+                    lanes.add(cp_ln)
+    if not lanes and not co:
+        if _MFG_ID_RE.match(rid) or table in _MFG_REGISTRY_D1_TABLES or table in ("customers", "suppliers", "staff_members"):
+            lanes.add("mfg")
+    return lanes or {"unknown"}
+
+
+def _classify_d1_delete(table: str, pk: dict[str, str | None], cmap: dict[str, str]) -> set[str]:
+    if table == "companies":
+        key = str(pk.get("key") or "").strip()
+        ln = _company_lane(key, cmap) if key else ""
+        return {ln} if ln else {"unknown"}
+    if table == "industry_custom_rows":
+        lanes: set[str] = set()
+        b_ln = _bucket_lane(str(pk.get("bucket") or ""))
+        if b_ln:
+            lanes.add(b_ln)
+        id_ln = _spine_id_lane(str(pk.get("row_id") or ""))
+        if id_ln:
+            lanes.add(id_ln)
+        return lanes or {"unknown"}
+    if table == "industry_row_edits":
+        lanes = set()
+        parts = str(pk.get("edit_key") or "").strip().split("::")
+        if parts and parts[0].upper() == "WF" and len(parts) >= 2:
+            b_ln = _bucket_lane(parts[1])
+            if b_ln:
+                lanes.add(b_ln)
+        elif parts:
+            for p in parts[:2]:
+                b_ln = _bucket_lane(p)
+                if b_ln:
+                    lanes.add(b_ln)
+                    break
+        if len(parts) >= 3:
+            id_ln = _spine_id_lane(parts[-1])
+            if id_ln:
+                lanes.add(id_ln)
+        return lanes or {"unknown"}
+    rid = str(pk.get("id") or pk.get("staff_key") or "").strip()
+    id_ln = _spine_id_lane(rid)
+    if id_ln:
+        return {id_ln}
+    if _MFG_ID_RE.match(rid) or table in _MFG_REGISTRY_D1_TABLES:
+        return {"mfg"}
+    return {"unknown"}
+
+
+def d1_delta_by_lane(files: list[Path], cmap: dict[str, str] | None = None) -> dict:
+    """Attribute every D1 delta SQL statement in `files` to DATA_LANES (plus "unknown" on unprovable rows).
+    Returns `{upserts: Counter, deletes: Counter, tables_by_lane: dict[str, set[str]]}`."""
+    cmap = _company_lane_map() if cmap is None else cmap
+    ups, dels = Counter(), Counter()
+    tables_by_lane: dict[str, set[str]] = {}
+    for bf in files:
+        for raw_ln in bf.read_text(encoding="utf-8").split("\n"):
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            ins = _parse_sql_insert(ln)
+            if ins is not None:
+                tbl, row = ins
+                for lane in _classify_d1_insert(tbl, row, cmap):
+                    ups[lane] += 1
+                    tables_by_lane.setdefault(lane, set()).add(tbl)
+                continue
+            dlt = _parse_sql_delete(ln)
+            if dlt is not None:
+                tbl, pks = dlt
+                for pk in pks:
+                    for lane in _classify_d1_delete(tbl, pk, cmap):
+                        dels[lane] += 1
+                        tables_by_lane.setdefault(lane, set()).add(tbl)
+                continue
+            m = STMT_RE.match(ln)
+            tbl = m.group(2) if m else "?"
+            if m and m.group(1).upper().startswith("INSERT"):
+                ups["unknown"] += 1
+            else:
+                dels["unknown"] += 1
+            tables_by_lane.setdefault("unknown", set()).add(tbl)
+    return {"upserts": ups, "deletes": dels, "tables_by_lane": tables_by_lane}
+
+
+def _d1_other_lanes(summary: dict, own_lane: str) -> dict[str, tuple[int, int]]:
+    ups, dels = summary["upserts"], summary["deletes"]
+    out: dict[str, tuple[int, int]] = {}
+    for ln in (*DATA_LANES, "unknown"):
+        if ln == own_lane:
+            continue
+        u, d = int(ups.get(ln, 0)), int(dels.get(ln, 0))
+        if u or d:
+            out[ln] = (u, d)
+    return out
+
+
+def _format_d1_lanes(other: dict[str, tuple[int, int]]) -> str:
+    bits: list[str] = []
+    for ln, (u, d) in other.items():
+        lbl = LANE_LABELS.get(ln, ln)
+        bits.append(f"{lbl} ({u} upserts, {d} deletes)")
+    return ", ".join(bits)
+
+
+def stage_export(catch_up_d1: bool = False) -> None:
     E, _ = mods()
     hm = head_manifest()
     if hm.get("coreHash") != sha10(_seed_file("core").read_bytes()):
         raise SystemExit("ABORT: isabi HEAD does not name the seed that is on disk in isabi-app; run the commit stage first")
-    # The sibling-industry seed must be the one that is live: a data-only release never changes it.
+    # HEAD's industries seed must match disk in isabi-app (set by `commit` for a sibling lane, or live otherwise).
     live_ind = _seed_file("industries")
     if hm.get("industriesHash") and sha10(live_ind.read_bytes()) != hm["industriesHash"]:
         raise SystemExit(
@@ -1903,6 +2483,34 @@ def stage_export() -> None:
     for t in sorted(set(ups) | set(dels)):
         print(f"  {t:28} upserts={ups[t]:6}  deletes={dels[t]:6}")
     print(f"  TOTAL upserts={sum(ups.values())} deletes={sum(dels.values())} batches={len(kept_files)}")
+    lane_summary = d1_delta_by_lane(kept_files)
+    if lane_summary["upserts"] or lane_summary["deletes"]:
+        print("\nPer-lane D1 delta (upserts / deletes):")
+        for ln in (*DATA_LANES, "unknown"):
+            lu, ld = int(lane_summary["upserts"].get(ln, 0)), int(lane_summary["deletes"].get(ln, 0))
+            if lu or ld:
+                lbl = LANE_LABELS.get(ln, ln)
+                print(f"  {lbl:28} upserts={lu:6}  deletes={ld:6}")
+    claim = release_sweep_claim()
+    if claim is not None and (lane_summary["upserts"] or lane_summary["deletes"]):
+        own_lane = str(claim.get("lane") or "")
+        other = _d1_other_lanes(lane_summary, own_lane)
+        if other:
+            if not catch_up_d1:
+                for bf in kept_files:
+                    bf.unlink(missing_ok=True)
+                E.PENDING_MANIFEST_JSON.unlink(missing_ok=True)
+                _stamp_path().unlink(missing_ok=True)
+                raise SystemExit(
+                    f"ABORT: D1 delta for the {LANE_LABELS.get(own_lane, own_lane or 'data')} lane holds rows "
+                    f"outside that lane ({_format_d1_lanes(other)}). Re-sync this PC's D1 manifest or pass "
+                    "--catch-up-d1 (owner only) to include catch-up rows."
+                )
+            print(
+                f"[data-only] --catch-up-d1: allowing D1 catch-up rows outside the "
+                f"{LANE_LABELS.get(own_lane, own_lane or 'data')} lane ({_format_d1_lanes(other)}).",
+                flush=True,
+            )
     _stamp_path().write_text(
         json.dumps(
             {
@@ -1913,6 +2521,12 @@ def stage_export() -> None:
                 "batches": {f.name: E.file_sha256(f) for f in kept_files},
                 "live_updated_at": upd_after,
                 "head": head_sha(),
+                "d1_lanes": {
+                    ln: {"upserts": int(lane_summary["upserts"].get(ln, 0)), "deletes": int(lane_summary["deletes"].get(ln, 0))}
+                    for ln in (*DATA_LANES, "unknown")
+                    if lane_summary["upserts"].get(ln, 0) or lane_summary["deletes"].get(ln, 0)
+                },
+                "catch_up_d1": bool(catch_up_d1),
             }
         ),
         encoding="utf-8",
@@ -1920,7 +2534,7 @@ def stage_export() -> None:
     print("live store updatedAt at export:", upd_after)
 
 
-def stage_upload() -> None:
+def stage_upload(catch_up_d1: bool = False) -> None:
     E, D = mods()
     stamp_p = _stamp_path()
     if not stamp_p.exists():
@@ -1947,6 +2561,23 @@ def stage_upload() -> None:
     ok, _acct = D.ensure_logged_in(env)
     if not ok:
         raise SystemExit(2)
+    claim = release_sweep_claim()
+    if claim is not None and batches:
+        lane_summary = d1_delta_by_lane(batches)
+        own_lane = str(claim.get("lane") or "")
+        other = _d1_other_lanes(lane_summary, own_lane)
+        if other and not catch_up_d1:
+            raise SystemExit(
+                f"ABORT: D1 upload for the {LANE_LABELS.get(own_lane, own_lane or 'data')} lane holds rows "
+                f"outside that lane ({_format_d1_lanes(other)}). Nothing was written; pass --catch-up-d1 "
+                "(owner only) if those are known D1 catch-up rows."
+            )
+        if other and catch_up_d1:
+            print(
+                f"[data-only] --catch-up-d1: uploading D1 catch-up rows outside the "
+                f"{LANE_LABELS.get(own_lane, own_lane or 'data')} lane ({_format_d1_lanes(other)}).",
+                flush=True,
+            )
     # The first live write is next. A release that ran its lane's checks only goes no further while its lane is
     # closed, and its sweep debt goes on the release line before a row is written.
     require_narrow_release_allowed("upload", RELEASE_HOLDER)
@@ -2360,6 +2991,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("stage", choices=["status", "check", "commit", "export", "upload", "r2", "pages", "wait-lock", "log-note", "lanes"])
     ap.add_argument("--rehearse", default="", metavar="LANE",
                     help="lanes: run that lane's checks (mfg, hsp, trd, re, hld, ins) against the seeds on disk; no pass is kept")
+    ap.add_argument("--forget", default=None, metavar="ENTRY",
+                    help="lanes: clear the sweep debt of an abandoned data-lane release whose commits never reached main")
+    ap.add_argument("--why", default="", metavar="TEXT",
+                    help="lanes --forget: optional reason logged when clearing an abandoned debt")
+    ap.add_argument("--catch-up-d1", action="store_true",
+                    help="export / upload: owner override allowing a lane release's D1 delta to carry catch-up rows of other lanes")
     ap.add_argument("--message", default="", help="Commit / deployment message (default: derived from the seed date)")
     ap.add_argument("--log-note", default="", help="pages / log-note: append sanitized *Status YYYY-MM-DD: ...* note under top release entry")
     ap.add_argument("--keep", action="store_true", help="pages: keep the release worktree and bundle for inspection")
@@ -2396,6 +3033,17 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("log-note requires --log-note")
     if a.rehearse and a.stage != "lanes":
         ap.error("--rehearse is only valid with lanes")
+    if a.forget is not None:
+        if a.stage != "lanes":
+            ap.error("--forget is only valid with lanes")
+        if not str(a.forget).strip():
+            ap.error("--forget requires an entry id")
+        if a.rehearse:
+            ap.error("--forget cannot be combined with --rehearse")
+    if a.why and a.forget is None:
+        ap.error("--why is only valid with lanes --forget")
+    if a.catch_up_d1 and a.stage not in ("export", "upload"):
+        ap.error("--catch-up-d1 is only valid with export or upload")
     if a.no_release_lock and (a.stage == "wait-lock" or a.wait_lock is not None):
         ap.error("--no-release-lock cannot be combined with wait-lock / --wait-lock")
     eff_wait = (DEFAULT_WAIT_LOCK_S if a.wait_lock is None else a.wait_lock) if a.stage == "wait-lock" else (0 if a.wait_lock is None else a.wait_lock)
@@ -2437,16 +3085,16 @@ def main(argv: list[str] | None = None) -> int:
     elif a.stage == "commit":
         stage_commit(a.message, skip_suite=a.skip_suite)
     elif a.stage == "export":
-        stage_export()
+        stage_export(catch_up_d1=a.catch_up_d1)
     elif a.stage == "upload":
-        stage_upload()
+        stage_upload(catch_up_d1=a.catch_up_d1)
     elif a.stage == "r2":
         stage_r2()
     elif a.stage == "log-note":
         if not append_release_status_note(a.log_note):
             raise SystemExit("ABORT: could not append status note to ISABICommandReleasesReference.md")
     elif a.stage == "lanes":
-        stage_lanes(a.rehearse.strip().lower())
+        stage_lanes(a.rehearse.strip().lower(), forget=(a.forget or "").strip(), why=a.why.strip())
     else:
         stage_pages_with_log(a.message, a.keep, log_note=a.log_note, holder=a.holder)
     return 0

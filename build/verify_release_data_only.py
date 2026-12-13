@@ -574,12 +574,25 @@ def _run_data_lane_tests(base: Path) -> None:
         rdo.live_manifest = live_manifest
 
         versions: dict[str, str] = {}
+        room_lock: list = [None]
+        allow_forget: list = [False]
+        cas_fail_next: list = [False]
 
         def cf(method, sub, payload=None, **_kw):
             if method == "GET":
-                return {"entries": [{"id": k, "version": versions.get(k, "v1"), "entry": v} for k, v in room.items()]}
+                return {"lock": room_lock[0], "entries": [{"id": k, "version": versions.get(k, "v1"), "entry": v} for k, v in room.items()]}
             eid = payload["entryId"]
-            assert payload["entry"] is not None, "the data lanes never take an entry off the line"
+            if payload["entry"] is None:
+                assert allow_forget[0], "automated data-lane stages never delete an entry from the line"
+                if cas_fail_next[0]:
+                    cas_fail_next[0] = False
+                    return {"ok": True, "swapped": False, "currentVersion": versions.get(eid, ""), "currentEntry": room.get(eid)}
+                if eid not in room or versions.get(eid, "v1") != payload["expectedVersion"]:
+                    return {"ok": True, "swapped": False, "currentVersion": versions.get(eid, ""), "currentEntry": room.get(eid)}
+                room.pop(eid, None)
+                versions.pop(eid, None)
+                events.append("debt-forgotten")
+                return {"ok": True, "swapped": True, "version": "", "entry": None}
             if payload["expectedVersion"] == "":
                 if eid in room:
                     return {"ok": True, "swapped": False, "currentVersion": versions.get(eid, "v1"), "currentEntry": room[eid]}
@@ -594,6 +607,7 @@ def _run_data_lane_tests(base: Path) -> None:
 
         fake_lock = types.SimpleNamespace(
             _release_backend=lambda _c: "cloudflare", _cf_request=cf, _iso=rl._iso, _now=rl._now, _parse_iso=rl._parse_iso,
+            is_expired=rl.is_expired, describe=rl.describe,
             claim_deploy_or_exit=lambda *_a, **_k: events.append("claim-deploy"))
         rdo.lock_mod = lambda: fake_lock
         deploy_rc = [0]
@@ -1151,13 +1165,258 @@ def _run_data_lane_tests(base: Path) -> None:
 
         a_l = rdo.parse_cli_args(["lanes", "--rehearse", "hsp"])
         assert a_l.stage == "lanes" and a_l.rehearse == "hsp"
-        with contextlib.redirect_stderr(io.StringIO()):
-            try:
-                rdo.parse_cli_args(["commit", "--rehearse", "hsp"])
-                bad = None
-            except SystemExit as exc:
-                bad = exc.code
-        assert bad == 2
+        a_f = rdo.parse_cli_args(["lanes", "--forget", "20261212T000001Z-data1234", "--why", "abandoned"])
+        assert a_f.stage == "lanes" and a_f.forget == "20261212T000001Z-data1234" and a_f.why == "abandoned"
+        a_cu = rdo.parse_cli_args(["export", "--catch-up-d1"])
+        assert a_cu.stage == "export" and a_cu.catch_up_d1 is True
+        assert rdo.parse_cli_args(["upload", "--catch-up-d1"]).catch_up_d1 is True
+        for bad_argv in (
+            ["commit", "--rehearse", "hsp"],
+            ["commit", "--forget", "e1"],
+            ["lanes", "--forget", "   "],
+            ["lanes", "--forget", "e1", "--rehearse", "hsp"],
+            ["lanes", "--why", "orphan"],
+            ["commit", "--catch-up-d1"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    rdo.parse_cli_args(bad_argv)
+                    bad = None
+                except SystemExit as exc:
+                    bad = exc.code
+            assert bad == 2, (bad_argv, bad)
+
+        # 5. Sibling commit stays inside sibling files; Manufacturing lane rejects sibling-only files.
+        events.clear()
+        room.clear()
+        _git(site, "reset", "-q", "--hard", head0)
+        _git(site, "push", "-q", "--force", "origin", f"{head0}:refs/heads/main")
+        _git(site, "fetch", "-q", "origin")
+        _git(app, "reset", "-q", "--hard", app0)
+        _git(app, "push", "-q", "--force", "origin", f"{app0}:refs/heads/main")
+        _git(app, "fetch", "-q", "origin")
+        live[0] = dict(man)
+        app_topup("hsp seed with mfg.db ride-along", ind=ind_v2, db=b"SQLITE-SNEAK")
+        assert "outside the Hospitality lane over its main: data/mfg.db" in stopped(rdo.stage_commit, "sneak")
+        _git(app, "reset", "-q", "--hard", app0)
+        (app / "data").mkdir(exist_ok=True)
+        (app / "data" / "industry_legacy_id_map.json").write_text('{"OLD-1":"NEW-1"}\n', encoding="utf-8")
+        app_hsp_leg = app_topup("hsp seed + legacy map", ind=ind_v2)
+        with quiet():
+            rdo.stage_commit("hsp with legacy map")
+        head_hsp_leg = rdo.head_sha()
+        # Inject an extra mfg file on top of isabi-app before upload/r2/pages: all three stop.
+        export_stamp()
+        (app / "js" / "seed_demo_core.json").write_text('{"demo":1}\n', encoding="utf-8")
+        _git(app, "add", "js/seed_demo_core.json")
+        _git(app, "commit", "-q", "-m", "demo seed ride-along")
+        app_problem("outside the Hospitality lane over its main: js/seed_demo_core.json")
+        (out_dir / "dataonly_export_stamp.json").unlink(missing_ok=True)
+        _git(app, "reset", "-q", "--hard", app0)
+        os.environ[rdo.DATA_LANES_ENV] = "on"
+        _git(site, "reset", "-q", "--hard", head0)
+        live[0] = dict(man)
+        (app / "data" / "industry_legacy_id_map.json").write_text('{"OLD-2":"NEW-2"}\n', encoding="utf-8")
+        app_topup("mfg seed with legacy map", core=core_c)
+        msg_mfg_sneak = stopped(rdo.stage_commit, "mfg sneak")
+        assert "outside the Manufacturing lane over its main: data/industry_legacy_id_map.json" in msg_mfg_sneak, msg_mfg_sneak
+        os.environ.pop(rdo.DATA_LANES_ENV, None)
+        _git(app, "reset", "-q", "--hard", app0)
+        _git(site, "reset", "-q", "--hard", head0)
+        print("ok   sibling lane commits reject mfg.db/mfg_snapshot/demo seeds while allowing industry_legacy_id_map.json; mfg lane rejects legacy map")
+
+        # 6. D1 delta classification & lane guard in stage_export and stage_upload.
+        b_dir = base / "d1_unit"
+        b_dir.mkdir(exist_ok=True)
+        b_sql = b_dir / "batch_0001.sql"
+        b_sql.write_text("\n".join([
+            "INSERT OR REPLACE INTO expenses (id,company,notes,payload_json) VALUES ('dv-re-exp-01','Properties',('a''b' || char(10) || 'c'),'{\"id\":\"dv-re-exp-01\",\"company\":\"Properties\"}');",
+            "INSERT OR REPLACE INTO sales_tickets (id,company,notes) VALUES ('st100','WTC','mfg row');",
+            "INSERT OR REPLACE INTO companies (key,name,industry) VALUES ('blanca','Blanca','Hospitality');",
+            "INSERT OR REPLACE INTO industry_custom_rows (bucket,row_id,company) VALUES ('hsp_ops','H-1','');",
+            "INSERT OR REPLACE INTO industry_row_edits (edit_key,payload_json) VALUES ('WF::TRD_SALES::SH-1','{}');",
+            "INSERT OR REPLACE INTO products (id,name) VALUES ('p1','Sand');",
+            "INSERT OR REPLACE INTO expenses (id,company) VALUES ('x-unk','UnknownCo');",
+            "INSERT OR REPLACE INTO expenses (id,company,payload_json) VALUES ('dv-hsp-exp-1','Palms','{\"counterparty\":\"WTC\"}');",
+            "DELETE FROM expenses WHERE id IN ('dv-re-exp-02','st101','app_custom_99');",
+            "DELETE FROM industry_custom_rows WHERE bucket = 're_leases' AND row_id = 'L-1';",
+            "DELETE FROM industry_row_edits WHERE edit_key = 'WF::INS_POL::P-1';",
+            "DELETE FROM companies WHERE key = 'shacman';",
+            "DELETE FROM uoms WHERE id = 'u1';",
+        ]) + "\n", encoding="utf-8")
+        d1_sum = rdo.d1_delta_by_lane([b_sql])
+        assert dict(d1_sum["upserts"]) == {"re": 1, "mfg": 3, "hsp": 3, "trd": 1, "unknown": 1}, dict(d1_sum["upserts"])
+        assert dict(d1_sum["deletes"]) == {"re": 2, "mfg": 2, "ins": 1, "trd": 1, "unknown": 1}, dict(d1_sum["deletes"])
+
+        # End-to-end stage_export + stage_upload guard with Real Estate lane commit vs stale D1 manifest.
+        ind_re = _pack_ind(_lane_tables(a=lambda t: t["spine.expenses"].append({"id": "dv-re-exp-001", "company": "Properties", "amount": 12.0})), legacy=leg)
+        _git(app, "reset", "-q", "--hard", app0)
+        app_re = app_topup("re top-up", ind=ind_re)
+        with quiet():
+            rdo.stage_commit("re topup")
+        head_re = rdo.head_sha()
+
+        re_stmt = "INSERT OR REPLACE INTO expenses (id,company,payload_json) VALUES ('dv-re-exp-001','Properties','{}');\n"
+        mfg_stmt = "INSERT OR REPLACE INTO sales_tickets (id,company,payload_json) VALUES ('st_1234567890','WTC','{}');\n"
+        hsp_del_stmt = "DELETE FROM expenses WHERE id = 'dv-hsp-exp-001';\n"
+        export_stmts: list[str] = []
+
+        def fake_export_all(delta: bool = False):
+            assert delta is True
+            fake_e.LIVE_CACHE_JSON.write_text('{"updatedAt":"u1"}', encoding="utf-8")
+            bf = out_dir / "batch_0001.sql"
+            bf.write_text("".join(export_stmts), encoding="utf-8")
+            (out_dir / "pending.json").write_text("{}", encoding="utf-8")
+            return [bf], {"delta_mode": True}
+
+        (out_dir / "committed.json").write_text("{}", encoding="utf-8")
+        fake_e.COMMITTED_MANIFEST_JSON = out_dir / "committed.json"
+        fake_e.LIVE_CACHE_JSON = out_dir / "live_cache.json"
+        fake_e.export_all = fake_export_all
+
+        # 6a. Mixed RE + Mfg delta fails in stage_export and cleans batches/pending/stamp.
+        export_stmts[:] = [re_stmt, mfg_stmt]
+        msg_exp = stopped(rdo.stage_export)
+        assert "outside that lane" in msg_exp and "Manufacturing (1 upserts, 0 deletes)" in msg_exp, msg_exp
+        assert not list(out_dir.glob("batch_*.sql")) and not (out_dir / "pending.json").exists() and not (out_dir / "dataonly_export_stamp.json").exists()
+
+        # 6b. --catch-up-d1 allows stage_export and stage_upload; without it stage_upload stops BEFORE writing debt.
+        buf_cu = io.StringIO()
+        with contextlib.redirect_stdout(buf_cu):
+            rdo.stage_export(catch_up_d1=True)
+        assert "Per-lane D1 delta" in buf_cu.getvalue() and "--catch-up-d1" in buf_cu.getvalue(), buf_cu.getvalue()
+        assert json.loads((out_dir / "dataonly_export_stamp.json").read_text(encoding="utf-8"))["catch_up_d1"] is True
+        events.clear()
+        room.clear()
+        msg_up = stopped(rdo.stage_upload, catch_up_d1=False)
+        assert "outside that lane" in msg_up and "Nothing was written" in msg_up and not events and not room, (msg_up, events, room)
+        with quiet():
+            rdo.stage_upload(catch_up_d1=True)
+        assert events == ["debt", "write:batch"], events
+        assert len(room) == 1
+        room.clear()
+        events.clear()
+
+        # 6c. Pure RE delta passes stage_export + stage_upload with no --catch-up-d1; sibling delete is blocked.
+        export_stmts[:] = [re_stmt]
+        with quiet():
+            rdo.stage_export(catch_up_d1=False)
+        with quiet():
+            rdo.stage_upload(catch_up_d1=False)
+        assert events == ["debt", "write:batch"], events
+        room.clear()
+        events.clear()
+        export_stmts[:] = [re_stmt, hsp_del_stmt]
+        assert "Hospitality (0 upserts, 1 deletes)" in stopped(rdo.stage_export)
+
+        # 6d. Non-lane Manufacturing release (claim is None) prints per-lane breakdown and is never blocked.
+        _git(site, "reset", "-q", "--hard", head0)
+        _git(app, "reset", "-q", "--hard", app0)
+        app_topup("mfg plain topup", core=core_c, manifest=False, commit=False)
+        with quiet():
+            rdo.stage_commit("mfg plain")
+        export_stmts[:] = [mfg_stmt, re_stmt]
+        buf_mfg = io.StringIO()
+        with contextlib.redirect_stdout(buf_mfg):
+            rdo.stage_export(catch_up_d1=False)
+        assert "Per-lane D1 delta" in buf_mfg.getvalue(), buf_mfg.getvalue()
+        events.clear()
+        with quiet():
+            rdo.stage_upload(catch_up_d1=False)
+        assert events == ["write:batch"] and not room, events
+        print("ok   d1_delta_by_lane, stage_export and stage_upload classify every statement and stop cross-lane D1 rows unless --catch-up-d1")
+
+        # 7. lanes --forget clears an abandoned pending data-lane release's debt and refuses live/main/locked/failed ones.
+        _git(site, "reset", "-q", "--hard", head_re)
+        _git(app, "reset", "-q", "--hard", app_re)
+        live[0] = dict(man)
+        allow_forget[0] = True
+        room.clear()
+        events.clear()
+        reg_ab = rdo.register_sweep_debt({"lane": "re", "mode": "narrowed", "industries": ["re"], "carried": True}, head_re, "theo-topup")
+        ab_id = reg_ab["id"]
+
+        # Read-only `lanes` lists the unswept data entry.
+        buf_ls = io.StringIO()
+        with contextlib.redirect_stdout(buf_ls):
+            rdo.stage_lanes()
+        assert f"unswept data entry : {ab_id}  lane=re  sweep=pending" in buf_ls.getvalue(), buf_ls.getvalue()
+
+        # Refuses while an active release lock is held.
+        room_lock[0] = {"lockId": "lk-1", "holder": "other", "pc": "PC2", "purpose": "batch",
+                        "acquiredAt": rl._iso(rl._now()), "expiresAt": rl._iso(rl._now() + __import__("datetime").timedelta(minutes=30))}
+        assert "release lock is currently held" in stopped(rdo.stage_lanes, forget=ab_id)
+        room_lock[0] = None
+
+        # Refuses non-data, stopwatchClaim, failed, running, ok, missing, ambiguous.
+        room["code-1"] = {"id": "code-1", "state": "shipped", "postDeploySweep": {"state": "pending"}}
+        versions["code-1"] = "v1"
+        assert "not a data-lane release" in stopped(rdo.forget_sweep_debt, "code-1")
+        room.pop("code-1", None)
+        versions.pop("code-1", None)
+        room["watch-1"] = {"id": "watch-1", "state": "shipped", "stopwatchClaim": True, "dataLane": {"lane": "re"}, "postDeploySweep": {"state": "pending"}}
+        versions["watch-1"] = "v1"
+        assert "not a shipped sweep-debt entry" in stopped(rdo.forget_sweep_debt, "watch-1")
+        room.pop("watch-1", None)
+        versions.pop("watch-1", None)
+        for bad_st, want_msg in (("failed", "FAILED"), ("running", "currently running"), ("ok", "not pending")):
+            bid = f"bad-{bad_st}"
+            room[bid] = {"id": bid, "state": "shipped", "dataLane": {"lane": "re", "seeds": {"industriesHash": _sha10(ind_re)}},
+                         "site": {"sha": head_re}, "postDeploySweep": {"state": bad_st, "siteSha": head_re}}
+            versions[bid] = "v1"
+            assert want_msg in stopped(rdo.forget_sweep_debt, bid), (bad_st, want_msg)
+            room.pop(bid, None)
+            versions.pop(bid, None)
+        assert "not on the release line" in stopped(rdo.forget_sweep_debt, "no-such-id")
+        room[f"20261212T000001Z-dup1"] = dict(room[ab_id], id="20261212T000001Z-dup1")
+        room[f"20261212T000002Z-dup1"] = dict(room[ab_id], id="20261212T000002Z-dup1")
+        assert "matches 2 entries" in stopped(rdo.forget_sweep_debt, "dup1")
+        room.pop("20261212T000001Z-dup1")
+        room.pop("20261212T000002Z-dup1")
+
+        # Refuses when site.sha or app.sha reached origin/main, when live site serves the seeds, when live_manifest unreadable, or on CAS conflict.
+        _git(site, "push", "-q", "origin", f"{head_re}:refs/heads/main")
+        assert "already on isabi origin/main" in stopped(rdo.forget_sweep_debt, ab_id)
+        _git(site, "push", "-q", "--force", "origin", f"{head0}:refs/heads/main")
+        _git(app, "push", "-q", "origin", f"{app_re}:refs/heads/main")
+        assert "already on isabi-app origin/main" in stopped(rdo.forget_sweep_debt, ab_id)
+        _git(app, "push", "-q", "--force", "origin", f"{app0}:refs/heads/main")
+        live[0] = None
+        assert "live manifest cannot be read" in stopped(rdo.forget_sweep_debt, ab_id)
+        live[0] = dict(man, industriesHash=_sha10(ind_re))
+        assert "live site is serving" in stopped(rdo.forget_sweep_debt, ab_id)
+        # Also refuse mfg live seeds.
+        mfg_ab_id = "20261212T000003Z-datamfg0001"
+        room[mfg_ab_id] = {"id": mfg_ab_id, "state": "shipped",
+                           "dataLane": {"lane": "mfg", "seeds": {"coreHash": man["coreHash"], "recordsHash": man["recordsHash"]}},
+                           "site": {"sha": head_re}, "postDeploySweep": {"state": "pending", "siteSha": head_re}}
+        versions[mfg_ab_id] = "v1"
+        assert "Manufacturing seeds" in stopped(rdo.forget_sweep_debt, mfg_ab_id)
+        room.pop(mfg_ab_id)
+        live[0] = dict(man)
+        cas_fail_next[0] = True
+        assert "changed on the release line" in stopped(rdo.forget_sweep_debt, ab_id)
+
+        # Succeeds for abandoned release (suffix match + audit log + sweep_debt drops to 0), and even when commit is absent locally.
+        events.clear()
+        suffix = ab_id.split("-", 1)[1]
+        with quiet():
+            out_fg = rdo.forget_sweep_debt(suffix, why="abandoned before pages")
+        assert out_fg == {"id": ab_id, "lane": "re", "forgotten": True} and ab_id not in room and events == ["debt-forgotten"]
+        assert rdo.sweep_debt(list(room.values()))["unsweptReleases"] == 0
+        log_rows = [json.loads(ln) for ln in (base / "lane-batches.log").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        fg_rows = [r for r in log_rows if r.get("event") == "data_lane_forgotten"]
+        assert len(fg_rows) == 1 and fg_rows[0]["entry"] == ab_id and fg_rows[0]["why"] == "abandoned before pages", fg_rows
+        ghost_id = "20261212T000004Z-dataghost01"
+        room[ghost_id] = {"id": ghost_id, "state": "shipped",
+                          "dataLane": {"lane": "re", "seeds": {"industriesHash": _sha10(ind_re)}},
+                          "site": {"sha": "a" * 40}, "app": {"sha": "b" * 40},
+                          "postDeploySweep": {"state": "pending", "siteSha": "a" * 40, "appSha": "b" * 40}}
+        versions[ghost_id] = "v1"
+        with quiet():
+            rdo.stage_lanes(forget=ghost_id, why="abandoned on another PC")
+        assert ghost_id not in room
+        print("ok   lanes --forget clears abandoned data-lane debt, logs audit row, and refuses active lock/main/live/failed/running/code entries")
     finally:
         os.environ.pop("TEST_LANE_LOG", None)
         for k, v in saved_env.items():
