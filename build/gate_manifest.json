@@ -1139,6 +1139,34 @@
       "costSecs": 14.25,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_bazooka_phase8.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 31,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase9.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 57,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase10.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 120,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase11.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 60,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_billing_phase4.mjs": {
       "covers": "all",
       "views": "all",
