@@ -67,6 +67,14 @@ _CLIENT_PORTAL_GATES: tuple[tuple[str, str, str], ...] = (
     ("isabi-app", "build/verify_bazooka_phase4.mjs", "node"),
     ("isabi-app", "build/verify_bazooka_phase5.mjs", "node"),
     ("isabi-app", "build/verify_bazooka_candidate_sim.mjs", "node"),
+    # Diagnostic plan Phases 6 to 11 (the portal's comparisons, findings, position, advisory layer and navigation)
+    ("isabi-app", "build/verify_bazooka_phase6_ui.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_aggregators.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_phase7.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_phase8.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_phase9.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_phase10.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_phase11.mjs", "node"),
 )
 
 _OWNER_BILLING_GATES: tuple[tuple[str, str, str], ...] = (
