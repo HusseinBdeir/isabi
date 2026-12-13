@@ -12,6 +12,8 @@ import { deflateRawSync } from 'node:zlib';
 import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
 import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
 import { ensureTenantProxySecret, signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
+import { computeTotpAtStep } from '../functions/_lib/totp.js';
+import { findMetricConflict, normalizeActionMetric, validateActionSave } from '../functions/_lib/client_advisory.js';
 import { validateAggregatorClaimUpdate } from '../functions/_lib/client_aggregators.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -42,6 +44,7 @@ const staticTargets = [
   ['isabi/functions/_lib/client_portal.js', path.join(ROOT, 'functions', '_lib', 'client_portal.js')],
   ['isabi/functions/_lib/client_workbook.js', path.join(ROOT, 'functions', '_lib', 'client_workbook.js')],
   ['isabi/functions/_lib/client_aggregators.js', path.join(ROOT, 'functions', '_lib', 'client_aggregators.js')],
+  ['isabi/functions/_lib/client_advisory.js', path.join(ROOT, 'functions', '_lib', 'client_advisory.js')],
   ['isabi/functions/_middleware.js', path.join(ROOT, 'functions', '_middleware.js')],
   ['isabi/build/deploy_cloudflare.py', path.join(ROOT, 'build', 'deploy_cloudflare.py')],
 ];
@@ -2304,6 +2307,490 @@ check(
     && deploySrcDetail.includes('detail_doc.get("docType") != "detail"'),
   'Detail route sits behind the client access check, validates the document type, and the deploy uploads the detail document with a strict isolation check'
 );
+
+// Advisory layer (Phase 10): adviser commentary and tracked actions. A Viewer cannot write; an Executive scoped to
+// one entity cannot read or write another entity's notes or actions; drafts never reach a client seat;
+// cross-tenant access fails closed; owner writes that change what a client reads need a fresh step-up.
+{
+  const advSeed = JSON.parse((await (await r2.get('clients/tenant_alpha/seed.json')).text()));
+  for (const r of advSeed.entityMonthlySummary) r.food_cost = r.entity_key === 'alpha_north' ? 400 : 700;
+  for (const r of advSeed.monthlyStorePnl) r.food_cost = r.entity_key === 'alpha_north' ? 400 : 700;
+  advSeed.actionPlan = [
+    { id: 'rm_north_food', entity_key: 'alpha_north', origin: 'roadmap', title: 'Renegotiate the main supplier', track: 'Cost plan', owner_role: 'Operations Lead',
+      due_date: '2026-06-30', due_text: '', status: 'not_started', finding_code: 'F11',
+      metric: { kind: 'rate', fields: ['food_cost'], site_ids: [], baseline_period: '2026-09', baseline_value: null, target_kind: 'relative_reduction_pct', target_value: 5 },
+      source: { baseline: 'Current price', target: '-5%', expected_impact: '-2% cost' } },
+    { id: 'rm_south_rent', entity_key: 'alpha_south', origin: 'roadmap', title: 'Reopen the lease talks', track: 'Rent', owner_role: 'Country Lead',
+      due_date: '', due_text: 'Ongoing', status: 'in_progress', finding_code: 'F10', metric: { kind: 'none' }, source: {} },
+    { id: 'rm_ghost', entity_key: 'no_such_entity', origin: 'roadmap', title: 'Row of an entity the tenant does not have', status: 'done', metric: { kind: 'none' } },
+  ];
+  await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(advSeed));
+
+  const advIp = { 'CF-Connecting-IP': '10.77.0.9' };
+  const advLogin = async (slug, email) => {
+    const res = await callApi(`client/${slug}/auth/login`, { method: 'POST', body: { email, pin: '4321', device: 'adv-harness' }, headers: advIp });
+    const ck = extractCookie(res.headers.get('Set-Cookie'), 'isabi_client_sess_');
+    return { Cookie: `${ck.name}=${ck.value}`, Origin: 'https://isabisystems.com' };
+  };
+  const hAdm = await advLogin('tenant_alpha', 'admin@alpha.test');
+  const hExec = await advLogin('tenant_alpha', 'exec@alpha.test');
+  const hVw = await advLogin('tenant_alpha', 'viewer@alpha.test');
+  const hBeta = await advLogin('tenant_beta', 'admin@beta.test');
+  const hOwner = { Authorization: `Bearer ${OWNER_JWT}` };
+  const notesPost = (headers, body, slug = 'tenant_alpha') => callApi(`client/${slug}/advisory/notes`, { method: 'POST', body, headers });
+  const notesGet = (headers, slug = 'tenant_alpha') => callApi(`client/${slug}/advisory/notes`, { headers });
+  const actPost = (headers, body, slug = 'tenant_alpha') => callApi(`client/${slug}/actions`, { method: 'POST', body, headers });
+  const actGet = (headers, slug = 'tenant_alpha') => callApi(`client/${slug}/actions`, { headers });
+  const snap = (headers) => callApi('client/tenant_alpha/snapshot', { headers });
+  const code = (r) => r.json?.code || '';
+  const stepUpOn = () => d1.db.prepare("INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) VALUES ('stepup_ok:sess-u1', ?, ?, 'u1', 1)")
+    .run(JSON.stringify({ userId: 'u1', verifiedAtMs: Date.now(), method: 'test' }), new Date().toISOString());
+  const stepUpOff = () => d1.db.prepare("DELETE FROM edge_kv_store WHERE doc_key = 'stepup_ok:sess-u1'").run();
+  const count = (table, where = '') => d1.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE tenant_slug = 'tenant_alpha' ${where}`).get().n;
+  stepUpOff();
+
+  // -- Reads before anything is written
+  const s0Adm = await snap(hAdm);
+  const s0Exec = await snap(hExec);
+  const a0 = s0Adm.json?.actions || [];
+  check(
+    s0Adm.status === 200 && Array.isArray(s0Adm.json?.advisoryNotes) && s0Adm.json.advisoryNotes.length === 0
+      && a0.length === 2 && a0.map(a => a.id).join(',') === 'rm_north_food,rm_south_rent'
+      && a0[0].origin === 'roadmap' && a0[0].rev === '' && a0[0].metric.kind === 'rate' && a0[0].metric.targetValue === 5 && a0[0].source.expectedImpact === '-2% cost'
+      && a0[1].dueText === 'Ongoing' && a0[1].status === 'in_progress'
+      && (s0Exec.json?.actions || []).map(a => a.id).join(',') === 'rm_north_food'
+      && !('actionPlan' in (s0Adm.json?.snapshot || {})) && !('actionPlan' in (s0Exec.json?.snapshot || {})) && s0Adm.json?.actionsUnavailable === false,
+    'Advisory: the snapshot carries the roadmap actions of the seed as the merged list only (rows of an unknown entity dropped, the raw seed plan never sent), scoped per seat, and no notes',
+    JSON.stringify({ n: a0.length, exec: (s0Exec.json?.actions || []).map(a => a.id) })
+  );
+
+  // -- Commentary: who may write
+  const letter = { op: 'save', kind: 'letter', entityKey: '*', period: '2026-09', title: 'September letter', body: 'Draft line one.\r\nLine two.', lang: 'en' };
+  const nSeat = await notesPost(hAdm, letter);
+  const nExec = await notesPost(hExec, letter);
+  const nVw = await notesPost(hVw, letter);
+  const nBetaOnAlpha = await notesPost(hBeta, letter);
+  const nAlphaOnBeta = await notesPost(hAdm, letter, 'tenant_beta');
+  const betaTok = hBeta.Cookie.split('=').slice(1).join('=');
+  const nLegacyCross = await notesGet({ Cookie: `isabi_client_sess=${betaTok}` });
+  const aLegacyCross = await actGet({ Cookie: `isabi_client_sess=${betaTok}` });
+  const nDemo = await notesPost({ ...hOwner, 'X-ISABI-Demo': '1' }, letter);
+  const nStaff = await notesPost({ Authorization: `Bearer ${STAFF_JWT}` }, letter);
+  const nImp = await notesPost({ ...hOwner, 'X-ISABI-Impersonate-Role': 'Viewer' }, letter);
+  const nOwnerCookieEvil = await notesPost({ Cookie: `isabi_edge_sess=${OWNER_JWT}`, Origin: 'https://evil.example' }, letter);
+  check(
+    [nSeat, nExec, nVw].every(r => r.status === 403) && [401, 403].includes(nBetaOnAlpha.status) && [401, 403].includes(nAlphaOnBeta.status)
+      && nLegacyCross.status === 403 && aLegacyCross.status === 403 && !nLegacyCross.json?.notes && !aLegacyCross.json?.actions
+      && nDemo.status === 401 && nStaff.status === 403 && nImp.status === 403 && nOwnerCookieEvil.status !== 200
+      && count('client_advisory_notes') === 0,
+    'Advisory notes: client seats (Admin, Executive, Viewer), another tenant, Demo, staff, impersonation and a cross-origin owner cookie cannot write commentary; nothing is stored',
+    JSON.stringify({ seat: [nSeat.status, nExec.status, nVw.status], cross: [nBetaOnAlpha.status, nAlphaOnBeta.status], demo: nDemo.status, staff: nStaff.status, imp: nImp.status, evil: nOwnerCookieEvil.status })
+  );
+
+  // -- Validation
+  const nBad = await Promise.all([
+    notesPost(hOwner, { op: 'nonsense' }),
+    notesPost(hOwner, { ...letter, kind: 'memo' }),
+    notesPost(hOwner, { ...letter, body: '   ' }),
+    notesPost(hOwner, { ...letter, period: '2026-13' }),
+    notesPost(hOwner, { ...letter, entityKey: 'beta_east' }),
+    notesPost(hOwner, { op: 'save', kind: 'finding', entityKey: '*', targetKey: 'F04', body: 'x' }),
+    notesPost(hOwner, { op: 'save', kind: 'finding', entityKey: 'alpha_north', targetKey: 'nope', body: 'x' }),
+    notesPost(hOwner, { op: 'save', kind: 'store', targetKey: 'tenant_beta_s1', body: 'x' }),
+    notesPost(hOwner, { ...letter, lang: 'de' }),
+    notesPost(hOwner, { op: 'delete', id: 'L.all.1999-01' }),
+  ]);
+  check(
+    nBad[0].status === 400 && code(nBad[0]) === 'invalid_op'
+      && code(nBad[1]) === 'invalid_kind' && code(nBad[2]) === 'body_required' && code(nBad[3]) === 'invalid_period'
+      && code(nBad[4]) === 'invalid_entity' && code(nBad[5]) === 'invalid_entity' && code(nBad[6]) === 'invalid_target_key'
+      && code(nBad[7]) === 'invalid_target_key' && code(nBad[8]) === 'invalid_lang' && nBad.slice(1, 9).every(r => r.status === 422)
+      && nBad[9].status === 404 && count('client_advisory_notes') === 0,
+    'Advisory notes: unknown op 400; bad kind, empty text, bad month, entity of another tenant, a finding note on the whole workspace, unknown finding, a store of another tenant and unknown language 422; unknown note 404',
+    nBad.map(r => `${r.status}:${code(r)}`).join(' ')
+  );
+
+  // -- Draft, then publish behind the owner's step-up
+  const etagAdm0 = s0Adm.json?.etag;
+  const nSave = await notesPost(hOwner, letter);
+  const ownNote = (res, id) => (res.json?.notes || []).find(n => n.id === id) || null;
+  const draft = ownNote(nSave, 'L.all.2026-09');
+  const sDraftAdm = await snap(hAdm);
+  const nGetAdmDraft = await notesGet(hAdm);
+  const nPubNoStep = await notesPost(hOwner, { ...letter, op: 'publish', expectedRev: draft?.rev });
+  check(
+    nSave.status === 200 && draft && draft.published === false && draft.body === 'Draft line one.\nLine two.' && Boolean(draft.rev)
+      && sDraftAdm.json?.advisoryNotes?.length === 0 && sDraftAdm.json?.etag === etagAdm0
+      && nGetAdmDraft.status === 200 && nGetAdmDraft.json.notes.length === 0
+      && !JSON.stringify(sDraftAdm.json).includes('Draft line one') && !JSON.stringify(nGetAdmDraft.json).includes('Draft line one')
+      && nPubNoStep.status === 403 && nPubNoStep.json?.step_up_required === true && code(nPubNoStep) === 'step_up_required'
+      && d1.db.prepare("SELECT published_at FROM client_advisory_notes WHERE tenant_slug = 'tenant_alpha' AND id = 'L.all.2026-09'").get().published_at === '',
+    'Advisory notes: a saved draft is stored once, never reaches a client seat (snapshot, GET, ETag unchanged), and publishing without a fresh step-up is refused 403 step_up_required',
+    JSON.stringify({ save: nSave.status, etagSame: sDraftAdm.json?.etag === etagAdm0, pub: nPubNoStep.status })
+  );
+
+  stepUpOn();
+  const nPub = await notesPost(hOwner, { ...letter, op: 'publish', expectedRev: draft?.rev });
+  const pubRev = ownNote(nPub, 'L.all.2026-09')?.rev;
+  const nFinding = await notesPost(hOwner, { op: 'publish', kind: 'finding', entityKey: 'alpha_north', targetKey: 'f04', title: '', body: 'North note.', lang: 'fr' });
+  const nStore = await notesPost(hOwner, { op: 'publish', kind: 'store', targetKey: 'tenant_alpha_s2', entityKey: 'alpha_north', body: 'South store note.', lang: 'ar' });
+  const nGetAdm = await notesGet(hAdm);
+  const nGetExec = await notesGet(hExec);
+  const nGetVw = await notesGet(hVw);
+  const sPubAdm = await snap(hAdm);
+  const admLetter = (nGetAdm.json?.notes || []).find(n => n.kind === 'letter');
+  check(
+    nPub.status === 200 && nFinding.status === 200 && nStore.status === 200
+      && (nGetAdm.json?.notes || []).length === 3 && admLetter && admLetter.title === 'September letter' && admLetter.body === 'Draft line one.\nLine two.'
+      && admLetter.authorRole === 'adviser' && Boolean(admLetter.publishedAt) && admLetter.entityKey === '*'
+      && !('rev' in admLetter) && !('pubBody' in admLetter) && !('dirty' in admLetter) && !('updatedAt' in admLetter)
+      && (nGetExec.json?.notes || []).map(n => n.id).join(',') === 'F.alpha_north.F04'
+      && (nGetVw.json?.notes || []).map(n => n.id).join(',') === 'F.alpha_north.F04'
+      && (nGetAdm.json.notes.find(n => n.kind === 'store') || {}).entityKey === 'alpha_south'
+      && sPubAdm.json?.advisoryNotes?.length === 3 && sPubAdm.json?.etag !== etagAdm0,
+    'Advisory notes: once published a seat reads the published copy only (no revision, no working copy); a seat scoped to one entity reads neither the whole-workspace letter nor the sibling entity\'s note; a store note takes the store\'s own entity',
+    JSON.stringify({ adm: (nGetAdm.json?.notes || []).map(n => n.id), exec: (nGetExec.json?.notes || []).map(n => n.id) })
+  );
+
+  // -- Revising a published note: the client keeps reading what was published
+  const nRevise = await notesPost(hOwner, { ...letter, body: 'Second draft, not published.', expectedRev: pubRev });
+  const revised = ownNote(nRevise, 'L.all.2026-09');
+  const nGetAdm2 = await notesGet(hAdm);
+  const nStale = await notesPost(hOwner, { ...letter, body: 'Stale write.', expectedRev: pubRev });
+  const nNoRev = await notesPost(hOwner, { ...letter, body: 'Third draft.' });
+  stepUpOff();
+  const nUnpubNoStep = await notesPost(hOwner, { op: 'unpublish', id: 'L.all.2026-09' });
+  const nDelPubNoStep = await notesPost(hOwner, { op: 'delete', id: 'L.all.2026-09' });
+  stepUpOn();
+  const nUnpub = await notesPost(hOwner, { op: 'unpublish', id: 'L.all.2026-09' });
+  const nGetAdm3 = await notesGet(hAdm);
+  stepUpOff();
+  const nDelDraft = await notesPost(hOwner, { op: 'delete', id: 'L.all.2026-09' });
+  check(
+    nRevise.status === 200 && revised.published === true && revised.dirty === true && revised.pubBody === 'Draft line one.\nLine two.' && revised.body === 'Second draft, not published.'
+      && (nGetAdm2.json.notes.find(n => n.kind === 'letter') || {}).body === 'Draft line one.\nLine two.'
+      && !JSON.stringify(nGetAdm2.json).includes('Second draft')
+      && nStale.status === 409 && code(nStale) === 'note_conflict' && Array.isArray(nStale.json?.notes)
+      && nNoRev.status === 200
+      && nUnpubNoStep.status === 403 && nDelPubNoStep.status === 403 && nUnpubNoStep.json?.step_up_required === true
+      && nUnpub.status === 200 && !(nGetAdm3.json.notes || []).some(n => n.kind === 'letter')
+      && nDelDraft.status === 200 && count('client_advisory_notes', "AND id = 'L.all.2026-09'") === 0,
+    'Advisory notes: a revised published note stays a draft for the client; a stale revision is refused 409; unpublish and deleting a published note need the step-up, deleting an unpublished draft does not',
+    JSON.stringify({ rev: nRevise.status, stale: nStale.status, unpubNo: nUnpubNoStep.status, delNo: nDelPubNoStep.status, unpub: nUnpub.status, del: nDelDraft.status })
+  );
+
+  // -- Actions: who may write, and where
+  const aVw = await actPost(hVw, { op: 'progress', id: 'rm_north_food', status: 'in_progress' });
+  const aExecSouth = await actPost(hExec, { op: 'progress', id: 'rm_south_rent', status: 'done' });
+  const aExecSave = await actPost(hExec, { op: 'save', id: 'rm_north_food', title: 'Renamed by a seat' });
+  const aAdmSave = await actPost(hAdm, { op: 'save', entityKey: 'alpha_north', title: 'Added by a seat' });
+  const aAdmArchive = await actPost(hAdm, { op: 'archive', id: 'rm_north_food' });
+  const aBeta = await actPost(hBeta, { op: 'progress', id: 'rm_north_food', status: 'done' });
+  const aAlphaOnBeta = await actPost(hAdm, { op: 'progress', id: 'rm_north_food', status: 'done' }, 'tenant_beta');
+  const aEvil = await actPost({ ...hAdm, Origin: 'https://evil.example' }, { op: 'progress', id: 'rm_north_food', status: 'done' });
+  const aUnknown = await actPost(hAdm, { op: 'progress', id: 'rm_nobody', status: 'done' });
+  const aGhost = await actPost(hAdm, { op: 'progress', id: 'rm_ghost', status: 'in_progress' });
+  const aNothing = await actPost(hAdm, { op: 'progress', id: 'rm_north_food' });
+  const aBadStatus = await actPost(hAdm, { op: 'progress', id: 'rm_north_food', status: 'finished' });
+  const aBadOp = await actPost(hAdm, { op: 'purge', id: 'rm_north_food' });
+  check(
+    aVw.status === 403 && aExecSouth.status === 403 && aExecSave.status === 403 && aAdmSave.status === 403 && aAdmArchive.status === 403
+      && [401, 403].includes(aBeta.status) && [401, 403].includes(aAlphaOnBeta.status) && aEvil.status === 403
+      && aUnknown.status === 404 && aGhost.status === 404
+      && aNothing.status === 422 && code(aNothing) === 'nothing_to_save' && aBadStatus.status === 422 && code(aBadStatus) === 'invalid_status'
+      && aBadOp.status === 400 && count('client_actions') === 0 && count('client_action_events') === 0,
+    'Actions: a Viewer cannot write; an Executive cannot write a sibling entity\'s action; seats cannot add, edit or archive; cross-tenant 401/403 and cross-origin 403; unknown action 404; nothing is stored',
+    JSON.stringify({ vw: aVw.status, execS: aExecSouth.status, execSave: aExecSave.status, admSave: aAdmSave.status, admArch: aAdmArchive.status, beta: aBeta.status, evil: aEvil.status, unk: aUnknown.status, ghost: aGhost.status })
+  );
+
+  // -- A seat's status change: one row, one event, in the entity it belongs to
+  const aExec = await actPost(hExec, { op: 'progress', id: 'rm_north_food', status: 'in_progress', note: '  Supplier meeting booked.\r\nQuote due Friday.  ', expectedRev: '' });
+  const north1 = (aExec.json?.actions || []).find(a => a.id === 'rm_north_food');
+  const aStale = await actPost(hAdm, { op: 'progress', id: 'rm_north_food', status: 'done', expectedRev: '' });
+  const evAfterStale = count('client_action_events');
+  const aNote = await actPost(hAdm, { op: 'progress', id: 'rm_north_food', note: 'Second note, status unchanged.', expectedRev: north1?.rev });
+  const north2 = (aNote.json?.actions || []).find(a => a.id === 'rm_north_food');
+  const aGetExec = await actGet(hExec);
+  const aGetVw = await actGet(hVw);
+  const aGetOwner = await actGet(hOwner);
+  const ownNorth = (aGetOwner.json?.actions || []).find(a => a.id === 'rm_north_food');
+  check(
+    aExec.status === 200 && north1 && north1.status === 'in_progress' && Boolean(north1.rev) && north1.origin === 'roadmap' && north1.title === 'Renegotiate the main supplier'
+      && north1.events.length === 1 && north1.events[0].kind === 'status' && north1.events[0].fromStatus === 'not_started' && north1.events[0].toStatus === 'in_progress'
+      && north1.events[0].note === 'Supplier meeting booked.\nQuote due Friday.' && north1.events[0].actorName === 'Alpha North Exec' && north1.events[0].actorRole === 'Executive'
+      && !('actor' in north1.events[0])
+      && aStale.status === 409 && code(aStale) === 'action_conflict' && Array.isArray(aStale.json?.actions) && evAfterStale === 1
+      && aNote.status === 200 && north2.status === 'in_progress' && north2.events.length === 2 && north2.events[0].kind === 'note' && north2.events[0].fromStatus === ''
+      && (aGetExec.json?.actions || []).length === 1 && (aGetVw.json?.actions || []).length === 1 && (aGetVw.json.actions[0].events || []).length === 2
+      && ownNorth && ownNorth.events[1].actor === 'exec@alpha.test'
+      && count('client_actions') === 1 && count('client_action_events') === 2,
+    'Actions: a write-role seat changes status inside its entity (the roadmap action gets its row, one event per change, named by seat and role); a stale revision is refused 409 and writes no event; the actor email goes to the platform owner only',
+    JSON.stringify({ exec: aExec.status, stale: aStale.status, ev: count('client_action_events'), note: aNote.status })
+  );
+
+  // -- Owner: add, edit, archive behind the step-up
+  const newAct = { op: 'save', entityKey: 'alpha_south', title: 'Cut the generator hours', track: 'Power', ownerRole: 'Country Lead', dueDate: '2027-01-31', status: 'not_started', findingCode: 'f07',
+    metric: { kind: 'rate', fields: ['food_cost'], siteIds: ['tenant_alpha_s2'], baselinePeriod: '2026-09', baselineValue: null, targetKind: 'value', targetValue: 30 } };
+  const oNoStep = await actPost(hOwner, newAct);
+  stepUpOn();
+  const oBad = await Promise.all([
+    actPost(hOwner, { ...newAct, title: ' ' }),
+    actPost(hOwner, { ...newAct, entityKey: 'tenant_alpha_group' }),
+    actPost(hOwner, { ...newAct, dueDate: '2027-02-30' }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, fields: ['no_such_line'] } }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, fields: ['sales'] } }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, siteIds: ['tenant_alpha_s1'] } }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, baselinePeriod: 'last year' } }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, targetValue: true } }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, targetKind: 'relative_reduction_pct', targetValue: 140 } }),
+    actPost(hOwner, { ...newAct, findingCode: 'X1' }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, kind: 'amount', targetKind: 'rate_points', targetValue: 2 } }),
+    actPost(hOwner, { ...newAct, metric: { ...newAct.metric, targetKind: 'rate_points', targetValue: 140 } }),
+  ]);
+  const ptsOk = normalizeActionMetric({ kind: 'rate', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', targetKind: 'rate_points', targetValue: 1.7 }, advSeed, 'alpha_north');
+  const lineDocTwice = { ...advSeed, diagnosticConfig: [{ entity_key: 'alpha_north', action_line_parts: { store_ebitda: ['food_cost'] } }] };
+  const twice = normalizeActionMetric({ kind: 'rate', fields: ['store_ebitda', 'food_cost'], siteIds: [], baselinePeriod: '2026-09' }, lineDocTwice, 'alpha_north');
+  const sharedPart = normalizeActionMetric({ kind: 'rate', fields: ['store_ebitda', 'company_net_profit'], siteIds: [], baselinePeriod: '2026-09' },
+    { ...advSeed, diagnosticConfig: [{ entity_key: 'alpha_north', action_line_parts: { store_ebitda: ['food_cost'], company_net_profit: ['food_cost'] } }] }, 'alpha_north');
+  // (the same two lines with no common part are a valid metric)
+  const sharedPartFree = normalizeActionMetric({ kind: 'rate', fields: ['store_ebitda', 'company_net_profit'], siteIds: [], baselinePeriod: '2026-09' },
+    { ...advSeed, diagnosticConfig: [{ entity_key: 'alpha_north', action_line_parts: { store_ebitda: ['food_cost'] } }] }, 'alpha_north');
+  // A title cut inside a surrogate pair keeps neither half (the local server stores the same 159 characters)
+  const pairCut = validateActionSave({ entityKey: 'alpha_north', title: 'x'.repeat(159) + String.fromCodePoint(0x1F600), status: 'not_started', metric: { kind: 'none' } }, advSeed, null);
+  const pairKept = validateActionSave({ entityKey: 'alpha_north', title: 'x'.repeat(158) + String.fromCodePoint(0x1F600), status: 'not_started', metric: { kind: 'none' } }, advSeed, null);
+  const oAdd = await actPost(hOwner, newAct);
+  const addedId = oAdd.json?.id || '';
+  const added = (oAdd.json?.actions || []).find(a => a.id === addedId);
+  const oEdit = await actPost(hOwner, { ...newAct, id: addedId, entityKey: 'alpha_north', title: 'Cut the generator hours by a third', status: 'in_progress', note: 'Scope agreed.', expectedRev: added?.rev });
+  const edited = (oEdit.json?.actions || []).find(a => a.id === addedId);
+  const oSame = await actPost(hOwner, { ...newAct, id: addedId, title: 'Cut the generator hours by a third', status: 'in_progress', expectedRev: edited?.rev });
+  const execAfterAdd = await actGet(hExec);
+  const oArchive = await actPost(hOwner, { op: 'archive', id: addedId, expectedRev: edited?.rev });
+  const admAfterArchive = await actGet(hAdm);
+  const ownAfterArchive = await actGet(hOwner);
+  const seatOnArchived = await actPost(hAdm, { op: 'progress', id: addedId, status: 'done' });
+  const oRestore = await actPost(hOwner, { op: 'restore', id: addedId });
+  stepUpOff();
+  const oArchNoStep = await actPost(hOwner, { op: 'archive', id: addedId });
+  const oProgressNoStep = await actPost(hOwner, { op: 'progress', id: addedId, note: 'Owner note without a step-up.' });
+  const oStatusNoStep = await actPost(hOwner, { op: 'progress', id: 'rm_south_rent', status: 'done' });
+  stepUpOn();
+  const oProgress = await actPost(hOwner, { op: 'progress', id: addedId, note: 'Owner note behind the step-up.' });
+  stepUpOff();
+  const ownerEv = ((oProgress.json?.actions || []).find(a => a.id === addedId) || {}).events || [];
+  check(
+    oNoStep.status === 403 && oNoStep.json?.step_up_required === true
+      && oBad.map(r => code(r)).join(',') === 'title_required,invalid_entity,invalid_due_date,invalid_metric,invalid_metric,invalid_metric_store,invalid_baseline,invalid_target,invalid_target,invalid_finding,invalid_target,invalid_target'
+      && ptsOk.ok === true && ptsOk.value.targetKind === 'rate_points' && twice.ok === false && twice.code === 'invalid_metric'
+      && sharedPart.ok === false && sharedPart.code === 'invalid_metric' && sharedPartFree.ok === true
+      && pairCut.ok === true && pairCut.value.title === 'x'.repeat(159) && pairKept.ok === true && pairKept.value.title.length === 160 && pairKept.value.title.codePointAt(158) === 0x1F600
+      && oBad.every(r => r.status === 422)
+      && oAdd.status === 200 && /^ca_[0-9a-f]{16}$/.test(addedId) && added && added.origin === 'adviser' && added.entityKey === 'alpha_south' && added.findingCode === 'F07'
+      && added.events.length === 1 && added.events[0].kind === 'created' && added.events[0].actorRole === 'adviser' && added.events[0].actorName === ''
+      && oEdit.status === 200 && edited.entityKey === 'alpha_south' && edited.status === 'in_progress' && edited.events[0].kind === 'edited'
+      && edited.events[0].changes.join(',') === 'title,status' && edited.events[0].fromStatus === 'not_started' && edited.events[0].note === 'Scope agreed.'
+      && oSame.status === 422 && code(oSame) === 'nothing_to_save'
+      && !(execAfterAdd.json?.actions || []).some(a => a.id === addedId)
+      && oArchive.status === 200 && !(admAfterArchive.json?.actions || []).some(a => a.id === addedId)
+      && ((ownAfterArchive.json?.actions || []).find(a => a.id === addedId) || {}).archived === true
+      && seatOnArchived.status === 404 && oRestore.status === 200
+      && oArchNoStep.status === 403 && oArchNoStep.json?.step_up_required === true
+      && oProgressNoStep.status === 403 && oProgressNoStep.json?.step_up_required === true && oStatusNoStep.status === 403
+      && count('client_actions', "AND id = 'rm_south_rent'") === 0
+      && oProgress.status === 200 && ownerEv[0]?.kind === 'note' && ownerEv[0]?.actorRole === 'adviser',
+    'Actions: every change the owner makes (add, edit, archive, restore, a status or a note) needs a fresh step-up; an action never changes company; an archived action leaves every client seat; every change is one event',
+    JSON.stringify({ noStep: oNoStep.status, bad: oBad.map(r => code(r)), add: oAdd.status, edit: oEdit.status, same: oSame.status, arch: oArchive.status, seatArch: seatOnArchived.status })
+  );
+  const evRows = d1.db.prepare("SELECT action_id, kind FROM client_action_events WHERE tenant_slug = 'tenant_alpha' ORDER BY at, id").all();
+  check(
+    evRows.filter(e => e.action_id === addedId).map(e => e.kind).sort().join(',') === 'archived,created,edited,note,restored'
+      && evRows.filter(e => e.action_id === 'rm_north_food').length === 2 && count('client_actions') === 2,
+    'Actions: the event log holds exactly one row per applied change and none for a refused one',
+    evRows.map(e => `${e.action_id}:${e.kind}`).join(' ')
+  );
+
+  // -- Money is counted once only when every action on it shares one measurement: an action that would read the
+  //    same line another way is refused; the same measurement with another target is welcome
+  const northFood = { kind: 'rate', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', baselineValue: null, targetKind: 'monthly_saving', targetValue: 10 };
+  const mkNorth = (title, metric) => ({ op: 'save', entityKey: 'alpha_north', title, track: '', ownerRole: '', dueDate: '', status: 'not_started', findingCode: '', metric });
+  stepUpOn();
+  const ovStore = await actPost(hOwner, mkNorth('Store-level food', { ...northFood, siteIds: ['tenant_alpha_s1'] }));
+  const ovKind = await actPost(hOwner, mkNorth('Food as an amount', { ...northFood, kind: 'amount' }));
+  const ovBase = await actPost(hOwner, mkNorth('Food from another baseline', { ...northFood, baselinePeriod: '2026' }));
+  const ovTyped = await actPost(hOwner, mkNorth('Food from a stated baseline', { ...northFood, baselineValue: 40 }));
+  const ovSame = await actPost(hOwner, mkNorth('Food, same measurement', northFood));
+  const ovOtherLine = await actPost(hOwner, mkNorth('Margin work', { ...northFood, fields: ['store_ebitda'] }));
+  stepUpOff();
+  const liveNorth = [
+    { id: 'a', entityKey: 'e1', archived: false, metric: { kind: 'amount', fields: ['hq_total'], siteIds: [], baselinePeriod: '2026', baselineValue: null } },
+    { id: 'b', entityKey: 'e1', archived: true, metric: { kind: 'rate', fields: ['rent'], siteIds: [], baselinePeriod: '2026', baselineValue: null } },
+    { id: 'c', entityKey: 'e2', archived: false, metric: { kind: 'rate', fields: ['rent'], siteIds: [], baselinePeriod: '2025', baselineValue: null } },
+    { id: 'd', entityKey: 'e1', archived: false, metric: { kind: 'rate', fields: ['power'], siteIds: ['s1'], baselinePeriod: '2026', baselineValue: null } },
+  ];
+  const lineDoc = { diagnosticConfig: [{ entity_key: 'e1', action_line_parts: { hq_total: ['hq_staff'] } }] };
+  const cand = (metric, id = 'new') => ({ id, entityKey: 'e1', metric });
+  const unit = [
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'amount', fields: ['hq_staff'], siteIds: [], baselinePeriod: '2026', baselineValue: null }))?.id,
+    findMetricConflict({}, liveNorth, cand({ kind: 'amount', fields: ['hq_staff'], siteIds: [], baselinePeriod: '2026', baselineValue: null })),
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'rate', fields: ['rent'], siteIds: [], baselinePeriod: '2024', baselineValue: null })),
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'rate', fields: ['power'], siteIds: ['s2'], baselinePeriod: '2026', baselineValue: null })),
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'rate', fields: ['power'], siteIds: [], baselinePeriod: '2026', baselineValue: null }))?.id,
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'amount', fields: ['hq_total'], siteIds: [], baselinePeriod: '2026', baselineValue: null }, 'a')),
+    findMetricConflict(lineDoc, liveNorth, cand({ kind: 'none', fields: [], siteIds: [] })),
+  ];
+  check(
+    [ovStore, ovKind, ovBase, ovTyped].every(r => r.status === 422 && code(r) === 'metric_overlap' && r.json?.conflictId === 'rm_north_food')
+      && ovSame.status === 200 && ovOtherLine.status === 200
+      && JSON.stringify(unit) === JSON.stringify(['a', null, null, null, 'd', null, null]),
+    'Actions: an action that would measure a line another live action already measures in another way (other stores, kind or baseline) is refused 422 metric_overlap; the same measurement with its own target and another line are saved; a total and its part clash through the tenant line map; archived actions, other companies and other stores do not',
+    JSON.stringify({ refused: [ovStore, ovKind, ovBase, ovTyped].map(r => `${r.status}:${code(r)}`), same: ovSame.status, other: ovOtherLine.status, unit })
+  );
+
+  // -- A roadmap action a seat only updated keeps reading the seed; once the owner edits it, the row is its definition
+  const reseed = async (fn) => {
+    const doc = JSON.parse((await (await r2.get('clients/tenant_alpha/seed.json')).text()));
+    fn(doc.actionPlan.find(r => r.id === 'rm_north_food'));
+    await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(doc));
+  };
+  await reseed((r) => { r.title = 'Renegotiate the two main suppliers'; r.metric.target_value = 7; r.due_date = '2026-08-31'; });
+  const afterReseed = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_north_food') || {};
+  stepUpOn();
+  const ownEdit = await actPost(hOwner, { op: 'save', id: 'rm_north_food', title: 'Owner wording', track: 'Cost plan', ownerRole: 'Operations Lead', dueDate: '2026-09-30', status: 'in_progress', findingCode: 'F11',
+    metric: { kind: 'rate', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', baselineValue: null, targetKind: 'relative_reduction_pct', targetValue: 9 }, expectedRev: afterReseed.rev });
+  stepUpOff();
+  await reseed((r) => { r.title = 'Seed wording after the owner edit'; r.metric.target_value = 3; });
+  const afterOwnEdit = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_north_food') || {};
+  check(
+    afterReseed.title === 'Renegotiate the two main suppliers' && afterReseed.metric?.targetValue === 7 && afterReseed.dueDate === '2026-08-31'
+      && afterReseed.status === 'in_progress' && (afterReseed.events || []).length === 2
+      && ownEdit.status === 200 && afterOwnEdit.title === 'Owner wording' && afterOwnEdit.metric?.targetValue === 9 && afterOwnEdit.dueDate === '2026-09-30'
+      && afterOwnEdit.source?.expectedImpact === '-2% cost',
+    'Actions: a roadmap action a seat only updated keeps its title, date and target from the seed (a corrected seed reaches it, its status and history stay); once the owner saves it, the stored row is its definition',
+    JSON.stringify({ reseed: [afterReseed.title, afterReseed.metric?.targetValue, afterReseed.status], own: [ownEdit.status, afterOwnEdit.title, afterOwnEdit.metric?.targetValue] })
+  );
+
+  // -- An owner save that changes only the status or adds a note leaves the seed in charge; a roadmap action the
+  //    seed no longer carries leaves the client unless the owner took it over; each action keeps its newest 30 events
+  const reseedSouth = async (fn) => {
+    const doc = JSON.parse((await (await r2.get('clients/tenant_alpha/seed.json')).text()));
+    fn(doc);
+    await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(doc));
+  };
+  stepUpOn();
+  const southSave = await actPost(hOwner, { op: 'save', id: 'rm_south_rent', title: 'Reopen the lease talks', track: 'Rent', ownerRole: 'Country Lead', dueDate: '', status: 'done', findingCode: 'F10', metric: { kind: 'none' }, note: 'Lease signed.' });
+  stepUpOff();
+  await reseedSouth((doc) => { doc.actionPlan.find(r => r.id === 'rm_south_rent').title = 'Reopen the lease talks (corrected)'; });
+  const southAfter = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_south_rent') || {};
+  await reseedSouth((doc) => { doc.actionPlan = doc.actionPlan.filter(r => r.id !== 'rm_south_rent' && r.id !== 'rm_north_food'); });
+  const admGone = (await actGet(hAdm)).json?.actions || [];
+  const ownGone = (await actGet(hOwner)).json?.actions || [];
+  for (let i = 0; i < 31; i++) {
+    d1.db.prepare("INSERT INTO client_action_events (tenant_slug, id, action_id, entity_key, kind, note, at) VALUES ('tenant_alpha', ?, 'rm_north_food', 'alpha_north', 'note', ?, ?)")
+      .run(`ev_bulk${String(i).padStart(2, '0')}`, `bulk ${String(i).padStart(2, '0')}`, `2031-01-${String(i + 1).padStart(2, '0')}T00:00:00.000Z`);
+  }
+  const southEditedBefore = d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().edited;
+  // A status change on an action served archived only because the seed dropped it never stores the archive:
+  // when a later seed carries the action again, it is back for the client with that status
+  const droppedPlanRow = { id: 'rm_south_rent', entity_key: 'alpha_south', origin: 'roadmap', title: 'Reopen the lease talks (again)', track: 'Rent', owner_role: 'Country Lead',
+    due_date: '', due_text: 'Ongoing', status: 'in_progress', finding_code: 'F10', metric: { kind: 'none' }, source: {} };
+  stepUpOn();
+  const goneProgress = await actPost(hOwner, { op: 'progress', id: 'rm_south_rent', status: 'stalled' });
+  stepUpOff();
+  const goneArchivedStored = d1.db.prepare("SELECT archived FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().archived;
+  await reseedSouth((doc) => { doc.actionPlan.push(droppedPlanRow); });
+  const backAgain = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_south_rent') || {};
+  await reseedSouth((doc) => { doc.actionPlan = doc.actionPlan.filter(r => r.id !== 'rm_south_rent'); });
+  // Restoring the dropped action makes it the owner's own: it comes back for the client, with one event
+  const evBeforeRestore = count('client_action_events', "AND action_id = 'rm_south_rent'");
+  stepUpOn();
+  // An owner save would bring the dropped action back as his own: it is checked for a clash like any live action
+  // (the owner's added action of this company already measures the line as a rate)
+  const goneSaveClash = await actPost(hOwner, { op: 'save', id: 'rm_south_rent', title: 'Reopen the lease talks', track: 'Rent', ownerRole: 'Country Lead', dueDate: '', status: 'stalled', findingCode: 'F10',
+    metric: { kind: 'amount', fields: ['food_cost'], siteIds: [], baselinePeriod: '2026-09', baselineValue: null, targetKind: 'none', targetValue: null } });
+  const goneEditedAfterClash = d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_south_rent'").get().edited;
+  const goneRestore = await actPost(hOwner, { op: 'restore', id: 'rm_south_rent' });
+  const goneRestoreAgain = await actPost(hOwner, { op: 'restore', id: 'rm_south_rent' });
+  stepUpOff();
+  const admRestored = ((await actGet(hAdm)).json?.actions || []).find(a => a.id === 'rm_south_rent') || {};
+  const evAfterRestore = count('client_action_events', "AND action_id = 'rm_south_rent'");
+  // A failing read of the stored actions is an error, never a list rebuilt from the seed alone
+  const realPrepare = d1.prepare.bind(d1);
+  d1.prepare = (sql) => { if (/FROM client_actions WHERE tenant_slug = \?1 ORDER BY/.test(sql)) throw new Error('D1 down'); return realPrepare(sql); };
+  let readFail = null;
+  try { readFail = await actGet(hAdm); } catch (e) { readFail = { status: 500, thrown: true }; }
+  let snapFail = null;
+  try { snapFail = await snap(hAdm); } catch (e) { snapFail = { status: 500 }; }
+  d1.prepare = realPrepare;
+  const ownBulk = (await actGet(hOwner)).json?.actions || [];
+  const northBulk = ownBulk.find(a => a.id === 'rm_north_food') || { events: [] };
+  const addedBulk = ownBulk.find(a => a.id === addedId) || { events: [] };
+  check(
+    southSave.status === 200 && southAfter.title === 'Reopen the lease talks (corrected)' && southAfter.status === 'done' && (southAfter.events || [])[0]?.note === 'Lease signed.'
+      && southEditedBefore === 0
+      && d1.db.prepare("SELECT edited FROM client_actions WHERE tenant_slug = 'tenant_alpha' AND id = 'rm_north_food'").get().edited === 1
+      && !admGone.some(a => a.id === 'rm_south_rent') && (ownGone.find(a => a.id === 'rm_south_rent') || {}).archived === true
+      && admGone.some(a => a.id === 'rm_north_food') && (ownGone.find(a => a.id === 'rm_north_food') || {}).archived === false
+      && northBulk.events.length === 30 && northBulk.events[0].note === 'bulk 30' && northBulk.events[29].note === 'bulk 01'
+      && addedBulk.events.length >= 5
+      && goneProgress.status === 200 && goneArchivedStored === 0 && backAgain.archived === false && backAgain.status === 'stalled' && backAgain.title === 'Reopen the lease talks (again)'
+      && goneSaveClash.status === 422 && code(goneSaveClash) === 'metric_overlap' && goneSaveClash.json?.conflictId === addedId && goneEditedAfterClash === 0
+      && goneRestore.status === 200 && goneRestoreAgain.status === 200 && admRestored.archived === false && admRestored.title === 'Reopen the lease talks'
+      && admRestored.status === 'stalled' && evAfterRestore === evBeforeRestore + 1
+      && readFail.status >= 500 && !(readFail.json && readFail.json.actions)
+      && snapFail.status === 200 && snapFail.json?.actions === null && snapFail.json?.actionsUnavailable === true && Boolean(snapFail.json?.snapshot?.stores),
+    'Actions: an owner save that only moves the status or adds a note leaves the seed in charge; a roadmap action dropped from the seed leaves every client seat until the owner restores it (it is then his own, one event), and an owner save that would bring it back measuring a line another way is refused; each action returns its own newest 30 events; a failed read of the stored actions is an error on the actions route and an "unavailable" flag on the snapshot (the rest of the portal still loads), never the seed alone',
+    JSON.stringify({ save: southSave.status, title: southAfter.title, clash: [goneSaveClash.status, code(goneSaveClash), goneEditedAfterClash], gone: [admGone.map(a => a.id), ownGone.filter(a => a.archived).map(a => a.id)], bulk: [northBulk.events.length, northBulk.events[0]?.note], added: addedBulk.events.length })
+  );
+
+  // -- Owner step-up inside the portal: only an Authenticator code that verifies writes a receipt
+  const suShort = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: '12' }, headers: hOwner });
+  const suWrong = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: '000000' }, headers: hOwner });
+  const receipt = d1.db.prepare("SELECT 1 AS ok FROM edge_kv_store WHERE doc_key = 'stepup_ok:sess-u1'").get();
+  check(
+    suShort.status === 400 && suWrong.status !== 200 && suWrong.json?.ok === false && !('user' in (suWrong.json || {})) && !receipt,
+    'Advisory step-up: the owner verifies with an Authenticator code; a wrong code writes no receipt and the reply never carries the owner seat record',
+    JSON.stringify({ short: suShort.status, wrong: suWrong.status })
+  );
+
+  // A real Authenticator: enrolled through the Command Center API, then verified from inside the portal
+  stepUpOn();
+  const totpApi = (body) => callApi('auth/totp', { method: 'POST', body, headers: hOwner });
+  const enrBegin = await totpApi({ action: 'enroll_begin' });
+  const secret = enrBegin.json?.secret || '';
+  const stepNow = () => Math.floor(Date.now() / 30000);
+  const enrConfirm = await totpApi({ action: 'enroll_confirm', code: await computeTotpAtStep(secret, stepNow()) });
+  stepUpOff();
+  const pubBefore = await notesPost(hOwner, { op: 'publish', kind: 'finding', entityKey: 'alpha_south', targetKey: 'F10', body: 'Behind a real code.', lang: 'en' });
+  const goodCode = await computeTotpAtStep(secret, stepNow() + 1);
+  const suGood = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: goodCode }, headers: hOwner });
+  const receiptRow = d1.db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'stepup_ok:sess-u1'").get();
+  const receiptDoc = receiptRow ? JSON.parse(receiptRow.payload_json) : {};
+  const pubAfter = await notesPost(hOwner, { op: 'publish', kind: 'finding', entityKey: 'alpha_south', targetKey: 'F10', body: 'Behind a real code.', lang: 'en' });
+  stepUpOff();
+  const suReplay = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: goodCode }, headers: hOwner });
+  const receiptAfterReplay = d1.db.prepare("SELECT 1 AS ok FROM edge_kv_store WHERE doc_key = 'stepup_ok:sess-u1'").get();
+  const suSeat = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: goodCode }, headers: hAdm });
+  check(
+    enrBegin.status === 200 && Boolean(secret) && enrConfirm.status === 200
+      && pubBefore.status === 403 && pubBefore.json?.step_up_required === true
+      && suGood.status === 200 && suGood.json?.ok === true && Number(suGood.json?.stepUpExpiresAtMs) > Date.now()
+      && JSON.stringify(Object.keys(suGood.json).sort()) === JSON.stringify(['ok', 'stepUpExpiresAtMs'])
+      && receiptDoc.userId === 'u1' && pubAfter.status === 200
+      && suReplay.status === 401 && suReplay.json?.ok === false && !('user' in (suReplay.json || {})) && !receiptAfterReplay
+      && suSeat.status !== 200 && !d1.db.prepare("SELECT 1 AS ok FROM edge_kv_store WHERE doc_key = 'stepup_ok:sess-u1'").get(),
+    'Advisory step-up: a valid Authenticator code of the owner writes the receipt of the owner session (reply carries the outcome only) and the publish then goes through; the same code replayed is refused and writes none; a seat cannot use the owner path',
+    JSON.stringify({ begin: enrBegin.status, confirm: enrConfirm.status, before: pubBefore.status, good: suGood.status, keys: Object.keys(suGood.json || {}), after: pubAfter.status, replay: suReplay.status, seat: suSeat.status })
+  );
+
+  const advSrc = fs.readFileSync(path.join(ROOT, 'functions', '_lib', 'client_portal.js'), 'utf8');
+  const iAccess = advSrc.indexOf('const access = await extractAndVerifyClientAccess(request, env, tenantSlug, ownerSession, ctx);\n  if (!access.ok) {');
+  check(
+    iAccess > 0 && advSrc.indexOf("action === 'advisory/notes'") > iAccess && advSrc.indexOf("action === 'actions'") > iAccess
+      && /if \(access\.mode !== 'platform_owner'\) \{\s*return jsonResponse\(\{ ok: false, error: 'Adviser commentary is written by the platform owner only\.' \}, 403\);/.test(advSrc)
+      && /await env\.DB\.batch\(\[\s*env\.DB\.prepare\(\s*`INSERT INTO client_actions/.test(advSrc),
+    'Advisory routes sit behind the client access check; commentary writes are owner-only; an action change and its event are one batch'
+  );
+}
 
 console.log(`\nverify_client_portal_edge: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -85,7 +85,7 @@ try:
     ok("kiosk_totp is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp" in schema_cols and "kiosk_totp" in RUNTIME)
     ok("kiosk_totp_audit is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp_audit" in schema_cols and "kiosk_totp_audit" in RUNTIME)
     ok("statutory_filing_seals is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "statutory_filing_seals" in schema_cols and "statutory_filing_seals" in RUNTIME)
-    client_tables = ("client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments", "client_payment_events", "client_retainer_schedules", "billing_bridge_tickets", "client_workbooks", "client_user_totp", "client_user_passkeys", "client_auth_challenges", "client_aggregator_mappings", "client_aggregator_statements", "client_aggregator_claims")
+    client_tables = ("client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments", "client_payment_events", "client_retainer_schedules", "billing_bridge_tickets", "client_workbooks", "client_user_totp", "client_user_passkeys", "client_auth_challenges", "client_aggregator_mappings", "client_aggregator_statements", "client_aggregator_claims", "client_advisory_notes", "client_actions", "client_action_events")
     for ct in client_tables:
         ok(f"{ct} is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", ct in schema_cols and ct in RUNTIME)
     ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey, totp, statutory seal & client portal tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit", "statutory_filing_seals", *client_tables} <= set(rdo.EDGE_OWNED))
@@ -121,6 +121,9 @@ try:
     conn.execute("CREATE TABLE client_aggregator_mappings (tenant_slug TEXT NOT NULL, entity_key TEXT NOT NULL DEFAULT '*', mapping_key TEXT NOT NULL, platform_name TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant_slug, entity_key, mapping_key))")
     conn.execute("CREATE TABLE client_aggregator_statements (id TEXT NOT NULL, tenant_slug TEXT NOT NULL, entity_key TEXT NOT NULL, period TEXT NOT NULL, platform_key TEXT NOT NULL, PRIMARY KEY (tenant_slug, id))")
     conn.execute("CREATE TABLE client_aggregator_claims (tenant_slug TEXT NOT NULL, statement_id TEXT NOT NULL, entity_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open_claim', settled_amount REAL NOT NULL DEFAULT 0, credit_note_ref TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant_slug, statement_id))")
+    conn.execute("CREATE TABLE client_advisory_notes (tenant_slug TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'letter', entity_key TEXT NOT NULL DEFAULT '*', body TEXT NOT NULL DEFAULT '', published_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant_slug, id))")
+    conn.execute("CREATE TABLE client_actions (tenant_slug TEXT NOT NULL, id TEXT NOT NULL, entity_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'not_started', PRIMARY KEY (tenant_slug, id))")
+    conn.execute("CREATE TABLE client_action_events (tenant_slug TEXT NOT NULL, id TEXT NOT NULL, action_id TEXT NOT NULL, entity_key TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant_slug, id))")
     conn.execute("INSERT INTO customers VALUES ('c-local-1', 'Acme')")
     conn.execute("INSERT INTO push_subscriptions VALUES ('ps-local-1', 'https://fcm.googleapis.com/fcm/send/local-test', 'u-test')")
     conn.execute("INSERT INTO override_requests VALUES ('ovr-1-deadbeef', 'pending', 'u-test')")
@@ -149,6 +152,9 @@ try:
     conn.execute("INSERT INTO client_aggregator_mappings VALUES ('tenant_alpha', '*', 'agg_a', 'Aggregator A')")
     conn.execute("INSERT INTO client_aggregator_statements VALUES ('alpha_north::2026-09::agg_a', 'tenant_alpha', 'alpha_north', '2026-09', 'agg_a')")
     conn.execute("INSERT INTO client_aggregator_claims VALUES ('tenant_alpha', 'alpha_north::2026-09::agg_a', 'alpha_north', 'credit_note_received', 12.5, 'CN-LOCAL-1')")
+    conn.execute("INSERT INTO client_advisory_notes VALUES ('tenant_alpha', 'L.all.2026-09', 'letter', '*', 'Local draft letter', '')")
+    conn.execute("INSERT INTO client_actions VALUES ('tenant_alpha', 'ca_local1', 'alpha_north', 'in_progress')")
+    conn.execute("INSERT INTO client_action_events VALUES ('tenant_alpha', 'ev_local1', 'ca_local1', 'alpha_north', 'status')")
     conn.commit()
     conn.close()
 
@@ -173,6 +179,9 @@ try:
     prev[eds.encode_row_key("client_aggregator_mappings", ("tenant_alpha", "*", "agg_a"))] = "0" * 64
     prev[eds.encode_row_key("client_aggregator_statements", ("tenant_alpha", "alpha_north::2026-09::agg_a"))] = "0" * 64
     prev[eds.encode_row_key("client_aggregator_claims", ("tenant_alpha", "alpha_north::2026-09::agg_a"))] = "0" * 64
+    prev[eds.encode_row_key("client_advisory_notes", ("tenant_alpha", "L.all.2026-08"))] = "0" * 64
+    prev[eds.encode_row_key("client_actions", ("tenant_alpha", "ca_live1"))] = "0" * 64
+    prev[eds.encode_row_key("client_action_events", ("tenant_alpha", "ev_live1"))] = "0" * 64
     man.write_text(json.dumps({"row_hashes": prev}), encoding="utf-8")
     files_d, meta_d = eds.export_all(delta=True, offline=False, manifest_path=man, db_path=dbp,
                                      out_dir=tmp / "delta", include_snapshot=False)
