@@ -121,13 +121,172 @@ class Stmt {
 }
 class D1 {
   constructor() { this.db = new DatabaseSync(':memory:'); }
-  prepare(sql) { return new Stmt(this.db, sql); }
+  prepare(sql) {
+    if (this.beforeDecision && /UPDATE user_totp_challenges SET .*approved_by_device/i.test(sql)) {
+      const mutate = this.beforeDecision;
+      this.beforeDecision = null;
+      mutate();
+    }
+    return new Stmt(this.db, sql);
+  }
   async batch(stmts) {
     this.db.exec('BEGIN');
     try { const out = stmts.map(s => s.runSync()); this.db.exec('COMMIT'); return out; }
     catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
   exec(sql) { this.db.exec(sql); }
+}
+
+function signedDecision({ challengeId, matchNumber }, secret, deviceId, decision, choice = decision === 'approve' ? matchNumber : '') {
+  const ts = Date.now();
+  const sig = nodeHmacHex(secret, `bhf-push-resp-v1|isabi|${challengeId}|${decision}|${choice}|${deviceId}|${ts}`);
+  return { action: 'push_respond', challengeId, decision, choice, deviceId, ts, sig };
+}
+
+// Isolate the decision boundary from push delivery and start quotas. Both adapters
+// exercise the real HTTP handlers with an enrolled synthetic owner and fresh rows.
+async function checkPushRecovery(label, db, secret, post, me, ownerToken, edge) {
+  function seed(purpose = 'login', userId = 'u1', dummy = 0) {
+    const challengeId = crypto.randomUUID();
+    const claimSecret = crypto.randomBytes(32).toString('hex');
+    db.prepare(`INSERT INTO user_totp_challenges
+      (challenge_id, user_id, purpose, match_number, claim_hash, created_at_ms, expires_at_ms, is_dummy)
+      VALUES (?, ?, ?, '42', ?, ?, ?, ?)`)
+      .run(challengeId, userId, purpose, crypto.createHash('sha256').update(claimSecret).digest('hex'), Date.now(), Date.now() + 60000, dummy);
+    return { challengeId, claimSecret, matchNumber: '42' };
+  }
+  const respond = (ch, decision, choice) => post(signedDecision(ch, secret, 'test_phone', decision, choice));
+  const poll = ({ challengeId, claimSecret }) => post({ action: 'push_poll', challengeId, claimSecret }, { 'Sec-Fetch-Site': 'same-origin' });
+  const sessions = () => db.prepare("SELECT count(*) AS n FROM auth_sessions WHERE user_id = 'u1'").get().n;
+  const before = sessions();
+  const cookies = h => h.getSetCookie?.() ?? h['set-cookie'] ?? [];
+  const cancel = ({ challengeId, claimSecret }, headers) => post({ action: 'push_cancel', challengeId, claimSecret }, headers);
+  const generic = r => r.status === 200 && r.json.ok === true && Object.keys(r.json).length === 1 && !cookies(r.headers).length;
+  const state = ch => db.prepare('SELECT status, is_dummy FROM user_totp_challenges WHERE challenge_id = ?').get(ch.challengeId);
+  const owner = { 'X-ISABI-Session': ownerToken };
+  const step = seed('step_up');
+  const other = seed('step_up', 'u10');
+  const excluded = [seed('seat_unlock'), seed('kiosk_bootstrap')];
+  check(`${label} cancel enforces claim secret, stored purpose and step-up owner`,
+    (await cancel({ ...step, claimSecret: '0'.repeat(64) }, owner)).status === 401 &&
+    (await cancel(step)).status === 401 && (await cancel(other, owner)).status === 401 &&
+    (await Promise.all(excluded.map(ch => cancel(ch, owner)))).every(r => r.status >= 400 && r.status < 500) &&
+    [step, other, ...excluded].every(ch => state(ch).status === 'pending' && !state(ch).is_dummy) &&
+    generic(await cancel(step, owner)) && state(step).status === 'denied' && state(step).is_dummy === 1);
+
+  for (const kind of ['pending', 'approved', 'dummy']) {
+    const target = kind === 'dummy' ? seed('login', '~d:test', 1) : seed();
+    if (kind === 'approved') assert.equal((await respond(target, 'approve')).json.status, 'approved');
+    const first = await cancel(target);
+    const repeat = await cancel(target);
+    const lateApproval = await respond(target, 'approve');
+    const after = await poll(target);
+    check(`${label} cancel ${kind} is opaque, repeatable and blocks approval and claim`,
+      generic(first) && generic(repeat) && state(target).status === 'denied' && state(target).is_dummy === 1 &&
+      lateApproval.status === 404 && !lateApproval.json.status && after.json.status === 'pending' &&
+      !after.json.token && !cookies(after.headers).length && sessions() === before);
+    db.prepare('UPDATE user_totp_challenges SET expires_at_ms = 1 WHERE challenge_id = ?').run(target.challengeId);
+    check(`${label} cancelled ${kind} still expires`, (await poll(target)).json.status === 'expired');
+  }
+  const denied = seed();
+  const badSig = await post({ ...signedDecision(denied, secret, 'test_phone', 'deny'), sig: '0'.repeat(64) });
+  const deny = await respond(denied, 'deny');
+  const again = await respond(denied, 'deny');
+  const late = await respond(denied, 'approve');
+  check(`${label} invalid signature gives no decision, deny wins once and blocks late approval`,
+    badSig.status === 401 && !badSig.json.status && deny.status === 200 && deny.json.ok && deny.json.status === 'denied' &&
+    [again, late].every(r => r.status === 409 && r.json.ok === false && r.json.status === 'denied') &&
+    (await poll(denied)).json.status === 'denied');
+
+  for (const decision of ['approve', 'deny']) {
+    const ch = seed();
+    const expire = () => db.prepare('UPDATE user_totp_challenges SET expires_at_ms = 1 WHERE challenge_id = ?').run(ch.challengeId);
+    if (edge) edge.beforeDecision = expire;
+    else expire();
+    const result = await respond(ch, decision);
+    check(`${label} expired ${decision} returns 410 without a decision`,
+      result.status === 410 && result.json.status === 'expired' && result.json.ok === false &&
+      (await poll(ch)).json.status === 'expired');
+  }
+  if (edge) {
+    for (const [decision, choice, winner] of [['approve', '42', 'denied'], ['deny', '', 'approved'], ['approve', '13', 'approved']]) {
+      const ch = seed();
+      edge.beforeDecision = () => db.prepare("UPDATE user_totp_challenges SET status = ?, approved_by_device = 'other_phone' WHERE challenge_id = ?")
+        .run(winner, ch.challengeId);
+      const lost = await respond(ch, decision, choice);
+      check(`Edge racing ${decision} (${choice || 'no number'}) reports the winner and adds no strike`,
+        lost.status === 409 && lost.json.ok === false && lost.json.status === winner &&
+        !db.prepare("SELECT 1 FROM edge_kv_store WHERE doc_key = 'rl:totp_sub:u1'").get());
+    }
+    const retired = seed();
+    edge.beforeDecision = () => db.prepare('UPDATE user_totp_challenges SET is_dummy = 1 WHERE challenge_id = ?').run(retired.challengeId);
+    const hidden = await respond(retired, 'deny');
+    check('Edge retired mid-decision stays hidden and polls pending',
+      hidden.status === 404 && !hidden.json.status && (await poll(retired)).json.status === 'pending');
+  }
+
+  // Simulate a write that affects no rows while the challenge is still live.
+  const ch = seed();
+  db.exec(`CREATE TRIGGER skip_decision BEFORE UPDATE OF approved_by_device ON user_totp_challenges
+           BEGIN SELECT RAISE(IGNORE); END`);
+  try {
+    const uncertain = await respond(ch, 'approve', '13');
+    check(`${label} unconfirmed wrong choice stays pending without a denial or strike`,
+      uncertain.status === 503 && uncertain.json.ok === false && !uncertain.json.status &&
+      (await poll(ch)).json.status === 'pending' &&
+      !db.prepare("SELECT 1 FROM edge_kv_store WHERE doc_key = 'rl:totp_sub:u1'").get());
+  } finally { db.exec('DROP TRIGGER skip_decision'); }
+  const approved = await respond(ch, 'approve');
+  const duplicate = await respond(ch, 'approve');
+  const opposite = await respond(ch, 'deny');
+  check(`${label} approval wins once and duplicate or opposing decisions cannot issue a session`,
+    approved.status === 200 && approved.json.ok && approved.json.status === 'approved' &&
+    [duplicate, opposite].every(r => r.status === 409 && r.json.ok === false && r.json.status === 'approved') &&
+    sessions() === before);
+
+  // Browser applied Set-Cookie but lost the final body. Recover solely via /auth/me.
+  const { headers } = await poll(ch);
+  const cookie = cookies(headers).map(value => value.split(';')[0]).join('; ');
+  check(`${label} cancel after claim is opaque and leaves the claim intact`,
+    generic(await cancel(ch)) && state(ch).status === 'claimed' && !state(ch).is_dummy);
+  const retry = await poll(ch);
+  const phoneRetry = await respond(ch, 'approve');
+  const recovered = await me(cookie);
+  const missing = await me('');
+  check(`${label} lost final reply rechecks the issued cookie, no session without it`,
+    recovered.status === 200 && recovered.json.authenticated === true && recovered.json.user?.id === 'u1' &&
+    !missing.json.authenticated && !missing.json.user);
+  check(`${label} lost final reply remains claimed on phone and browser without replay`,
+    [retry, phoneRetry].every(r => r.status === 409 && r.json.ok === false && r.json.status === 'claimed' &&
+      !r.json.token && !r.json.session_id && !r.json.user && !cookies(r.headers).length) && sessions() === before + 1);
+}
+
+async function checkWrongNumbers(label, post, email, secret, first) {
+  const results = [];
+  for (let i = 0; i < 6; i++) {
+    const start = i === 0 && first ? first : await post({ action: 'push_start', purpose: 'login', email });
+    if (start.status !== 200) break;
+    const { challengeId, claimSecret } = start.json;
+    const wrong = signedDecision(start.json, secret, 'decoy_phone', 'approve', start.json.matchNumber === '10' ? '11' : '10');
+    const result = await post(wrong);
+    const state = await post({ action: 'push_poll', challengeId, claimSecret });
+    results.push({ http: result.status, status: result.json.status, ok: result.json.ok, poll: state.json.status, locked: result.json.rate_limited });
+    if (i === 0) {
+      const retry = await post(wrong);
+      check(`${label} repeated wrong number reports existing denial`, retry.status === 409 && retry.json.status === 'denied');
+    }
+  }
+  check(`${label} only committed wrong choices report denied, including the fifth strike`,
+    results.length === 6 && results.slice(0, 5).every((r, i) =>
+      r.http === (i === 4 ? 429 : 401) && r.ok === false && r.status === 'denied' && r.poll === 'denied') &&
+    results[4].locked && results[5].http === 429 && results[5].locked && !results[5].status && results[5].poll === 'pending', results);
+}
+
+function checkStartClocks(label, started, real, dummy) {
+  const received = Date.now();
+  check(`${label} real and dummy starts include server time for countdown`,
+    [real.json, dummy.json].every(({ serverNowMs, expiresAt }) =>
+      Number.isSafeInteger(serverNowMs) && started <= serverNowMs && serverNowMs <= received && serverNowMs < expiresAt));
 }
 
 async function runPartAEdge() {
@@ -446,7 +605,7 @@ async function runPartAEdge() {
       mockPushCount += 1;
       return new Response(null, { status: mockPushStatus });
     }
-    return origFetchA(url, init);
+    throw new Error('Unexpected outbound fetch in synthetic push test');
   };
   try {
   const testVapidA = makeTestVapidConfig();
@@ -517,11 +676,13 @@ async function runPartAEdge() {
   );
 
   // Same cooldown and open-request cap on a dummy subject as on a real seat (no enumeration oracle).
+  const clockStart = Date.now();
   const coolDummyA = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.96' } });
   const coolDummyB = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.96' } });
   const coolRealA = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'entry@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.97' } });
   const coolRealB = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'entry@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.97' } });
   const coolOtherDummy = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost2@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.96' } });
+  checkStartClocks('Edge', clockStart, coolRealA, coolDummyA);
   check('Edge login push_start: a second start within 3 s answers 200 with the same fields for an unknown email and a real seat (no per-seat 429)',
     coolDummyA.status === 200 && coolDummyB.status === 200 && coolRealA.status === 200 && coolRealB.status === 200 &&
     keysOf(coolDummyB.json) === keysOf(coolRealB.json) && coolOtherDummy.status === 200,
@@ -750,6 +911,12 @@ async function runPartAEdge() {
   check('Edge u1 step_up push approval returns verify_only & writes step-up receipt',
     pollU1Su.status === 200 && pollU1Su.json.step_up === true && pollU1Su.json.verify_only === true
   );
+  const replaySu = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU1Su.json.challengeId, claimSecret: startU1Su.json.claimSecret }, headers: { 'X-ISABI-Session': pollU1Ok.json.token } });
+  check('Edge lost step-up reply cannot repeat verification',
+    replaySu.status === 409 && replaySu.json.status === 'claimed' && !replaySu.json.verify_only && !replaySu.json.step_up);
+  await checkPushRecovery('Edge', d1.db, secU1,
+    (body, headers) => api('auth/totp', { body, headers }),
+    Cookie => api('auth/me', { method: 'GET', headers: { Cookie } }), pollU1Ok.json.token, d1);
 
   // A start inside the 3 s cooldown is quiet: real challenge (listed in the Bell), no second push.
   d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending' AND user_id = 'u1'").run();
@@ -799,14 +966,8 @@ async function runPartAEdge() {
   const u10PushPruned = !d1.db.prepare('SELECT 1 FROM user_totp_push WHERE user_id = ?').get('u10');
   mockPushStatus = 201;
   check('Edge push_start auto-prunes 410 Gone push endpoint & records encrypted push delivery', mockPushCount >= 3 && u10PushPruned);
-  const tsW10 = Date.now();
-  const badDecoyRes = await api('auth/totp', {
-    body: {
-      action: 'push_respond', challengeId: startU10Decoy.json.challengeId, decision: 'approve', choice: '00',
-      deviceId: 'dev_u10_phone', ts: tsW10, sig: nodeHmacHex(secU10, `bhf-push-resp-v1|isabi|${startU10Decoy.json.challengeId}|approve|00|dev_u10_phone|${tsW10}`)
-    }
-  });
-  check('Edge wrong number choice rejected (401) & marks denied', badDecoyRes.status === 401);
+  await checkWrongNumbers('Edge', body => api('auth/totp', { body, headers: { 'CF-Connecting-IP': '198.51.100.94' } }),
+    'entry@isabi.test', secU10, startU10Decoy);
 
   await api('auth/login', { body: { email: 'owner@isabi.test', pin: '4321', method: 'PIN', step_up: true, verify_only: true }, headers: { 'X-ISABI-Session': freshOwnerTok } });
   const revokeOk = await api('auth/totp', { body: { action: 'revoke', user_id: 'u10' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
@@ -1121,7 +1282,20 @@ async function runPartBLocalServer() {
   db.close();
 
   const pyExe = process.env.PYTHON || 'C:\\Users\\hbdei\\.local\\python312\\python.exe';
-  const srv = spawn(fs.existsSync(pyExe) ? pyExe : 'python', ['server.py', String(port)], {
+  // Keep even synthetic FCM endpoints offline and listen on loopback only.
+  const localServer = `
+import contextlib, os, sys, types, urllib.request
+sys.path.insert(0, os.getcwd())
+import server
+def fake_push(req, **kwargs):
+    if not req.full_url.startswith('https://fcm.googleapis.com/fcm/send/test-dev-'):
+        raise RuntimeError('Unexpected outbound request')
+    return contextlib.nullcontext(types.SimpleNamespace(status=201))
+urllib.request.urlopen = fake_push
+server.ensure_auth_schema()
+server.create_http_server('127.0.0.1', int(sys.argv[1])).serve_forever()
+`;
+  const srv = spawn(fs.existsSync(pyExe) ? pyExe : 'python', ['-B', '-c', localServer, String(port)], {
     cwd: APP_ROOT,
     env: Object.assign({}, process.env, { MFG_DB_PATH: dbPath }),
     stdio: 'ignore',
@@ -1259,10 +1433,12 @@ async function runPartBLocalServer() {
       respNoPushLoc.status === 200 && pollNoPushLoc.status === 200 && pollNoPushLoc.json.status === 'approved' && Boolean(pollNoPushLoc.json.token),
       { start: stNoPushLoc.status, row: rowNoPushLoc, resp: respNoPushLoc.status, poll: pollNoPushLoc.json }
     );
+    const clockStart = Date.now();
     const coolDLocA = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'ghost@isabi.local' }, originHdr);
     const coolDLocB = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'ghost@isabi.local' }, originHdr);
     const coolRLocA = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr);
     const coolRLocB = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr);
+    checkStartClocks('local', clockStart, coolRLocA, coolDLocA);
     const dRowLoc = locChRow(coolDLocA.json && coolDLocA.json.challengeId);
     const keysOfLoc = j => Object.keys(j || {}).sort().join(',');
     check('local login push_start: a second start within 3 s answers 200 alike for an unknown email and a real seat; dummy keyed to a ~d: subject',
@@ -1346,6 +1522,13 @@ async function runPartBLocalServer() {
       respLoc.status === 200 && pollLoc.status === 200 && pollLoc.json.status === 'approved' && Boolean(pollLoc.json.token)
     );
 
+    const recoveryDb = new DatabaseSync(dbPath);
+    try {
+      await checkPushRecovery('local', recoveryDb, bU1.json.secret,
+        (body, headers) => httpReq(`${base}/api/auth/totp`, 'POST', body, { ...originHdr, ...headers }),
+        Cookie => httpReq(`${base}/api/auth/me`, 'GET', null, { Cookie }), pollLoc.json.token);
+    } finally { recoveryDb.close(); }
+
     const subLoc3 = makeTestPushKeys();
     const tsLR3 = Date.now();
     const nLR3 = 'loc_reg3_' + crypto.randomBytes(8).toString('hex');
@@ -1380,29 +1563,10 @@ async function runPartBLocalServer() {
       action: 'push_register', accountEmail: 'entry@isabi.local', deviceId: 'loc_dev_10', enabled: true, subscription: locSub10,
       ts: tsL10, nonce: nL10, sig: nodeHmacHex(bU10.json.secret, `bhf-push-reg-v1|isabi|entry@isabi.local|loc_dev_10|${tsL10}|${nL10}|${locSub10.endpoint}`)
     }, originHdr);
-    let locPush401 = false;
-    let locPush429 = false;
-    for (let k = 0; k < 6; k += 1) {
-      const tsTmpR = Date.now();
-      const nTmpR = `loc_r10_${k}_` + crypto.randomBytes(6).toString('hex');
-      await httpReq(`${base}/api/auth/totp`, 'POST', {
-        action: 'push_register', accountEmail: 'entry@isabi.local', deviceId: 'loc_dev_10', enabled: true, subscription: locSub10,
-        ts: tsTmpR, nonce: nTmpR, sig: nodeHmacHex(bU10.json.secret, `bhf-push-reg-v1|isabi|entry@isabi.local|loc_dev_10|${tsTmpR}|${nTmpR}|${locSub10.endpoint}`)
-      }, originHdr);
-      const sTmp = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr);
-      if (sTmp.status === 429) { locPush429 = true; break; }
-      const tsTmp = Date.now();
-      const badChoice = sTmp.json.matchNumber === '10' ? '11' : '10';
-      const rTmp = await httpReq(`${base}/api/auth/totp`, 'POST', {
-        action: 'push_respond', challengeId: sTmp.json.challengeId, decision: 'approve', choice: badChoice,
-        deviceId: 'loc_dev_10', ts: tsTmp, sig: nodeHmacHex(bU10.json.secret, `bhf-push-resp-v1|isabi|${sTmp.json.challengeId}|approve|${badChoice}|loc_dev_10|${tsTmp}`)
-      }, originHdr);
-      if (rTmp.status === 401) locPush401 = true;
-      if (rTmp.status === 429) { locPush429 = true; break; }
-    }
-    check('local push_respond wrong decoy rejects 401 & 5 strikes trigger 429', locPush401 && locPush429);
+    await checkWrongNumbers('local', body => httpReq(`${base}/api/auth/totp`, 'POST', body, originHdr),
+      'entry@isabi.local', bU10.json.secret);
 
-    // local server.py Push Device Health 1:1 parity checks (register fresh devices after earlier live-FCM auto-prune)
+    // local server.py Push Device Health 1:1 parity checks
     const subLocH1 = makeTestPushKeys();
     const tsLH1 = Date.now();
     const nLH1 = 'loc_h1_' + crypto.randomBytes(6).toString('hex');
@@ -1487,7 +1651,7 @@ async function runPartBLocalServer() {
       const locCdDb = new DatabaseSync(dbPath);
       const cdRow = locCdDb.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'rl:totp_push_test:u1'").get();
       try { locCdStoredMs = Number(JSON.parse(cdRow?.payload_json || '{}').lastMs || 0); } catch (_) {}
-      // Outbound dummy FCM call can take >= 3s on slow/offline networks; refresh lastMs after verifying server.py wrote it
+      // Refresh the cooldown on slow test hosts after verifying server.py wrote it.
       if (locCdStoredMs > 0 && Date.now() - locCdStoredMs >= 2000) {
         const freshNow = Date.now();
         locCdDb.prepare("UPDATE edge_kv_store SET payload_json = ? WHERE doc_key = 'rl:totp_push_test:u1'")
@@ -1496,7 +1660,7 @@ async function runPartBLocalServer() {
       locCdDb.close();
     }
     const locPtCd = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
-    // Re-register loc_dev_1 (idempotent upsert whether dummy FCM returned 404 pruned=1 or timed out pruned=0) so push_clear deletes 1 row
+    // Re-register loc_dev_1 so push_clear deletes one row after an idempotent upsert.
     const subLocH1b = makeTestPushKeys();
     const tsLH1b = Date.now();
     const nLH1b = 'loc_h1b_' + crypto.randomBytes(6).toString('hex');
