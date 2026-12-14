@@ -1559,6 +1559,7 @@ const BASELINE_REFERENCE_KEYS = [
   'operatingStats',
   'diagnosticConfig',
   'sourceCoverage',
+  'interimReviews',
   'actionPlan',
 ];
 
@@ -2442,6 +2443,8 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     ok: true,
     tenantSlug,
     access: publicAccessInfo(access),
+    reviewDate: isClientWorkspaceAdmin(access) && access.allowedEntities?.includes('*')
+      ? (loaded.baseDoc?.reviewFiles?.report?.date || '') : '',
     snapshot: outDoc,
     presets,
     pinOverrides,
@@ -4038,6 +4041,28 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
     return jsonResponse({ ok: false, error: access.error || 'Authentication required.' }, access.status || 401);
   }
 
+  // Combined financial attachments must never pass through public static assets or a country-scoped seat.
+  if (request.method === 'GET' && (action === 'review/report' || action === 'review/register')) {
+    if (!isClientWorkspaceAdmin(access) || !access.allowedEntities?.includes('*')) {
+      return jsonResponse({ ok: false, error: 'Workspace administrator required.' }, 403);
+    }
+    const baseline = await loadTenantBaselineSeed(env, tenantSlug);
+    const entry = baseline?.doc?.reviewFiles?.[action.split('/')[1]];
+    const missing = () => jsonResponse({ ok: false, error: 'Review file unavailable.' }, 404);
+    if (!env.BUCKET || !entry || !/^\d{4}-\d{2}-\d{2}$/.test(entry.date)
+        || !/^[a-f0-9]{64}$/.test(entry.sha) || !/^[a-z0-9_-]+\.(html|xlsx)$/i.test(entry.name)) return missing();
+    const file = await env.BUCKET.get(`clients/${tenantSlug}/reviews/${entry.date}/${entry.sha}/${entry.name}`);
+    if (!file || file.size > 5 * 1024 * 1024) return missing();
+    const bytes = await file.arrayBuffer();
+    if (await sha256BytesHex(new Uint8Array(bytes)) !== entry.sha) return missing();
+    return new Response(bytes, { headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${entry.name}"`,
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-store'
+    } });
+  }
   if (action === 'snapshot' && request.method === 'GET') {
     return handleClientSnapshotGet(request, env, tenantSlug, access);
   }

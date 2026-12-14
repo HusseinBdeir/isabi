@@ -116,6 +116,7 @@ class MemoryR2 {
       key,
       etag: item.etag,
       httpEtag: item.etag,
+      async arrayBuffer() { return new TextEncoder().encode(item.body).buffer; },
       async text() { return item.body; },
       async json() { return JSON.parse(item.body); },
     };
@@ -2271,6 +2272,26 @@ alphaBaseDoc.diagnosticConfig = refRows({ sentinel_thresholds: { staff_cost_pct:
 alphaBaseDoc.sourceCoverage = refRows({ doc_key: 'pnl_2026', status: 'loaded', tie_out: { status: 'tied', notes: [] } });
 alphaBaseDoc.auditedStatements = refRows({ fiscal_year: 2025 });
 await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(alphaBaseDoc));
+const reviewData = '<html>private example</html>';
+const fileHash = createHash('sha256').update(reviewData).digest('hex');
+const testReviewKey = 'clients/tenant_alpha/reviews/2026-10-01/' + fileHash + '/test.html';
+await r2.put(testReviewKey, reviewData);
+alphaBaseDoc.reviewFiles = {report:{name:'test.html',sha:fileHash,date:'2026-10-01'}};
+alphaBaseDoc.interimReviews = refRows({ cash: 123 });
+await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(alphaBaseDoc));
+const testReview = headers => callApi('client/tenant_alpha/review/report', {headers});
+const fileResult = await testReview(dAdmHdr);
+check(fileResult.status === 200 && fileResult.text === reviewData
+  && fileResult.headers.get('Content-Disposition')?.startsWith('attachment;')
+  && fileResult.headers.get('Cache-Control')?.includes('no-store')
+  && fileResult.headers.get('Content-Type') === 'application/octet-stream',
+  'Review download requires admin and is a private attachment', String(fileResult.status));
+check((await testReview(dExecHdr)).status === 403 && (await testReview({})).status === 401
+  && [401, 403].includes((await testReview({ Cookie: `${dBetaCk.name}=${dBetaCk.value}` })).status),
+  'Scoped, anonymous and other tenant seats cannot fetch combined files');
+await r2.put(testReviewKey, 'different');
+check((await testReview(dAdmHdr)).status === 404, 'Wrong attachment hash is rejected');
+await r2.put(testReviewKey, reviewData);
 const staleOverlay = buildSyntheticSeed('tenant_alpha', 'alpha_north', 'alpha_south', 'ALP', 'BET');
 staleOverlay.monthlyStorePnl[0].sales = 4321;
 d1.db.prepare('DELETE FROM client_workbooks WHERE tenant_slug = ?').run('tenant_alpha');
@@ -2287,6 +2308,10 @@ check(
     && (overlayAdm.json?.snapshot?.monthlyStorePnl || []).some(r => r.sales === 4321)
     && (overlayAdm.json?.snapshot?.diagnosticConfig || []).length === 2
     && (overlayAdm.json?.snapshot?.sourceCoverage || []).length === 2
+    && overlayAdm.json?.reviewDate === '2026-10-01' && !overlayExec.json?.reviewDate
+    && overlayAdm.json?.snapshot?.interimReviews?.length === 2
+    && overlayExec.json?.snapshot?.interimReviews?.length === 1
+    && overlayExec.json.snapshot.interimReviews[0].entity_key === 'alpha_north'
     && (overlayAdm.json?.snapshot?.auditedStatements || []).length === 2
     && (overlayExec.json?.snapshot?.diagnosticConfig || []).length === 1
     && (overlayExec.json?.snapshot?.diagnosticConfig || [])[0]?.entity_key === 'alpha_north'
