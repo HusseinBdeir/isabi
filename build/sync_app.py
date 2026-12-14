@@ -488,6 +488,12 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_bazooka_phase9.mjs", "node"),  # Client Financial Position: hand-fixture ratios, statements foot in every currency, F20, sentinel #10, A4 print, scoped seat, EN/AR/FR
     ("isabi-app", "build/verify_bazooka_phase10.mjs", "node"),  # Client advisory layer: draft/publish, action tracker money rule vs hand fixture, seat writes and step-up on server.py, MMR, EN/AR/FR
     ("isabi-app", "build/verify_bazooka_phase11.mjs", "node"),  # Client navigation order, one-row 390 px dock (EN/AR/FR), menu, first paint before the detail request, memoised findings, view budgets
+    ("isabi-app", "build/verify_bazooka_cash_dates.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_workflow_ux.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_store_path.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_action_path.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_cash_entry.mjs", "node"),
+    ("isabi-app", "build/verify_client_review_privacy.py", "python"),
     ("isabi-app", "build/verify_billing_phase4.mjs", "node"),  # Owner Billing Studio & Client Portal Billing E2E, Smart Rail defaults, net fees, retainers, Stale-View WhatsApp, RBAC, AR RTL & FR
     ("isabi-app", "build/verify_double_tap_guards.mjs", "node"), # global touch-action zoom guard, pre-await save locks, and 450 ms two-tap Void arming dwell
     ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"), # Phase 1 Hospitality Unified #hsp_menu Studio, Modifier Groups, Omega Importer & pos_catalog_sync
