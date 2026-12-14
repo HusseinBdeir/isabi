@@ -2376,26 +2376,41 @@ console.log('Phase 6: guest QR menu fields, table token security, wristbands on 
   const fsync = ops => call({ op: 'pos_floor_sync', resort: 'LAUNA', ops }, { key: KEY_TILL_ONLY });
   let f = await fsync([{ opId: 'p6-b1', type: 'band_issue', tableId: bid, bandKey: bkey, label: 'Maya', limitUsd: 80, code: 'WB-A1B2' }]);
   const band = () => (f.json.tables || {})[bid] || {};
+  const reasons = () => (f.json.refused || []).map(r => r.opId + ':' + r.reason).join(',');
   ok('a band is issued as an open tab (fallback path)', f.status === 200 && band().band && band().band.status === 'active' && band().band.limitUsd === 80
     && band().status === 'occupied' && JSON.stringify(band().band.keys) === JSON.stringify([bkey]), band());
   f = await fsync([{ opId: 'p6-b2', type: 'band_issue', tableId: 'WB-000000000000', bandKey: bkey },
     { opId: 'p6-b3', type: 'upsert_line', tableId: 'WB-0123456789AB', line: { lineId: 'ln-ghost', sku: 'X', qty: 1, price: 1 } }]);
   ok('NEGATIVE: a band id that is not its key\'s, and items for a band never issued, are refused',
+    reasons() === 'p6-b2:bad-band,p6-b3:band-not-issued' &&
     !(f.json.tables || {})['WB-000000000000'] && !(f.json.tables || {})['WB-0123456789AB'] && !(f.json.appliedOpIds || []).includes('p6-b3'), f.json.appliedOpIds);
   f = await fsync([{ opId: 'p6-b4', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-1', sku: 'LAU-P6-SPRITZ', name: 'Pool Spritz', qty: 2, price: 12, outlet: 'Pool Bar' } }]);
   ok('items charged to the band keep the outlet they were rung at', (band().lines || []).find(l => l.lineId === 'ln-p6-1')?.outlet === 'Pool Bar', band().lines);
   f = await fsync([{ opId: 'p6-b5', type: 'band_block', tableId: bid, blocked: true, actorName: 'Sup' },
     { opId: 'p6-b6', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-2', sku: 'LAU-P6-SPRITZ', qty: 1, price: 12 } }]);
-  ok('NEGATIVE: a blocked band takes no new items', band().band.status === 'blocked' && !(band().lines || []).some(l => l.lineId === 'ln-p6-2'), band());
+  ok('a blocked charge alone is refused in the live room format, with no extra payload',
+    band().band.status === 'blocked' && !(band().lines || []).some(l => l.lineId === 'ln-p6-2')
+    && JSON.stringify(f.json.refused) === JSON.stringify([{ opId: 'p6-b6', type: 'upsert_line', tableId: bid, reqId: '', reason: 'band-blocked' }]), f.json.refused);
   f = await fsync([{ opId: 'p6-b5b', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-1', sku: 'LAU-P6-SPRITZ', name: 'Pool Spritz', qty: 1, price: 12, rev: 2, outlet: 'Pool Bar' } },
     { opId: 'p6-b5c', type: 'upsert_line', tableId: bid, line: { lineId: 'ln-p6-1', sku: 'LAU-P6-SPRITZ', name: 'Pool Spritz', qty: 3, price: 12, rev: 3 } }]);
   ok('a blocked band\'s existing line may still be reduced, never raised', (band().lines || []).find(l => l.lineId === 'ln-p6-1')?.qty === 1
-    && (f.json.appliedOpIds || []).includes('p6-b5b') && !(f.json.appliedOpIds || []).includes('p6-b5c'), band().lines);
+    && (f.json.appliedOpIds || []).includes('p6-b5b') && !(f.json.appliedOpIds || []).includes('p6-b5c')
+    && reasons() === 'p6-b5c:band-blocked', f.json.refused);
+  f = await fsync([{ opId: 'p6-in-use', type: 'band_issue', tableId: bid, bandKey: bkey },
+    { opId: 'p6-clash', type: 'band_issue', tableId: 'WB-000000000001', bandKeys: ['0000000000012345', bkey] }]);
+  ok('reissue and serial collisions give distinct notices', reasons() === 'p6-in-use:band-in-use,p6-clash:serial-on-open-band', f.json.refused);
   f = await fsync([{ opId: 'p6-b7', type: 'close_table', tableId: bid, saleId: 'sale-p6-band' }, { opId: 'p6-b8', type: 'guest_ack', reqId: 'gr-x', status: 'accepted' }]);
   ok('settling a band in full closes it; a guest request answer is taken (and changes nothing here)',
     band().band.status === 'closed' && !(band().lines || []).length && (f.json.appliedOpIds || []).includes('p6-b8'), { band: band(), applied: f.json.appliedOpIds });
   // A settled band leaves the room two hours later (the next op that changes something prunes it).
   const roomDoc = () => JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'pos_floor_room:launa'")[0].payload_json);
+  f = await fsync([{ opId: 'p6-b4', type: 'upsert_line', tableId: bid },
+    { opId: 'p6-late', type: 'upsert_line', tableId: bid, line: { lineId: 'late', qty: 1, price: 1 } },
+    { opId: 'p6-update', type: 'band_update', tableId: bid, label: 'Late' }]);
+  ok('settled band refuses new charges and updates, never a replay of an applied charge',
+    reasons() === 'p6-late:band-settled,p6-update:band-not-open' && !(band().lines || []).length && f.json.appliedOpIds.includes('p6-b4'), f.json.refused);
+  f = await fsync([]);
+  ok('refusals belong only to the sending request', f.json.refused?.length === 0 && !('refused' in roomDoc()) && !('refused' in f.json.state), f.json.refused);
   const aged = roomDoc();
   aged.tables[bid].band.closedAt = new Date(Date.now() - 3 * 3600000).toISOString();
   d1.db.prepare("UPDATE edge_kv_store SET payload_json = ? WHERE doc_key = 'pos_floor_room:launa'").run(JSON.stringify(aged));

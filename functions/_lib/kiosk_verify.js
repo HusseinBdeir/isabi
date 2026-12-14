@@ -1428,6 +1428,8 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
   let seq = Math.max(0, Math.floor(Number(doc.seq || 0) || 0));
   const touchedIds = new Set();
   const appliedOpIds = [];
+  // Match the live room's per-request refusals. Never save them in the shared room.
+  const refused = [];
 
   const ensureTbl = id => {
     if (!tables[id] || typeof tables[id] !== 'object') {
@@ -1487,22 +1489,24 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
       continue;
     }
     const tid = String(op.tableId || op.toTableId || '').trim();
-    if (!['transfer_table', 'merge_table', 'merge_tables'].includes(type) && (!tid || !SAFE_ID_RE.test(tid))) continue;
+    const refuseBand = reason => refused.push({
+      opId, type, tableId: asciiPosText(tid, 48), reqId: asciiPosText(op.reqId || '', 48), reason,
+    });
 
     // Phase 6: wristbands, same rules as the room server (pos cloudflare/resort_room.js).
     if (type === 'band_issue' || type === 'band_update' || type === 'band_block') {
       const bandId = tid.toUpperCase();
-      if (!POS_BAND_ID_RE.test(bandId)) continue;
+      if (!POS_BAND_ID_RE.test(bandId)) { refuseBand('bad-band'); continue; }
       const cur = tables[bandId] && typeof tables[bandId] === 'object' ? tables[bandId] : null;
       const by = asciiPosText(op.actorName || actorName, 60);
       if (type === 'band_issue') {
         const keys = Array.from(new Set((Array.isArray(op.bandKeys) ? op.bandKeys : [op.bandKey])
           .map(k => String(k === null || k === undefined ? '' : k).trim().toLowerCase()).filter(k => POS_BAND_KEY_RE.test(k)))).slice(0, 3);
-        if (!keys.length || bandId !== 'WB-' + keys[0].slice(0, 12).toUpperCase()) continue;
-        if (cur && (cur.lines || []).some(l => l && !l.voided && Number(l.qty || 0) > 0)) continue;
+        if (!keys.length || bandId !== 'WB-' + keys[0].slice(0, 12).toUpperCase()) { refuseBand('bad-band'); continue; }
+        if (cur && (cur.lines || []).some(l => l && !l.voided && Number(l.qty || 0) > 0)) { refuseBand('band-in-use'); continue; }
         const clash = Object.entries(tables).some(([id, t]) => id !== bandId && t && t.band && t.band.status !== 'closed'
           && Array.isArray(t.band.keys) && t.band.keys.some(k => keys.includes(k)));
-        if (clash) continue;
+        if (clash) { refuseBand('serial-on-open-band'); continue; }
         const code = asciiPosText(op.code || '', 16) || ('WB-' + keys[0].slice(0, 4).toUpperCase());
         const t = Object.assign(emptyRoomTableState(bandId, nowIso), {
           status: 'occupied',
@@ -1524,7 +1528,7 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
         tables[bandId] = t;
         pushAudit('band', `Issued ${code}`, by);
       } else {
-        if (!cur || !cur.band || cur.band.status === 'closed') continue;
+        if (!cur || !cur.band || cur.band.status === 'closed') { refuseBand('band-not-open'); continue; }
         if (type === 'band_update') {
           if (op.label !== undefined) cur.band.label = asciiPosText(op.label, 40);
           if (op.limitUsd !== undefined && op.limitUsd !== null && op.limitUsd !== '') {
@@ -1553,14 +1557,18 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
       appliedOpIds.push(opId);
       continue;
     }
+    if (!['transfer_table', 'merge_table', 'merge_tables'].includes(type) && (!tid || !SAFE_ID_RE.test(tid))) continue;
     // A wristband id only names an issued band; new items go on an active band only.
     {
       const bandTid = /^WB-/i.test(tid) ? tid : ((type === 'transfer_table' || type === 'merge_table' || type === 'merge_tables') && /^WB-/i.test(String(op.toTableId || op.tableId || '')) ? String(op.toTableId || op.tableId || '').trim() : '');
       if (bandTid) {
         const bt = tables[bandTid];
-        if (!bt || !bt.band) continue;
+        if (!bt || !bt.band) { refuseBand('band-not-issued'); continue; }
         if (bt.band.status !== 'active' && ['open_table', 'upsert_lines', 'upsert_line', 'add_line', 'fire_course', 'transfer_table', 'merge_table', 'merge_tables'].includes(type)
-          && !posBandReductionOk(bt, type, op)) continue;
+          && !posBandReductionOk(bt, type, op)) {
+          refuseBand(bt.band.status === 'blocked' ? 'band-blocked' : 'band-settled');
+          continue;
+        }
       }
     }
 
@@ -1853,6 +1861,7 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
     appliedIds: appliedList,
     recentAudit: audit,
     appliedOpIds,
+    refused,
     touchedTables: Array.from(touchedIds).map(id => tables[id]).filter(Boolean),
   };
 }
@@ -1903,6 +1912,7 @@ async function handlePosFloorSync(env, body, siteKey, nowIso, auth, session) {
       tables: outMeta.tables,
     },
     appliedOpIds: outMeta.appliedOpIds,
+    refused: outMeta.refused || [],
     recentAudit: outMeta.recentAudit,
   });
 }
