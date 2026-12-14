@@ -2272,27 +2272,79 @@ alphaBaseDoc.diagnosticConfig = refRows({ sentinel_thresholds: { staff_cost_pct:
 alphaBaseDoc.sourceCoverage = refRows({ doc_key: 'pnl_2026', status: 'loaded', tie_out: { status: 'tied', notes: [] } });
 alphaBaseDoc.auditedStatements = refRows({ fiscal_year: 2025 });
 await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(alphaBaseDoc));
-const reviewData = '<html>private example</html>';
-const fileHash = createHash('sha256').update(reviewData).digest('hex');
-const testReviewKey = 'clients/tenant_alpha/reviews/2026-10-01/' + fileHash + '/test.html';
-await r2.put(testReviewKey, reviewData);
-alphaBaseDoc.reviewFiles = {report:{name:'test.html',sha:fileHash,date:'2026-10-01'}};
+const reviewDate = '2026-10-01';
+const reviewFixtures = { report: ['test.html', '<html>private example</html>'], register: ['test.xlsx', 'PK-synthetic-register'] };
+alphaBaseDoc.reviewFiles = {};
+alphaBaseDoc.reviewDate = 'unexpected-embedded-date';
 alphaBaseDoc.interimReviews = refRows({ cash: 123 });
+for (const [kind, [name, data]] of Object.entries(reviewFixtures)) {
+  const sha = createHash('sha256').update(data).digest('hex');
+  alphaBaseDoc.reviewFiles[kind] = { name, sha, date: reviewDate };
+  await r2.put(`clients/tenant_alpha/reviews/${reviewDate}/${sha}/${name}`, data);
+}
 await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(alphaBaseDoc));
-const testReview = headers => callApi('client/tenant_alpha/review/report', {headers});
-const fileResult = await testReview(dAdmHdr);
-check(fileResult.status === 200 && fileResult.text === reviewData
-  && fileResult.headers.get('Content-Disposition')?.startsWith('attachment;')
-  && fileResult.headers.get('Cache-Control')?.includes('no-store')
-  && fileResult.headers.get('Content-Type') === 'application/octet-stream',
-  'Review download requires admin and is a private attachment', String(fileResult.status));
-check((await testReview(dExecHdr)).status === 403 && (await testReview({})).status === 401
-  && [401, 403].includes((await testReview({ Cookie: `${dBetaCk.name}=${dBetaCk.value}` })).status),
-  'Scoped, anonymous and other tenant seats cannot fetch combined files');
-await r2.put(testReviewKey, 'different');
-check((await testReview(dAdmHdr)).status === 404, 'Wrong attachment hash is rejected');
-await r2.put(testReviewKey, reviewData);
+await r2.put('clients/tenant_alpha/detail.json', JSON.stringify({
+  ...alphaDetailDoc, reviewFiles: alphaBaseDoc.reviewFiles, reviewDate
+}));
+const cleanReviewDoc = doc => doc && !('reviewFiles' in doc) && !('reviewDate' in doc);
+const setReviewRole = d1.db.prepare("UPDATE client_users SET role = ?, allowed_entities = ? WHERE id = 'cu_a_dexec'");
+for (const [role, entities] of [['Admin', 'alpha_north'], ['Viewer', '*'], ['Executive', 'alpha_north']]) {
+  setReviewRole.run(role, entities);
+  const snapshot = await callApi('client/tenant_alpha/snapshot', { headers: dExecHdr });
+  const detail = await callApi('client/tenant_alpha/snapshot/detail', { headers: dExecHdr });
+  check(snapshot.json?.reviewDate === '' && cleanReviewDoc(snapshot.json?.snapshot) && cleanReviewDoc(detail.json?.detail)
+    && snapshot.json.snapshot.interimReviews.length === (entities === '*' ? 2 : 1),
+    `${role} ${entities} receives scoped data without review metadata`);
+  for (const kind of Object.keys(reviewFixtures)) {
+    const denied = await callApi('client/tenant_alpha/review/' + kind, { headers: dExecHdr });
+    check(denied.status === 403 && denied.headers.get('Cache-Control')?.includes('no-store'),
+      `${role} ${entities} cannot download ${kind}`);
+  }
+}
+const reviewPreview = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST', headers: { ...dAdmHdr, Origin: 'https://isabisystems.com' },
+  body: { fileName: 'alpha_oct.xlsx', xlsxBase64: fullOctWorkbookB64, dryRun: true },
+});
+check(cleanReviewDoc(reviewPreview.json?.previewSnapshot), 'Workbook preview omits private review coordinates', String(reviewPreview.status));
+for (const [kind, [name, data]] of Object.entries(reviewFixtures)) {
+  const testReview = headers => callApi('client/tenant_alpha/review/' + kind, { headers });
+  const result = await testReview(dAdmHdr);
+  check(result.status === 200 && result.text === data
+    && result.headers.get('Content-Disposition') === `attachment; filename="${name}"`
+    && result.headers.get('Cache-Control') === 'private, no-store'
+    && result.headers.get('Content-Type') === 'application/octet-stream'
+    && result.headers.get('Content-Security-Policy') === "default-src 'none'; sandbox"
+    && result.headers.get('X-Content-Type-Options') === 'nosniff'
+    && result.headers.get('Cross-Origin-Resource-Policy') === 'same-origin'
+    && result.headers.get('X-Robots-Tag') === 'noindex, nofollow'
+    && result.headers.get('X-Frame-Options') === 'DENY'
+    && result.headers.get('Referrer-Policy') === 'no-referrer',
+    `Admin receives verified private ${kind}`, String(result.status));
+  const anon = await testReview({});
+  check(anon.status === 401 && anon.headers.get('Cache-Control')?.includes('no-store')
+    && [401, 403].includes((await testReview({ Cookie: `${dBetaCk.name}=${dBetaCk.value}` })).status),
+    `Anonymous and other tenant seats cannot fetch ${kind}`);
+  const entry = alphaBaseDoc.reviewFiles[kind];
+  const original = entry.sha;
+  await r2.delete(`clients/tenant_alpha/reviews/${reviewDate}/${original}/${name}`);
+  const missing = await testReview(dAdmHdr);
+  check(missing.status === 404 && missing.headers.get('Cache-Control')?.includes('no-store'),
+    `${kind} fails closed when missing`);
+  for (const [label, invalid] of [['wrong digest', 'different'], ['oversized', 'z'.repeat(5 * 1024 * 1024 + 1)]]) {
+    if (label === 'oversized') entry.sha = createHash('sha256').update(invalid).digest('hex');
+    await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(alphaBaseDoc));
+    await r2.put(`clients/tenant_alpha/reviews/${reviewDate}/${entry.sha}/${name}`, invalid);
+    const refused = await testReview(dAdmHdr);
+    check(refused.status === 404 && refused.headers.get('Cache-Control')?.includes('no-store'),
+      `${kind} rejects ${label}`);
+  }
+  entry.sha = original;
+  await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(alphaBaseDoc));
+  await r2.put(`clients/tenant_alpha/reviews/${reviewDate}/${original}/${name}`, data);
+}
 const staleOverlay = buildSyntheticSeed('tenant_alpha', 'alpha_north', 'alpha_south', 'ALP', 'BET');
+staleOverlay.reviewFiles = { report: { date: '2099-01-01' } };
+staleOverlay.reviewDate = '2099-01-01';
 staleOverlay.monthlyStorePnl[0].sales = 4321;
 d1.db.prepare('DELETE FROM client_workbooks WHERE tenant_slug = ?').run('tenant_alpha');
 d1.db.prepare(
@@ -2308,6 +2360,8 @@ check(
     && (overlayAdm.json?.snapshot?.monthlyStorePnl || []).some(r => r.sales === 4321)
     && (overlayAdm.json?.snapshot?.diagnosticConfig || []).length === 2
     && (overlayAdm.json?.snapshot?.sourceCoverage || []).length === 2
+    && cleanReviewDoc(overlayAdm.json?.snapshot) && cleanReviewDoc(overlayExec.json?.snapshot)
+    && cleanReviewDoc(overlayDetail.json?.detail)
     && overlayAdm.json?.reviewDate === '2026-10-01' && !overlayExec.json?.reviewDate
     && overlayAdm.json?.snapshot?.interimReviews?.length === 2
     && overlayExec.json?.snapshot?.interimReviews?.length === 1
