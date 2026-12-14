@@ -2000,7 +2000,7 @@ export async function handleTotpApi(request, env, session, body, url) {
            (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms)
            VALUES (?1, ?2, 'login', ?3, ?4, ?5, ?6, 'pending', 1, '', ?7, ?8)`
         ).bind(challengeId, throttleSubject, matchNumber, JSON.stringify(choices), claimHash, selfOrigin, expiresAt, nowMs).run();
-        return replyJson({ ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices: 1 });
+        return replyJson({ ok: true, challengeId, claimSecret, matchNumber, expiresAt, serverNowMs: Date.now(), pushedDevices: 1 });
       }
     } else {
       const subLock = await checkTotpLocks(env.DB, [`rl:totp_sub:${String(row.id)}`, `rl:totp_stepup:${String(row.id)}`], nowMs);
@@ -2067,6 +2067,7 @@ export async function handleTotpApi(request, env, session, body, url) {
       claimSecret,
       matchNumber,
       expiresAt,
+      serverNowMs: Date.now(),
       pushedDevices: purpose === 'login' ? 1 : pushedDevices
     });
   }
@@ -2161,40 +2162,50 @@ export async function handleTotpApi(request, env, session, body, url) {
     if (!(await constantTimeEqual(sig, expected))) {
       return replyJson({ ok: false, error: 'Unauthorized device signature.' }, 401);
     }
-    if (Number(cRow.expires_at_ms || 0) <= nowMs) {
-      return replyJson({ ok: false, status: 'expired', error: 'Approval request expired.' }, 410);
-    }
-    if (cRow.status !== 'pending') {
-      return replyJson({ ok: false, status: String(cRow.status), error: 'Approval request already completed.' }, 409);
-    }
+    const decisionConflict = current => {
+      if (!current || Number(current.is_dummy) !== 0 || current.user_id !== cRow.user_id) {
+        return replyJson({ ok: false, error: 'Approval request not found.' }, 404);
+      }
+      if (current.status !== 'pending') {
+        return replyJson({ ok: false, status: current.status, error: 'Approval request already completed.' }, 409);
+      }
+      if (Number(current.expires_at_ms || 0) <= Date.now() || current.expired) {
+        return replyJson({ ok: false, status: 'expired', error: 'Approval request expired.' }, 410);
+      }
+      return null;
+    };
+    const conflict = decisionConflict(cRow);
+    if (conflict) return conflict;
     const subLockKey = `rl:totp_sub:${String(row.id)}`;
     const lockSt = await checkTotpLocks(env.DB, [subLockKey], nowMs);
     if (lockSt.locked) {
       return replyJson({ ok: false, rate_limited: true, retry_after_sec: lockSt.retryAfterSec, error: 'Locked due to wrong attempts.' }, 429);
     }
-    if (decision === 'deny') {
-      await env.DB.prepare(
-        "UPDATE user_totp_challenges SET status = 'denied', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending'"
-      ).bind(deviceId, challengeId).run();
-      return replyJson({ ok: true, status: 'denied' });
+    const wrongNumber = decision === 'approve' && !(await constantTimeEqual(choice, String(cRow.match_number || '')));
+    const status = decision === 'deny' || wrongNumber ? 'denied' : 'approved';
+    // Check expiry on the database clock at mutation time, including time spent queued.
+    // Only the winning decision may acknowledge success or affect the attempt counter.
+    const dbNowMs = "ROUND((julianday('now') - 2440587.5) * 86400000)";
+    const upd = await env.DB.prepare(
+      `UPDATE user_totp_challenges SET status = ?1, approved_by_device = ?2
+       WHERE challenge_id = ?3 AND user_id = ?4 AND status = 'pending' AND is_dummy = 0
+         AND expires_at_ms > ${dbNowMs}`
+    ).bind(status, deviceId, challengeId, cRow.user_id).run();
+    if (upd?.meta?.changes !== 1) {
+      const current = await env.DB.prepare(
+        `SELECT user_id, is_dummy, status, expires_at_ms, expires_at_ms <= ${dbNowMs} AS expired
+         FROM user_totp_challenges WHERE challenge_id = ?1`
+      ).bind(challengeId).first();
+      return decisionConflict(current) || replyJson({ ok: false, error: 'Could not confirm approval response.' }, 503);
     }
-    const matched = await constantTimeEqual(choice, String(cRow.match_number || ''));
-    if (!matched) {
-      await env.DB.prepare(
-        "UPDATE user_totp_challenges SET status = 'denied', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending'"
-      ).bind(deviceId, challengeId).run();
+    if (decision === 'deny') return replyJson({ ok: true, status });
+    if (wrongNumber) {
       const lState = await bumpTotpLockCounter(env.DB, subLockKey, nowMs, new Date(nowMs).toISOString());
       if (Number(lState.lockedUntilMs || 0) > nowMs) {
         const w = Math.max(1, Math.ceil((Number(lState.lockedUntilMs) - nowMs) / 1000));
-        return replyJson({ ok: false, rate_limited: true, retry_after_sec: w, error: 'Too many wrong attempts.' }, 429);
+        return replyJson({ ok: false, status, rate_limited: true, retry_after_sec: w, error: 'Too many wrong attempts.' }, 429);
       }
-      return replyJson({ ok: false, error: 'Wrong number selected, approval denied.' }, 401);
-    }
-    const upd = await env.DB.prepare(
-      "UPDATE user_totp_challenges SET status = 'approved', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending' AND is_dummy = 0"
-    ).bind(deviceId, challengeId).run();
-    if (!upd || !upd.meta || upd.meta.changes !== 1) {
-      return replyJson({ ok: false, error: 'Approval request already completed.' }, 409);
+      return replyJson({ ok: false, status, error: 'Wrong number selected, approval denied.' }, 401);
     }
     await Promise.all([
       env.DB.prepare('UPDATE user_totp SET last_used_at = ?1 WHERE user_id = ?2')
@@ -2204,7 +2215,7 @@ export async function handleTotpApi(request, env, session, body, url) {
     return replyJson({ ok: true, status: 'approved' });
   }
 
-  if (action === 'push_poll') {
+  if (action === 'push_poll' || action === 'push_cancel') {
     const challengeId = String((body && body.challengeId) || '').trim();
     const claimSecret = String((body && body.claimSecret) || '').trim();
     if (!challengeId || claimSecret.length < 16) {
@@ -2220,12 +2231,25 @@ export async function handleTotpApi(request, env, session, body, url) {
       return jsonResponse({ ok: false, error: 'Invalid claim secret.' }, 401);
     }
     const nowMs = Date.now();
-    if (Number(cRow.is_dummy) === 1) {
+    if (action === 'push_poll' && Number(cRow.is_dummy) === 1) {
       return jsonResponse({ ok: true, status: Number(cRow.expires_at_ms || 0) <= nowMs ? 'expired' : 'pending' });
+    }
+    if (action === 'push_cancel' && cRow.purpose !== 'login' && cRow.purpose !== 'step_up') {
+      return jsonResponse({ ok: false, error: 'Invalid approval purpose.' }, 400);
     }
     const purpose = String(cRow.purpose || 'login');
     if (purpose !== 'login' && (!session || String(session.sub || '') !== String(cRow.user_id || ''))) {
       return jsonResponse({ ok: false, error: 'Authentication required for this approval.' }, 401);
+    }
+    if (action === 'push_cancel') {
+      // Race both phone approval and browser claim in one write. Hide retired
+      // requests like dummies and never reveal whether the write won.
+      await env.DB.prepare(
+        `UPDATE user_totp_challenges SET status = 'denied', is_dummy = 1
+         WHERE challenge_id = ?1 AND claim_hash = ?2 AND purpose = ?3 AND user_id = ?4
+           AND status IN ('pending', 'approved')`
+      ).bind(challengeId, candHash, purpose, cRow.user_id).run();
+      return jsonResponse({ ok: true });
     }
     if (cRow.status === 'claimed') {
       return jsonResponse({ ok: false, status: 'claimed', error: 'Challenge already claimed.' }, 409);

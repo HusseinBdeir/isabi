@@ -290,6 +290,7 @@ async function routeAppApi(context) {
       'push_respond',
       'push_start',
       'push_poll',
+      'push_cancel',
       'push_device_status',
       'push_device_test',
       'push_device_clear'
