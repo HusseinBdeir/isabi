@@ -1,6 +1,6 @@
-const SHELL_CACHE = 'isabi-mfg-v19.6.587';
-/* isabi-sync-src sha256:857160d3de5218218a0c760d49864bbf4633287f55952b787c3a7b4fade309a4 */
-const KNOWN_HASHED_ASSETS = ["./css/ai_edge.cc3b56c913.css","./css/app.bfdfe6f91b.css","./css/ask_isabi.ad837d206d.css","./css/client_portal.f4552bb414.css","./css/command_palette.15c514909e.css","./css/daily_ops.fc3010833a.css","./css/date_picker.877a5692ce.css","./css/doc_scanner.b58efe0caa.css","./css/fleet_pnl.64ab87f89a.css","./css/form_craft.b7cac99833.css","./css/geo_dispatch.7d41933e21.css","./css/owner_billing.e6d7b59d51.css","./css/smart_scan.2f4adc86e3.css","./css/step_up_auth.556f6a2b0e.css","./css/telematics.d3da9e3ee3.css","./css/workflow.f37a23e6f9.css","./js/a11y_dialog.d8f1979a9a.js","./js/ai_edge.c6c34c1a05.js","./js/app.5e8928d747.js","./js/approvals.e021f46d47.js","./js/ask_isabi.bf3e605993.js","./js/client_diagnosis.3513e41f54.js","./js/client_portal.ffb3df23cb.js","./js/command_palette.79bf46c13b.js","./js/daily_ops.cb157df20c.js","./js/date_picker.8edd3d7cca.js","./js/demo_workspace.4c18a5932b.js","./js/doc_scanner.5496238c58.js","./js/endpoints.04594d2017.js","./js/face.f661d6b2e5.js","./js/fleet_pnl.aacdc7c4b7.js","./js/forms_engine.09190e64f3.js","./js/geo_dispatch.42c4623f98.js","./js/i18n.0cdd6f177d.js","./js/i18n_ar.4d8a82c13a.js","./js/i18n_fr.3967396f3e.js","./js/icons.e5beee6099.js","./js/kiosk_print.47ab33f081.js","./js/owner_billing.32bcd2482d.js","./js/passkeys.319950ec6b.js","./js/pbi_pages.069cac522d.js","./js/rdl_reports.c262e6850e.js","./js/saved_views.762ab5c075.js","./js/smart_scan.695581d8d3.js","./js/step_up_auth.a016f7f4d0.js","./js/table_columns.6f66e008d6.js","./js/telematics.db969d6a07.js","./js/totp_auth.fad18db8a7.js","./js/void_log.3c1c800dad.js"];
+const SHELL_CACHE = 'isabi-mfg-v19.6.588';
+/* isabi-sync-src sha256:48afe1e8504e0e592308f47bf6fea78d2546dd09d6b783f75bc53367ca095b9a */
+const KNOWN_HASHED_ASSETS = ["./css/ai_edge.cc3b56c913.css","./css/app.9a711dbd19.css","./css/ask_isabi.ad837d206d.css","./css/client_portal.f4552bb414.css","./css/command_palette.15c514909e.css","./css/daily_ops.fc3010833a.css","./css/date_picker.877a5692ce.css","./css/doc_scanner.b58efe0caa.css","./css/fleet_pnl.64ab87f89a.css","./css/form_craft.b7cac99833.css","./css/geo_dispatch.7d41933e21.css","./css/owner_billing.e6d7b59d51.css","./css/smart_scan.2f4adc86e3.css","./css/step_up_auth.556f6a2b0e.css","./css/telematics.d3da9e3ee3.css","./css/workflow.f37a23e6f9.css","./js/a11y_dialog.d8f1979a9a.js","./js/ai_edge.c6c34c1a05.js","./js/app.5e8928d747.js","./js/approvals.e021f46d47.js","./js/ask_isabi.bf3e605993.js","./js/client_diagnosis.3513e41f54.js","./js/client_portal.ffb3df23cb.js","./js/command_palette.79bf46c13b.js","./js/daily_ops.1e79f15d19.js","./js/date_picker.8edd3d7cca.js","./js/demo_workspace.4c18a5932b.js","./js/doc_scanner.5496238c58.js","./js/endpoints.04594d2017.js","./js/face.f661d6b2e5.js","./js/fleet_pnl.aacdc7c4b7.js","./js/forms_engine.09190e64f3.js","./js/geo_dispatch.42c4623f98.js","./js/i18n.0cdd6f177d.js","./js/i18n_ar.4d8a82c13a.js","./js/i18n_fr.3967396f3e.js","./js/icons.e5beee6099.js","./js/kiosk_print.47ab33f081.js","./js/owner_billing.32bcd2482d.js","./js/passkeys.319950ec6b.js","./js/pbi_pages.069cac522d.js","./js/rdl_reports.c262e6850e.js","./js/saved_views.762ab5c075.js","./js/smart_scan.695581d8d3.js","./js/step_up_auth.a016f7f4d0.js","./js/table_columns.6f66e008d6.js","./js/telematics.db969d6a07.js","./js/totp_auth.fad18db8a7.js","./js/void_log.3c1c800dad.js"];
 const SHELL_VER = SHELL_CACHE.replace(/^isabi-mfg-v/, '');
 const DATA_CACHE = 'isabi-mfg-data-v3';
 const SHELL_DIR = new URL('./', self.location.href).pathname;
@@ -13,7 +13,7 @@ const SHELL_ASSETS = [
   './css/date_picker.877a5692ce.css',
   './js/date_picker.8edd3d7cca.js',
   './index.html',
-  './css/app.bfdfe6f91b.css',
+  './css/app.9a711dbd19.css',
   './css/geo_dispatch.7d41933e21.css',
   './css/daily_ops.fc3010833a.css',
   './css/ask_isabi.ad837d206d.css',
@@ -26,16 +26,16 @@ const SHELL_ASSETS = [
   './css/workflow.f37a23e6f9.css',
   './js/face.f661d6b2e5.js',
   './js/endpoints.04594d2017.js',
-  './js/seed_manifest.js?v=19.6.587',
+  './js/seed_manifest.js?v=19.6.588',
   './js/icons.e5beee6099.js',
   './js/forms_engine.09190e64f3.js',
   './js/kiosk_print.47ab33f081.js',
   './js/table_columns.6f66e008d6.js',
-  './js/daily_ops.cb157df20c.js',
+  './js/daily_ops.1e79f15d19.js',
   './js/i18n.0cdd6f177d.js',
   './js/doc_scanner.5496238c58.js',
   './js/telematics.db969d6a07.js',
-  './js/local_dev_roster.js?v=19.6.587',
+  './js/local_dev_roster.js?v=19.6.588',
   './js/step_up_auth.a016f7f4d0.js',
   './js/passkeys.319950ec6b.js',
   './js/totp_auth.fad18db8a7.js',
@@ -45,15 +45,15 @@ const SHELL_ASSETS = [
   './js/void_log.3c1c800dad.js',
   './js/saved_views.762ab5c075.js',
   './js/app.5e8928d747.js',
-  './manifest.json?v=19.6.587',
-  './favicon.ico?v=19.6.587',
-  './favicon-dark.ico?v=19.6.587',
-  './icon.svg?v=19.6.587',
-  './icon-dark.svg?v=19.6.587',
-  './icon-180.png?v=19.6.587',
-  './icon-192.png?v=19.6.587',
-  './icon-512.png?v=19.6.587',
-  './icon-512-maskable.png?v=19.6.587'
+  './manifest.json?v=19.6.588',
+  './favicon.ico?v=19.6.588',
+  './favicon-dark.ico?v=19.6.588',
+  './icon.svg?v=19.6.588',
+  './icon-dark.svg?v=19.6.588',
+  './icon-180.png?v=19.6.588',
+  './icon-192.png?v=19.6.588',
+  './icon-512.png?v=19.6.588',
+  './icon-512-maskable.png?v=19.6.588'
 ];
 
 // Face ID engine + weights (about 13.7 MB): warmed for offline use only on a device that uses Face ID
