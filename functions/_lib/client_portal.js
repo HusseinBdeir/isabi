@@ -1559,6 +1559,7 @@ const BASELINE_REFERENCE_KEYS = [
   'operatingStats',
   'diagnosticConfig',
   'sourceCoverage',
+  'interimReviews',
   'actionPlan',
 ];
 
