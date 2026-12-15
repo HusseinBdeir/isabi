@@ -1982,6 +1982,8 @@ function withoutActionPlan(doc) {
   if (!doc || typeof doc !== 'object') return doc;
   const out = Object.assign({}, doc);
   delete out.actionPlan;
+  delete out.reviewFiles;
+  delete out.reviewDate;
   return out;
 }
 
@@ -2394,6 +2396,19 @@ async function handleOwnerPortalStepUp(request, env, access, body, parseError, c
   return jsonResponse(out, res.status === 200 ? 401 : res.status, extra);
 }
 
+function canDownloadReviews(access) {
+  return isClientWorkspaceAdmin(access) && access.allowedEntities?.includes('*');
+}
+
+function reviewEntry(baseline, kind) {
+  const entry = baseline?.reviewFiles?.[kind];
+  const namePattern = kind === 'report' ? /^[a-z0-9_-]+\.html$/i : /^[a-z0-9_-]+\.xlsx$/i;
+  if (!entry || typeof entry.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(entry.date)
+      || typeof entry.sha !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha)
+      || typeof entry.name !== 'string' || !namePattern.test(entry.name)) return null;
+  return entry;
+}
+
 async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
   if (!loaded) {
@@ -2423,7 +2438,8 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   const mapStamp = aggregatorMappings.length
     ? aggregatorMappings.map(m => `${m.entityKey}:${m.mappingKey}:${m.updatedAt}`).join(',')
     : '0';
-  const scopeSig = `${access.role || ''}|${(Array.isArray(access.allowedEntities) ? access.allowedEntities : []).join(',')}`;
+  const reviewDate = canDownloadReviews(access) ? (reviewEntry(loaded.baseDoc, 'report')?.date || '') : '';
+  const scopeSig = `${access.role || ''}|${(Array.isArray(access.allowedEntities) ? access.allowedEntities : []).join(',')}|${reviewDate}`;
   const etag = `"cs1-${loaded.sha.slice(0, 16)}-${(await sha256Hex(`${presetsStamp}|${pinsStamp}|${aggStamp}|${mapStamp}|${advStamp}|${scopeSig}`)).slice(0, 10)}"`;
   const inm = String(request.headers.get('If-None-Match') || '').trim();
   if (inm && inm === etag) {
@@ -2443,8 +2459,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     ok: true,
     tenantSlug,
     access: publicAccessInfo(access),
-    reviewDate: isClientWorkspaceAdmin(access) && access.allowedEntities?.includes('*')
-      ? (loaded.baseDoc?.reviewFiles?.report?.date || '') : '',
+    reviewDate,
     snapshot: outDoc,
     presets,
     pinOverrides,
@@ -2547,7 +2562,7 @@ async function handleClientSnapshotDetailGet(request, env, tenantSlug, access) {
   return jsonResponse({
     ok: true,
     tenantSlug,
-    detail: scopeClientSnapshotForAccess(loaded.doc, access.allowedEntities),
+    detail: withoutActionPlan(scopeClientSnapshotForAccess(loaded.doc, access.allowedEntities)),
     // The detail describes the baseline seed. While a workbook overlay is active the portal must check
     // each store-month against the live snapshot before showing sub-lines.
     workbookActive,
@@ -4043,22 +4058,32 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
 
   // Combined financial attachments must never pass through public static assets or a country-scoped seat.
   if (request.method === 'GET' && (action === 'review/report' || action === 'review/register')) {
-    if (!isClientWorkspaceAdmin(access) || !access.allowedEntities?.includes('*')) {
+    if (!canDownloadReviews(access)) {
       return jsonResponse({ ok: false, error: 'Workspace administrator required.' }, 403);
     }
     const baseline = await loadTenantBaselineSeed(env, tenantSlug);
-    const entry = baseline?.doc?.reviewFiles?.[action.split('/')[1]];
+    const entry = reviewEntry(baseline?.doc, action.split('/')[1]);
     const missing = () => jsonResponse({ ok: false, error: 'Review file unavailable.' }, 404);
-    if (!env.BUCKET || !entry || !/^\d{4}-\d{2}-\d{2}$/.test(entry.date)
-        || !/^[a-f0-9]{64}$/.test(entry.sha) || !/^[a-z0-9_-]+\.(html|xlsx)$/i.test(entry.name)) return missing();
-    const file = await env.BUCKET.get(`clients/${tenantSlug}/reviews/${entry.date}/${entry.sha}/${entry.name}`);
-    if (!file || file.size > 5 * 1024 * 1024) return missing();
-    const bytes = await file.arrayBuffer();
-    if (await sha256BytesHex(new Uint8Array(bytes)) !== entry.sha) return missing();
+    if (!env.BUCKET || !entry) return missing();
+    const limit = 5 * 1024 * 1024;
+    let bytes;
+    try {
+      const file = await env.BUCKET.get(`clients/${tenantSlug}/reviews/${entry.date}/${entry.sha}/${entry.name}`);
+      if (!file || file.size > limit) return missing();
+      bytes = await file.arrayBuffer();
+    } catch (_) {
+      return missing();
+    }
+    if (!bytes.byteLength || bytes.byteLength > limit
+        || await sha256BytesHex(new Uint8Array(bytes)) !== entry.sha) return missing();
     return new Response(bytes, { headers: {
       'Content-Type': 'application/octet-stream',
       'Content-Disposition': `attachment; filename="${entry.name}"`,
       'Content-Security-Policy': "default-src 'none'; sandbox",
+      'X-Robots-Tag': 'noindex, nofollow',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'private, no-store'
     } });
