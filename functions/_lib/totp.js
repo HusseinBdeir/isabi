@@ -87,6 +87,8 @@ const CROSS_ORIGIN_PUSH_ACTIONS = new Set([
   'push_register',
   'push_pending',
   'push_respond',
+  'push_active_sessions',
+  'push_revoke_session',
   'push_device_status',
   'push_device_test',
   'push_device_clear'
@@ -1974,7 +1976,9 @@ export async function handleTotpApi(request, env, session, body, url) {
       return replyJson({ ok: false, noPushDevice: true, error: 'No push-enabled Authenticator registered for this account.' }, 404);
     }
 
-    const challengeId = `ich_${crypto.randomUUID()}`;
+    // A display hint only. Keep the full random challenge and number matching.
+    const browser = /^[A-Z0-9]{6}$/.test(String(body.browserRef || '')) ? String(body.browserRef) : '';
+    const challengeId = `ich_${crypto.randomUUID()}${browser ? '_' + browser : ''}`;
     const claimSecret = u8ToB64Url(crypto.getRandomValues(new Uint8Array(32)));
     const claimHash = await sha256HexIsabi(claimSecret);
     const { matchNumber, choices } = generateIsabiMatchChoices();
@@ -2034,7 +2038,7 @@ export async function handleTotpApi(request, env, session, body, url) {
       challengeId,
       backend: 'isabi',
       app: 'isabi',
-      appLabel: 'ISABI Systems',
+      appLabel: browser ? `iSabi #${browser}` : 'ISABI Systems',
       accountEmail: String(row.email || row.id).toLowerCase(),
       purpose,
       originUrl: selfOrigin,
@@ -2115,7 +2119,7 @@ export async function handleTotpApi(request, env, session, body, url) {
         challengeId: String(r.challenge_id),
         backend: 'isabi',
         app: 'isabi',
-        appLabel: 'ISABI Systems',
+        appLabel: /_[A-Z0-9]{6}$/.test(r.challenge_id) ? `iSabi #${r.challenge_id.slice(-6)}` : 'ISABI Systems',
         accountEmail: String(row.email || row.id).toLowerCase(),
         purpose: String(r.purpose || 'login'),
         originUrl: String(r.origin_url || selfOrigin),
@@ -2124,7 +2128,7 @@ export async function handleTotpApi(request, env, session, body, url) {
         createdAt: Number(r.created_at_ms)
       };
     });
-    return replyJson({ ok: true, challenges });
+    return replyJson({ ok: true, activeSessions: true, challenges });
   }
 
   if (action === 'push_respond') {
@@ -2461,6 +2465,54 @@ export async function handleTotpApi(request, env, session, body, url) {
     });
   }
 
+  if (action === 'push_active_sessions' || action === 'push_revoke_session') {
+    const revoke = action === 'push_revoke_session';
+    const sid = String(body.sid || '');
+    if (revoke && (!/^[a-f0-9]{32}$/.test(sid) || body.untrust !== false)) {
+      return replyJson({ ok: false, error: 'Invalid session request.' }, 400);
+    }
+    const auth = await verifyIsabiCrossOriginPushDevice(env, body, ({ accountIdent, deviceId, ts, nonce }) =>
+      revoke
+        ? `bhf-revoke-sess-v1|isabi|${accountIdent}|${deviceId}|${sid}|0|${ts}|${nonce}`
+        : `bhf-conn-dev-v1|isabi|${accountIdent}|${deviceId}|${ts}|${nonce}`);
+    if (auth.errStatus) return replyJson({ ok: false, error: auth.errMsg }, auth.errStatus);
+    const uid = String(auth.row.id);
+    // Only this enrolled account's browser sessions. Never return a raw session id, IP or token.
+    const rows = (await env.DB.prepare(
+      `SELECT id, device, method, logged_in_at FROM auth_sessions
+       WHERE user_id = ?1 AND id LIKE 'sess-%' AND method != 'Owner Impersonation'
+         AND datetime(logged_in_at) > datetime(?2, 'unixepoch', '-14 days')
+       ORDER BY logged_in_at DESC LIMIT 101`
+    ).bind(uid, Math.floor(auth.nowMs / 1000)).all()).results || [];
+    const handles = await Promise.all(rows.map(r => sha256HexIsabi(`isabi-session-v1|${uid}|${r.id}`).then(h => h.slice(0, 32))));
+    if (revoke) {
+      const selected = rows[handles.indexOf(sid)];
+      if (!selected) return replyJson({ ok: false, error: 'Session no longer available.' }, 404);
+      const result = await env.DB.prepare('DELETE FROM auth_sessions WHERE id = ?1 AND user_id = ?2')
+        .bind(selected.id, uid).run();
+      if (!result.meta?.changes) return replyJson({ ok: false, error: 'Session already ended.' }, 404);
+      await env.DB.prepare('DELETE FROM edge_kv_store WHERE doc_key = ?1').bind(`stepup_ok:${selected.id}`).run();
+      return replyJson({ ok: true });
+    }
+    const sessions = rows.slice(0, 100).map((r, i) => {
+      const createdAt = Date.parse(r.logged_in_at.replace(' ', 'T').replace(/Z$/, '') + 'Z');
+      return {
+        sid: handles[i], seatEmail: auth.row.email, appLabel: 'iSabi',
+        device: String(r.device || 'Browser').slice(0, 58) + ' / ' + handles[i].slice(0, 6).toUpperCase(),
+        methodLabel: r.method, createdAt, expiresAt: createdAt + 14 * 86400000
+      };
+    });
+    const paired = (await env.DB.prepare(
+      'SELECT device_id, label, updated_at, last_push_at FROM user_totp_push WHERE user_id = ?1'
+    ).bind(uid).all()).results || [];
+    const phones = await Promise.all(paired.map(async p => ({
+      deviceTag: (await sha256HexIsabi(`bhf-dev:${p.device_id}`)).slice(0, 16),
+      label: p.label, appLabels: ['iSabi'], isCurrentDevice: p.device_id === auth.deviceId,
+      updatedAt: Date.parse(p.updated_at) || 0, lastPushAt: Date.parse(p.last_push_at) || 0
+    })));
+    return replyJson({ ok: true, sessions, phones, partial: rows.length > 100 });
+  }
+
   if (action === 'push_device_status') {
     const auth = await verifyIsabiCrossOriginPushDevice(
       env,
@@ -2484,6 +2536,7 @@ export async function handleTotpApi(request, env, session, body, url) {
     }
     return replyJson({
       ok: true,
+      activeSessions: true,
       deviceCount: rows.length,
       deviceTags,
       currentRegistered: rows.some(r => String(r.device_id) === auth.deviceId),
