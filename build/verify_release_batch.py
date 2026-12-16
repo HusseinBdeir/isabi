@@ -1226,6 +1226,17 @@ def main() -> int:  # noqa: PLR0915
         check(RB.restamp(SW.encode(), "19.6.100") == SW.encode() and RB.restamp(INDEX.encode(), "20.0.1").count(b"20.0.1") == 3,
               "restamping to the same version changes nothing; every stamp follows a new one")
 
+        initial = b'<span data-product-build="initial">v3.0.0</span>'
+        first = RB._product_label(initial, "19.7.0", "19.7.1")
+        fix = RB._product_label(first, "19.7.1", "19.7.2")
+        feat = RB._product_label(fix, "19.7.2", "19.8.0")
+        major = RB._product_label(feat, "19.8.0", "20.0.0")
+        check(first == b'<span data-product-build="19.7.1">v3.0.0</span>' and b'>v3.0.1<' in fix
+              and b'>v3.1.0<' in feat and b'>v4.0.0<' in major, "product follows batch impact independently of shell")
+        check(RB.RS.restamp_bytes(fix) == RB.RS.restamp_bytes(major) and RB.restamp(fix, "20.0.0") == fix,
+              "scope ignores label changes and branch normalization never bumps product")
+        check(raises(RB._product_label, first, "19.7.2", "19.7.3")[0] == "BatchError", "reject stale label binding")
+
         # 16. wiring
         check(exits(RB.main, ["ship"]) == 2 and exits(RB.main, ["drop", "x"]) == 2, "the CLI rejects missing arguments (exit 2)")
         info = quiet(RL.acquire, A, holder="session A")

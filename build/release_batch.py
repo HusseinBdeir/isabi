@@ -3194,14 +3194,34 @@ def _merge_entry(cwd: Path, app: Path, entry: dict, base_ver: str, notes: list[s
     return True, "", brought, all_on_main
 
 
+def _product_label(data: bytes, previous: str, ver: str) -> bytes:
+    """Advance the visible release only at final stamping, never during branch normalization."""
+    if b'data-product-build=' not in data:
+        return data  # checkout predating product versions
+    matches = list(RS.PRODUCT_STAMP.finditer(data))
+    if len(matches) != 1 or data.count(b'data-product-build=') != 1:
+        raise BatchError("expected one product label in index.html")
+    bound, product = (s.decode("ascii") for s in matches[0].groups())
+    if bound != "initial":
+        if bound != previous or _vt(ver) <= _vt(previous):
+            raise BatchError(f"product v{product} belongs to build {bound}, cannot stamp {previous} -> {ver}")
+        product = SV.bump(product, SV.kind_between(previous, ver))
+    label = f'data-product-build="{ver}">v{product}'
+    return RS.PRODUCT_STAMP.sub(label.encode("ascii"), data)
+
+
 def _bump(app: Path, ver: str, count: int) -> None:
+    previous = shell_ver_of((app / "sw.js").read_bytes())
     changed = []
-    for f in APP_STAMP_FILES:
+    # Validate the product binding before writing any build stamps.
+    for f in sorted(APP_STAMP_FILES, key=lambda name: name != "index.html"):
         p = app / f
         if not p.is_file():
             continue
         data = p.read_bytes()
         new = restamp(data, ver)
+        if f == "index.html":
+            new = _product_label(new, previous, ver)
         if new != data:
             p.write_bytes(new)
             changed.append(f)
