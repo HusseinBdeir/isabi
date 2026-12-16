@@ -708,6 +708,25 @@ def _entry_change(cwd: Path, app: Path | None, entry: dict) -> dict:
     return {"kind": "fix", "from": "default", "commit": "", "unknown": []}
 
 
+def _check_change_kind(cwd: Path, selection: dict, inferred: dict, *, fetch_site: bool = False) -> None:
+    """Check new entries before any queue mutation. Older queued entries can still drain."""
+    declared = selection.get("from") == "declared"
+    if declared and SV.rank(selection["kind"]) >= SV.rank(inferred["kind"]):
+        return
+    if not declared and not inferred.get("unknown") and inferred.get("from") != "default":
+        return
+    if fetch_site:
+        _fetch_main(cwd)  # app-only join needs the current levels switch
+    if not _levels_on(cwd)[0]:
+        return
+    if declared:
+        raise BatchError(f"--change {selection['kind']} would understate {inferred['commit']!r}. "
+                         f"Use at least --change {inferred['kind']}.")
+    example = (inferred.get("unknown") or ["unreadable commit history"])[0]
+    raise BatchError(f"Cannot infer release impact from {example!r}. Declare the highest impact with "
+                     "--change fix (repair), --change feat (new capability) or --change breaking (major).")
+
+
 def _commits_change(cwd: Path, app: Path | None, entry: dict) -> dict | None:
     """SV.kind_of_commits of a change's commits not on origin/main, both halves; None when a half cannot be read."""
     commits: list[tuple[str, str]] = []
@@ -1551,12 +1570,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     if not parts:
         raise BatchError("everything named is already on origin/main: nothing to release.")
     cleaned_note = _validate_entry_log_anchors(summary, log_note, cwd=cwd, app=app, parts=parts)
-    if declared:
-        kind_now = {"kind": declared, "from": "declared", "commit": "", "unknown": []}
-    else:
-        got = _commits_change(cwd, app, parts)
-        kind_now = ({"kind": got["kind"], "from": "commits", "commit": got["commit"], "unknown": got["unknown"]}
-                    if got is not None and got["count"] else {"kind": "fix", "from": "default", "commit": "", "unknown": []})
+    inferred = _entry_change(cwd, app, parts)
+    kind_now = ({"kind": declared, "from": "declared", "commit": "", "unknown": []} if declared else inferred)
+    _check_change_kind(cwd, kind_now, inferred, fetch_site=not site_branch)
     ticket, no_ticket_err = None, None
     try:
         ticket = _ticket_for_join(cwd, parts, cleaned_gates, no_ticket)   # raises when the change has none
@@ -1678,7 +1694,7 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             carried_priority = dict(_priority(old))
         old_change = old.get("change") if isinstance(old.get("change"), dict) else {}
         if (not declared and old.get("state") in ("waiting", "left_out") and old_change.get("from") == "declared"
-                and old_change.get("kind") in SV.KINDS):
+                and old_change.get("kind") in SV.KINDS and SV.rank(old_change["kind"]) >= SV.rank(inferred["kind"])):
             # The kind its session declared carries over to new commits of the same change, like --solo.
             kind_now = {"kind": old_change["kind"], "from": "declared", "commit": "", "unknown": []}
         if not cleaned_note and not carried_note and old.get("logNote"):
@@ -7281,13 +7297,15 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         app = app_root(cwd)
     RL._fetch_main(cwd)   # the owner's levels switch is read from isabi origin/main, also for an app-only change
     # The number this change would ship as alone: its level (--change, else its commits) above the floor.
+    inferred = _entry_change(cwd, app, parts)
     if str(change or "").strip():
         try:
             kind_pf = {"kind": SV.normalize_kind(change), "from": "declared", "commit": "", "unknown": []}
         except ValueError as exc:
             raise BatchError(f"--change: {exc}") from None
     else:
-        kind_pf = _entry_change(cwd, app, parts)
+        kind_pf = inferred
+    _check_change_kind(cwd, kind_pf, inferred)
     ver = batch_version(cwd, app, level=SV.highest([kind_pf["kind"]]))
     say(f"[preflight] change kind: {_change_text(kind_pf)}; alone it would ship as v{ver}")
     first = bool(priority)
@@ -13857,7 +13875,7 @@ def _add_change_arg(p: argparse.ArgumentParser) -> None:
                    help="the kind of this change, which sets the batch's version level: breaking = MAJOR (everyone sets "
                         "up again, data or old versions cut off, a screen people use removed or moved), feat = MINOR "
                         "(something new to see or use, nothing taken away), fix = PATCH (fixes, speed, layout, wording, "
-                        "refactors). Default: read from the change's own Conventional Commit subjects (unknown = fix)")
+                        "refactors). Default: read from the change's own Conventional Commit subjects. With levels on, declare unclassified work and never lower a known level")
 
 
 def main(argv: list[str] | None = None) -> int:

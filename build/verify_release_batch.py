@@ -1743,7 +1743,11 @@ def main() -> int:  # noqa: PLR0915
         tick()
         eFix = quiet(RB.join, LA, holder="sess LA", summary="lv fix", app_branch="wt/lv_fix")
         tick()
+        check("--change" in raises(RB.join, LA, holder="sess LA", summary="lv odd", app_branch="wt/lv_odd")[1],
+              "levels on: new unclassified work needs an explicit release impact")
+        os.environ[RB.LEVELS_ENV] = "off"  # simulate a legacy entry already waiting at activation
         eOdd = quiet(RB.join, LA, holder="sess LA", summary="lv odd", app_branch="wt/lv_odd")
+        os.environ[RB.LEVELS_ENV] = "on"
         check(entry(LA, eFix["id"]).get("change") == {"kind": "fix", "from": "commits", "commit": "fix(app): tidy the totals row"}
               and entry(LA, eOdd["id"]).get("change") == {"kind": "fix", "from": "commits", "commit": "tweak the totals spacing",
                                                            "unknown": ["tweak the totals spacing"], "unknownCount": 1},
@@ -1763,6 +1767,9 @@ def main() -> int:  # noqa: PLR0915
         # Its entry loses its recorded kind first, as an entry joined by tooling from before levels has none.
         lv_change("wt/lv_feat", "feat(reports): new cash report tab")
         tick()
+        check("--change feat" in raises(RB.join, LA, holder="sess LA", summary="lv feat",
+                                        app_branch="wt/lv_feat", change="fix")[1],
+              "levels on: a declared fix cannot lower a known feature")
         eFeat = quiet(RB.join, LA, holder="sess LA", summary="lv feat", app_branch="wt/lv_feat")
         quiet(RB._set_fields, LA, eFeat["id"], {"change": None})
         check("change" not in entry(LA, eFeat["id"]), "an entry from older tooling carries no kind")
