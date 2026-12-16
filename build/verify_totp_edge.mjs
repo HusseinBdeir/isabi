@@ -872,7 +872,7 @@ async function runPartAEdge() {
   });
 
   // u1 login flow: push_start -> push_pending -> push_respond(approve) -> push_poll -> replay 409
-  const startU1 = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.91' } });
+  const startU1 = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', browserRef: 'AB1234', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.91' } });
   const tsP1 = Date.now();
   const nP1 = 'pnd_u1_' + crypto.randomBytes(8).toString('hex');
   const pendU1 = await api('auth/totp', {
@@ -882,6 +882,35 @@ async function runPartAEdge() {
   check('Edge push_pending lists challenge with 3 sorted choices & no claimSecret',
     Boolean(chItemU1 && Array.isArray(chItemU1.choices) && chItemU1.choices.length === 3 && chItemU1.choices.includes(startU1.json.matchNumber) && !chItemU1.claimSecret)
   );
+  check('Signed phone sees the same browser tag and session capability',
+    pendU1.json.activeSessions && chItemU1?.appLabel === 'iSabi #AB1234');
+  {
+    const makeBody = (sid = '') => {
+      const ts = Date.now(), nonce = 'cdv_' + crypto.randomBytes(10).toString('hex');
+      const accountEmail = 'owner@isabi.test';
+      const msg = sid ? 'bhf-revoke-sess-v1|isabi|' + accountEmail + '|' + devU1 + '|' + sid + '|0|' + ts + '|' + nonce
+        : 'bhf-conn-dev-v1|isabi|' + accountEmail + '|' + devU1 + '|' + ts + '|' + nonce;
+      return { action: sid ? 'push_revoke_session' : 'push_active_sessions', accountEmail, deviceId: devU1,
+        sid, untrust: false, ts, nonce, sig: nodeHmacHex(secU1, msg) };
+    };
+    const read = body => api('auth/totp', { body });
+    const put = d1.db.prepare("INSERT INTO auth_sessions(id,user_id,device,logged_in_at) VALUES(?,?,?,datetime('now',?))");
+    put.run('sess-phone-one', 'u1', 'Firefox #AB1234', '-2 hours');
+    put.run('sess-phone-two', 'u3', 'Other seat', '-2 hours');
+    put.run('sess-phone-old', 'u1', 'Old session', '-20 days');
+    const body = makeBody();
+    const listed = await read(body);
+    const item = listed.json.sessions?.find(s => s.device.includes('AB1234'));
+    check('Connected Devices only lists current account sessions with opaque handles, rejects replay and bad signature',
+      item?.seatEmail === body.accountEmail && item.createdAt > 0 &&
+      !/sess-phone|Other seat|Old session/.test(JSON.stringify(listed.json)) &&
+      (await read(body)).status === 401 && (await read({ ...makeBody(), sig: '0'.repeat(64) })).status === 401);
+    const revoked = item && await read(makeBody(item.sid));
+    check('Signed sign-out ends only the selected session',
+      revoked?.json.ok && d1.db.prepare("SELECT count(*) AS n FROM auth_sessions WHERE id LIKE 'sess-phone-%'").get().n === 2 &&
+      !d1.db.prepare("SELECT id FROM auth_sessions WHERE id = 'sess-phone-one'").get());
+    d1.db.prepare("DELETE FROM auth_sessions WHERE id LIKE 'sess-phone-%'").run();
+  }
   const badClaimPoll = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU1.json.challengeId, claimSecret: 'wrong_claim_secret_value_123456' } });
   check('Edge push_poll rejects invalid claimSecret (401)', badClaimPoll.status === 401);
 
