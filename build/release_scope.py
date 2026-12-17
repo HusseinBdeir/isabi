@@ -1690,11 +1690,15 @@ def fast_track_enabled() -> bool:
     return raw not in ("off", "0", "false", "no")
 
 
+PRODUCT_STAMP = re.compile(rb'data-product-build="(initial|[0-9]+[.][0-9]+[.][0-9]+)">v([0-9]+[.][0-9]+[.][0-9]+)(?=</span>)')
+
+
 def restamp_bytes(data: bytes, ver: str = "0.0.0") -> bytes:
     """Normalize SHELL_CACHE, __MFG_SHELL_VER, and ?v=X.Y.Z stamps while keeping all other bytes untouched."""
     v = ver.encode("ascii")
     out = _RE_CACHE.sub(lambda m: m.group(1) + v, data)
     out = _RE_HTML_VER.sub(lambda m: m.group(1) + v + m.group(2), out)
+    out = PRODUCT_STAMP.sub(b'data-product-build="0.0.0">v0.0.0', out)
     return _RE_QUERY.sub(lambda m: m.group(1) + v, out)
 
 
