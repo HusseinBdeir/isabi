@@ -1046,7 +1046,7 @@ export async function verifySupervisorTotpCode(env, codeRaw, nowMs = Date.now())
 }
 
 // Unauthenticated starts (sign-in, kiosk bootstrap) never answer with a per-seat 429. A seat's
-// open requests are shared by every entry point (email-less sign-in, kiosk bootstrap, typed email),
+// open requests are shared by every entry point (kiosk bootstrap and sign-in),
 // so any per-seat refusal would tell a real seat, and its email, from an unknown one. Instead the
 // oldest open request of the same purpose is retired so at most TOTP_PUSH_MAX_ACTIVE stay open for
 // it, and a start that the old cooldown or cap would have refused is "quiet": its challenge is real
@@ -1575,6 +1575,9 @@ export async function handleTotpApi(request, env, session, body, url) {
     const email = String((body && body.email) || '').trim().toLowerCase();
     const code = String((body && body.code) || '').trim();
     const device = String((body && body.device) || 'Authenticator Sign-In').replace(/[\u0000-\u001f\u007f<>`]/g, ' ').trim().slice(0, 60) || 'Authenticator Sign-In';
+    if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+      return jsonResponse({ ok: false, email_required: true, error: 'Work email is required.' }, 400);
+    }
     if (!code) {
       return jsonResponse({ ok: false, error: '6-digit Authenticator code is required.' }, 400);
     }
@@ -1620,82 +1623,29 @@ export async function handleTotpApi(request, env, session, body, url) {
       return jsonResponse({ ok: false, error: errMsg }, status);
     };
 
-    let row = null;
-    let totpRow = null;
-    let preVr = null;
-    if (email) {
-      row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
-      totpRow = row
-        ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
-        : null;
-    } else {
-      const enrolledRows = (await env.DB.prepare(
-        `SELECT u.*, ut.secret_enc AS _ut_secret_enc, ut.algorithm AS _ut_algorithm,
-                ut.digits AS _ut_digits, ut.period AS _ut_period, ut.last_used_step AS _ut_last_used_step
-         FROM user_totp ut
-         JOIN users u ON u.id = ut.user_id
-         WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''`
-      ).all()).results || [];
-      const matches = [];
-      for (const cand of enrolledRows) {
-        if (!isTotpEligibleSeat(cand)) continue;
-        const cSec = await decryptSeatTotpSecret(env, cand.id, cand._ut_secret_enc);
-        if (!cSec) continue;
-        const vr = await verifyTotpWindow(cSec, code, {
-          algorithm: cand._ut_algorithm || 'SHA-1',
-          digits: Number(cand._ut_digits || 6),
-          period: Number(cand._ut_period || 30),
-          lastUsedStep: Number(cand._ut_last_used_step || 0),
-          nowMs
-        });
-        if (vr.ok && vr.matchedStep !== null) {
-          matches.push({ cand, vr });
-        }
-      }
-      if (matches.length > 1) {
-        return jsonResponse({
-          ok: false,
-          email_required: true,
-          error: 'Enter your work email to choose which account matches this code.'
-        }, 400);
-      }
-      if (matches.length === 1) {
-        const hit = matches[0].cand;
-        preVr = matches[0].vr;
-        row = hit;
-        totpRow = {
-          user_id: hit.id,
-          secret_enc: hit._ut_secret_enc,
-          algorithm: hit._ut_algorithm,
-          digits: hit._ut_digits,
-          period: hit._ut_period,
-          last_used_step: hit._ut_last_used_step
-        };
-      }
-    }
-
+    const row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
+    const totpRow = row
+      ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
+      : null;
     if (!row || !isTotpEligibleSeat(row) || !totpRow || !totpRow.secret_enc) {
       await runDummyTotpWork(code);
-      return failLogin(email ? 'Invalid email or Authenticator code.' : 'Invalid Authenticator code.', 401);
+      return failLogin('Invalid email or Authenticator code.', 401);
     }
 
-    let vr = preVr;
-    if (!vr) {
-      const secB32 = await decryptSeatTotpSecret(env, row.id, totpRow.secret_enc);
-      if (!secB32) {
-        await runDummyTotpWork(code);
-        return failLogin(email ? 'Invalid email or Authenticator code.' : 'Invalid Authenticator code.', 401);
-      }
-      vr = await verifyTotpWindow(secB32, code, {
-        algorithm: totpRow.algorithm || 'SHA-1',
-        digits: Number(totpRow.digits || 6),
-        period: Number(totpRow.period || 30),
-        lastUsedStep: Number(totpRow.last_used_step || 0),
-        nowMs
-      });
+    const secB32 = await decryptSeatTotpSecret(env, row.id, totpRow.secret_enc);
+    if (!secB32) {
+      await runDummyTotpWork(code);
+      return failLogin('Invalid email or Authenticator code.', 401);
     }
+    const vr = await verifyTotpWindow(secB32, code, {
+      algorithm: totpRow.algorithm || 'SHA-1',
+      digits: Number(totpRow.digits || 6),
+      period: Number(totpRow.period || 30),
+      lastUsedStep: Number(totpRow.last_used_step || 0),
+      nowMs
+    });
     if (!vr.ok || vr.matchedStep === null) {
-      return failLogin(email ? 'Invalid email or Authenticator code.' : 'Invalid Authenticator code.', 401);
+      return failLogin('Invalid email or Authenticator code.', 401);
     }
 
     // Check authMode ONLY after a valid TOTP code so unauthenticated callers cannot probe seat auth_mode.
@@ -1709,7 +1659,7 @@ export async function handleTotpApi(request, env, session, body, url) {
       const nowIsoTrust = new Date(nowMs).toISOString();
       const burnedTrust = await burnTotpStepAtomic(env.DB, row.id, vr.matchedStep, nowIsoTrust);
       if (!burnedTrust) {
-        return failLogin(email ? 'Invalid email or Authenticator code.' : 'Invalid Authenticator code.', 401);
+        return failLogin('Invalid email or Authenticator code.', 401);
       }
       await Promise.all([
         clearAuthFailure(env.DB, ipHash, row.email, {}),
@@ -1872,7 +1822,10 @@ export async function handleTotpApi(request, env, session, body, url) {
     let row = null;
     let loginEmail = '';
     if (purpose === 'login') {
-      let email = String((body && body.email) || '').trim().toLowerCase();
+      const email = String((body && body.email) || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+        return replyJson({ ok: false, email_required: true, error: 'Work email is required.' }, 400);
+      }
       const totpIpKey = `rl:totp_ip:${ipHash}`;
       const ipTotpLock = await checkTotpLocks(env.DB, [totpIpKey], nowMs);
       if (ipTotpLock.locked) {
@@ -1893,56 +1846,21 @@ export async function handleTotpApi(request, env, session, body, url) {
           error: 'Too many phone approval requests from this network. Please wait a few minutes.'
         }, 429, { 'Retry-After': '60' });
       }
-      if (!email) {
-        // Seats with a push-enabled phone come first (unchanged). When no seat has one,
-        // fall back to Authenticator-enrolled seats so a phone with Web Push off can still
-        // approve from the Bell drawer (push_pending lists the real challenge).
-        const pushSeats = (await env.DB.prepare(
-          `SELECT u.* FROM users u
-           JOIN user_totp ut ON ut.user_id = u.id
-           JOIN user_totp_push up ON up.user_id = u.id
-           WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''
-           GROUP BY u.id
-           ORDER BY CASE WHEN u.id = 'u1' THEN 0 ELSE 1 END, u.id ASC
-           LIMIT 5`
-        ).all()).results || [];
-        let eligSeats = pushSeats.filter(isTotpEligibleSeat);
-        if (eligSeats.length === 0) {
-          const totpSeats = (await env.DB.prepare(
-            `SELECT u.* FROM users u
-             JOIN user_totp ut ON ut.user_id = u.id
-             WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''
-             ORDER BY CASE WHEN u.id = 'u1' THEN 0 ELSE 1 END, u.id ASC
-             LIMIT 50`
-          ).all()).results || [];
-          eligSeats = totpSeats.filter(isTotpEligibleSeat);
-        }
-        if (eligSeats.length === 1) {
-          row = eligSeats[0];
-          email = String(row.email || '').trim().toLowerCase();
-        } else if (eligSeats.length > 1) {
-          return replyJson({ ok: false, email_required: true, error: 'Work email is required.' }, 400);
-        }
+      const totpEmIpKey = `rl:totp_em_ip:${ipHash}:${email}`;
+      const [totpLock, authLock] = await Promise.all([
+        checkTotpLocks(env.DB, [totpIpKey, totpEmIpKey], nowMs),
+        checkAuthLockout(env.DB, ipHash, email, false)
+      ]);
+      if (totpLock.locked || authLock.locked) {
+        const waitSec = Math.max(totpLock.retryAfterSec || 0, authLock.retryAfterSec || 0, 1);
+        return replyJson({
+          ok: false,
+          rate_limited: true,
+          retry_after_sec: waitSec,
+          error: `Too many failed sign-in attempts. Please wait ${Math.max(1, Math.ceil(waitSec / 60))} minute(s).`
+        }, 429, { 'Retry-After': String(waitSec) });
       }
-      if (email) {
-        const totpEmIpKey = `rl:totp_em_ip:${ipHash}:${email}`;
-        const [totpLock, authLock] = await Promise.all([
-          checkTotpLocks(env.DB, [totpIpKey, totpEmIpKey], nowMs),
-          checkAuthLockout(env.DB, ipHash, email, false)
-        ]);
-        if (totpLock.locked || authLock.locked) {
-          const waitSec = Math.max(totpLock.retryAfterSec || 0, authLock.retryAfterSec || 0, 1);
-          return replyJson({
-            ok: false,
-            rate_limited: true,
-            retry_after_sec: waitSec,
-            error: `Too many failed sign-in attempts. Please wait ${Math.max(1, Math.ceil(waitSec / 60))} minute(s).`
-          }, 429, { 'Retry-After': String(waitSec) });
-        }
-        if (!row) {
-          row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
-        }
-      }
+      row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
       loginEmail = email;
     } else {
       if (!session || !session.sub) {
