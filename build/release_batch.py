@@ -184,6 +184,12 @@ import _wsl_fast as WF  # noqa: E402  (THEO-Linux WSL2 runner for merge/normalis
 import release_tiers as RT  # noqa: E402
 import shell_versions as SV  # noqa: E402  (MAJOR.MINOR.PATCH by the kind of change; releases counted in shipped versions)
 
+# Some offline gates copy only the older set of release scripts into a fixture.
+if Path(__file__).with_name("release_reservation.py").is_file():
+    import release_reservation as RR
+else:
+    RR = None
+
 classify_release_scope = RS.classify_release_scope
 
 try:
@@ -430,6 +436,23 @@ _mono = time.monotonic  # the clock for waits and budgets (the gate swaps it to 
 
 class BatchError(RL.LockError):
     """The line or the batch cannot be used as asked; the message says what to do."""
+
+
+def _reservation(cwd: Path):
+    if RR is None:
+        if os.environ.get("ISABI_RELEASE_RESERVATION", "").strip().lower() == "enforce":
+            raise BatchError("Release reservation enforcement requires build/release_reservation.py.")
+        return None
+    mode = RR.mode(cwd)
+    return RR.Reservation(mode) if mode != "off" else None
+
+
+def _check_stage(unit: dict) -> str:
+    # Unit names can contain arbitrary gate commands. Send only these labels.
+    return {"main:desktop": "Desktop", "main:mobile": "Mobile", "main:boot": "Startup",
+            BROWSER_FREE_KEY: "Browser-free checks", "sync": "Bundle and release checks",
+            "commit": "Commit bundle", "push:app": "Push app", "push:site": "Push site",
+            "done": "Verify release"}.get(unit["key"], "Quick checks" if unit["step"] == "static" else "Change checks")
 
 
 # A dropped connection (Wi-Fi, DNS, a GitHub hiccup) is no reason to give up a place in line: reading the line retries,
@@ -2045,7 +2068,7 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
             state, msg = preflight(cwd, holder=by, summary=str(e.get("summary") or ""),
                                    app_branch=(parts.get("app") or {}).get("branch", ""),
                                    site_branch=(parts.get("site") or {}).get("branch", ""), gates=gates, change=declared,
-                                   priority=bool(_priority(e)), quiet=quiet,
+                                   priority=bool(_priority(e)), quiet=quiet, _queued=e,
                                    # every release gate for a suspect or a re-check; else the preflight's own default
                                    # (Phase 6 rule 4), or the suites only, as before, with that default off
                                    full=True if (need_full or recheck) else (None if _preflight_full_default() else False))
@@ -7261,10 +7284,30 @@ def _wait_for_leader_sync_clear(say, *, what: str) -> None:
         time.sleep(min(poll_s, max(0.02, deadline_mono - now_mono)))
 
 
+class _RebuildPreflight(BatchError):
+    """The next expensive step needs a fresh merge and version plan."""
+
+
+def _check_preflight_inputs(cwd: Path, app: Path, parts: dict, main: dict, ver: str, level: str) -> None:
+    for kind, repo in (("site", cwd), ("app", app)):
+        part = parts.get(kind)
+        refs = ["refs/heads/main"]
+        if part:
+            refs.append(f"refs/heads/{part['branch']}")
+        lines = _out(["ls-remote", RL.REMOTE, *refs], repo, timeout=150).splitlines()
+        tips = {ref: sha for sha, ref in (line.split() for line in lines)}
+        if part and tips.get(refs[1]) != part["sha"]:
+            raise BatchError("The change moved during preflight. Retry with the current branches.")
+        if not tips.get(refs[0]) or tips[refs[0]] != main[kind]:
+            raise _RebuildPreflight("A main moved during preflight.")
+    if batch_version(cwd, app, level=level) != ver:
+        raise _RebuildPreflight("The release version changed during preflight.")
+
+
 def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_branch: str = "", site_branch: str = "",
               gates: tuple[str, ...] | list[str] = (), full: bool | None = None, retries: int = 1, keep: bool = False,
               quiet: bool = False, log_note: str = "", change: str = "", priority: bool = False,
-              tools_lane: bool = False) -> tuple[str, str]:
+              tools_lane: bool = False, _queued: dict | None = None) -> tuple[str, str]:
     """The entry ticket of one change (see "entry tickets" above). `priority`: the owner put this change first in line
     ("owner priority jump"), so this preflight goes ahead of other sessions' for the host slot and the browser seats;
     read from the line by itself when the change already waits there with the mark. `tools_lane` (the preflight
@@ -7326,10 +7369,12 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     else:
         kind_pf = inferred
     _check_change_kind(cwd, kind_pf, inferred)
-    ver = batch_version(cwd, app, level=SV.highest([kind_pf["kind"]]))
+    version_level = SV.highest([kind_pf["kind"]])
+    ver = batch_version(cwd, app, level=version_level)
     say(f"[preflight] change kind: {_change_text(kind_pf)}; alone it would ship as v{ver}")
     first = bool(priority)
     came_back = None
+    line_now = []
     if not first or (not full and _tickets_on()):
         # Best effort: a line that cannot be read changes nothing.
         try:
@@ -7356,6 +7401,10 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     name = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:40] or "change"
     root = _store_dir(PREFLIGHT_DIR_ENV, "isabi-preflight") / slug
     wt_site, wt_app = root / "isabi", root / "isabi-app"
+    reservation = _reservation(cwd)
+    enforce = bool(reservation and reservation.enforced)
+    if enforce and _queued and RR.submission_id(_queued) != RR.submission_id(parts):
+        raise BatchError("The queued change moved before preflight. Retry with the current branches.")
     root.mkdir(parents=True, exist_ok=True)
     _preflight_claim(root)
 
@@ -7437,6 +7486,16 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             units.insert(max((n + 1 for n, u in enumerate(units) if u["step"] == "static"), default=0), bf_unit)
         tkey, trees = _trees_key(wt_site, wt_app)
 
+        def validate() -> None:
+            if enforce:
+                _check_preflight_inputs(cwd, app, parts, main, ver, version_level)
+                if not tkey or _trees_key(wt_site, wt_app)[0] != tkey:
+                    raise BatchError("The preflight trees changed. Discarding the result.")
+                reservation.check()
+
+        if reservation:
+            reservation.version = shell
+
         def load_have() -> dict[str, dict]:
             """The passes kept for these trees, read now: again after the wait for the slot (a pass may have grown
             too old meanwhile, or a preflight of these commits failed on another PC)."""
@@ -7509,8 +7568,11 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 yield main
                 in_slot = True
                 pf_t0 += _mono() - t_wait
+                validate()
                 have = load_have()   # read again: kept passes are judged at the time they are used
             if pass_key in have:
+                if in_slot:
+                    validate()
                 say(f"[preflight] PASS {label} (already passed on these same trees at {have[pass_key].get('at')})")
                 ran.append(key)
                 idx += 1
@@ -7536,6 +7598,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 and _parallel_main_lanes(leader=False) >= 2
             ):
                 u_d, u_m = unit, units[idx + 1]
+                validate()
+                if reservation:
+                    reservation.stage("TESTING", "Desktop and mobile")
                 u_d["no_renew"] = True
                 u_m["no_renew"] = True
                 log_d = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u_d['key'])[:60].strip('-')}.log"
@@ -7543,7 +7608,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 res_list, _pair_wall = _run_main_pair_lanes(
                     [u_d, u_m], [log_d, log_m], env, wt_site, wt_app,
                     retries=retries, label_prefix=f"preflight {name}", tag_prefix="preflight", say=say, renew_cb=None,
+                    validate=validate if enforce else None,
                 )
+                validate()
                 pair_q = round(max(
                     float(u_d.get("_pair_slot_queued_secs") or 0.0),
                     max((float(r.get("queued_secs") or 0.0) for r in res_list), default=0.0),
@@ -7630,7 +7697,11 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                     # sync_app.py found the trees clean at every pass. The commits too: two preflights from one worktree
                     # (an amended message) can merge to the same trees, and each takes in only its own file.
                     sync_gates_out = logs / f"sync-gate-passes-{slug}-{tkey[:16]}.json"
-                    _merge_gate_passes(wt_site, wt_app, tkey, trees, sync_gates_out, left_over=True)
+                    if enforce:
+                        # An interrupted owner cannot prove a final fence check to the next attempt.
+                        sync_gates_out = logs / f"sync-gate-passes-{uuid.uuid4().hex}.json"
+                    else:
+                        _merge_gate_passes(wt_site, wt_app, tkey, trees, sync_gates_out, left_over=True)
                     unit_env[GATE_PASSES_OUT_ENV] = str(sync_gates_out)
                     # Gates that passed on these same trees (the browser-free gates just now, or a sync run again after
                     # battery) are not run again.
@@ -7643,8 +7714,14 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             on_bat = False
             try:
                 while True:
+                    if in_slot:
+                        validate()
+                    if reservation and in_slot:
+                        reservation.stage("TESTING", _check_stage(unit))
                     with _PowerWatch() as pw:
                         rc = _lead_exec(run_unit, log, unit_env, wt_site)
+                    if in_slot:
+                        validate()
                     on_bat = pw.seen and (unit["step"] in POWER_STEPS or key == BROWSER_FREE_KEY)
                     if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
                         break
@@ -7724,7 +7801,15 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                   "browserQueuedSecs": pf_browser_queued,
                   **({"gateQueuedSecs": dict(sorted(pf_gate_queued.items(), key=lambda kv: (-kv[1], kv[0])))} if pf_gate_queued else {}),
                   "gates": cleaned_gates, "at": RL._iso(RL._now()), "by": holder, "pc": socket.gethostname()}
+        if reservation and not in_slot:   # even an all-static ticket needs a current fence
+            reservation.claim(DEFAULT_PREFLIGHT_SLOT_WAIT_S)
+        validate()
+        if enforce:
+            # Do not expose a ticket even briefly if READY loses the race to adoption.
+            reservation.finish("READY", "Preflight passed")
         _write_json_atomic(_ticket_path(parts), ticket)
+        if reservation and not enforce:
+            reservation.finish("READY", "Preflight passed")
         if pf_tier_plan is not None:
             RT.append_shadow_record(pf_tier_plan, version=shell, lock_id=batch["lockId"], holder=holder,
                                     release_scope=str(batch["scope"].get("tier") or "full"), source="preflight")
@@ -7748,27 +7833,51 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
 
     steps = run()
     try:
+        if reservation:
+            ids = [e["id"] for e in ([_queued] if _queued else line_now)
+                   if e.get("state") == "waiting" and e.get("id") and RR.submission_id(e) == RR.submission_id(parts)]
+            reservation.received(parts, ids)
         try:
             merged_on = next(steps)
         except StopIteration as done:   # CLASH, a static check failed, or nothing left that needs the slot
             state, msg = done.value
         else:
+            if reservation:
+                reservation.claim(DEFAULT_PREFLIGHT_SLOT_WAIT_S)
             with _acquire_host_preflight_slot(root.parent, slug=slug, branch=name, holder=holder, say=say, priority=first):
                 for repo in (cwd, app):
                     _fetch_main(repo)
                 now_main = _main_shas(cwd, app)
                 if any(now_main[k] != str(merged_on.get(k) or "") for k in ("app", "site")):
+                    if reservation:
+                        reservation.stage("REBUILDING", "Main changed")
                     say(f"[preflight] main moved while this preflight waited for the host slot ("
                         f"{merged_on.get('site', '')[:7]} / {merged_on.get('app', '')[:7]} -> {now_main['site'][:7]} / "
                         f"{now_main['app'][:7]}): merging and running the quick checks again on the new main")
                     steps.close()
                     try:   # run() reads it: a release may have shipped meanwhile
-                        ver = batch_version(cwd, app, level=SV.highest([kind_pf["kind"]]))
+                        ver = batch_version(cwd, app, level=version_level)
                     except BatchError as exc:   # the live number could not be read just now: the one from the start
+                        if enforce:
+                            raise
                         say(f"[preflight] note: the shell number is kept as v{ver} ({str(exc).splitlines()[0]})")
                     steps = run(slot_held=True)
-                state, msg = finish(steps)
+                for rebuild in range(3):
+                    try:
+                        state, msg = finish(steps)
+                        break
+                    except _RebuildPreflight as exc:
+                        if rebuild == 2:
+                            raise BatchError("Release inputs keep changing. Retry preflight.") from exc
+                        reservation.stage("REBUILDING", "Main or version changed")
+                        say(f"[preflight] {exc} Discarding the stage and rebuilding.")
+                        for repo in (cwd, app):
+                            _fetch_main(repo)
+                        ver = batch_version(cwd, app, level=version_level)
+                        steps = run(slot_held=True)
     finally:
+        if reservation:
+            reservation.close()
         steps.close()
         if not keep:
             _preflight_cleanup(cwd, app, root)
@@ -9977,6 +10086,7 @@ def _run_main_pair_lanes(
     say,
     renew_cb=None,
     rename_on_retry: bool = False,
+    validate=None,
 ) -> tuple[list[dict], float]:
     """Run main:desktop and main:mobile concurrently across 2 browser lanes under one held PC browser slot."""
     t_pair = time.monotonic()
@@ -10019,6 +10129,8 @@ def _run_main_pair_lanes(
                                 except OSError:
                                     pass
                             tries += 1
+                            if validate:
+                                validate()
                             with _PowerWatch() as pw:
                                 rc = _lead_exec(u_copy, u_log, u_env, cwd)
                             on_battery = pw.seen
@@ -10037,6 +10149,8 @@ def _run_main_pair_lanes(
                         "queued_secs": round(float(u_copy.get("_queued_secs") or 0.0), 1),
                     }
 
+            if validate:   # the local browser wait can outlast a reservation
+                validate()
             pair_units[0]["_pair_slot_queued_secs"] = round(float(getattr(lane_pool, "outer_waited_s", 0.0) or 0.0), 1)
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 futs = [pool.submit(run_one, u, lg) for u, lg in zip(pair_units, logs_pair)]
@@ -10691,6 +10805,11 @@ def _lead_env(holder: str) -> dict:
     env.pop(MIN_SHELL_KEPT_ENV, None)   # set from the batch's own record only (_lead, preflight)
     env.pop(PREFLIGHT_RUN_ENV, None)    # a leader step is never throttled as a preflight suite
     env.pop(RL.TOOLS_DEPLOY_ENV, None)  # lead says it to its own deploy step only (_lead), never the shell to every step
+    # Source checks can run offline copies of the release scripts. Only the
+    # outer lead/preflight coordinates. Detached leads and rechecks inherit
+    # the operator's mode through their own launchers.
+    env["ISABI_RELEASE_RESERVATION"] = "off"
+    env.pop("ISABI_RESERVATION_FLEET_READY", None)
     env.pop("ISABI_GATE_INDUSTRIES", None)
     env.pop("ISABI_GATE_VIEWS", None)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -10747,15 +10866,19 @@ def lead(cwd: Path = ISABI_ROOT, *, holder: str = "", version: str = "", max_cha
     FAILED   a step failed; the lock is still held by this worktree: fix or drop, then lead again (or abort)"""
     result: dict = {}
     pid_file: Path | None = None
+    reservation = None
     try:
+        reservation = _reservation(cwd)
         pid_file = _lead_claim(cwd)
         state, msg = _lead(cwd, holder=holder, version=version, max_changes=max_changes, from_step=from_step,
                            retries=max(0, retries), quiet=quiet, result=result, flush_window=flush_window,
-                           full_gates=full_gates, scoped_first=scoped_first)
+                           full_gates=full_gates, scoped_first=scoped_first, reservation=reservation)
     except RL.LockError as exc:
         result.update({"state": "ERROR", "message": str(exc)})
         raise
     finally:
+        if reservation:
+            reservation.close(rebuilding=bool(result.get("main_moved")))
         if pid_file is not None:
             try:
                 pid_file.unlink()
@@ -10797,7 +10920,7 @@ def _lead_claim(cwd: Path) -> Path:
 
 def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from_step: str, retries: int, quiet: bool,
           result: dict, flush_window: bool = False, full_gates: bool = False,
-          scoped_first: bool | None = None) -> tuple[str, str]:
+          scoped_first: bool | None = None, reservation=None) -> tuple[str, str]:
     def say(text: str) -> None:
         if not quiet:
             print(text, flush=True)
@@ -10885,6 +11008,14 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     # What an earlier run of lead already did for this very batch. Anything else (another lock, a drop, a commit made
     # by hand on the batch branch) starts again from the gates: a pass says nothing about a batch that changed.
     st = _local_json(cwd, LEAD_FILE)
+    enforce = bool(reservation and reservation.enforced)
+    if reservation:
+        if enforce and (from_step == "push" or RL.last_deploy(lock)
+                        or (st.get("lockId") == batch["lockId"] and (st.get("deployStarted") or "deploy" in st.get("done", [])))):
+            raise BatchError("Publication may already have started. Reconcile live, the lock and both mains before resuming.")
+        # Only the executing child with the existing production lock can adopt.
+        # The reservation never substitutes for _leading, pass keys or deploy checks.
+        reservation.adopt(batch)
     same = st.get("lockId") == batch["lockId"] and st.get("entries") == ids and (st.get("heads") or {}).get("app") == heads["app"]
     if same and "commit" in (st.get("done") or []):
         same = st.get("siteAfterCommit") == heads["site"]
@@ -10938,6 +11069,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         if pass_note:
             say(f"[lead] note: {pass_note}: no step is taken as passed already, and none is kept as a pass")
     if tkey and not from_step and not (batch.get("probe") or {}).get("peeled"):
+        if enforce:
+            reservation.check()
         have = _load_passes(tkey)
         reused: list[str] = []
         for u in units:
@@ -11057,6 +11190,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             merges = sum(1 for c in st.get("caughtUp") or [] if c.get("repo") == label)
             verdict, why, info = _catch_up(repo, kind, f"batch {name}", may_merge=merges < CATCH_UP_MAX_PER_BATCH)
             if verdict == "unknown":
+                if enforce:
+                    raise BatchError("Cannot validate main under the release reservation. Check the remote before resuming.")
                 say(f"[lead] note: {why}: {label} main is not compared with the batch before this step")
             elif verdict == "onmain":
                 # isabi only: the batch's commit is part of main already (an earlier run of this lead pushed it inside
@@ -11198,6 +11333,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             and _parallel_main_lanes(leader=True) >= 2
         ):
             u_d, u_m = unit, units[idx + 1]
+            if reservation:
+                reservation.stage("TESTING", "Desktop and mobile")
             log_d = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u_d['key'])[:60].strip('-')}.log"
             log_m = logs / f"{tag}-{i + 1:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u_m['key'])[:60].strip('-')}.log"
             last_renew = [time.monotonic()]
@@ -11214,7 +11351,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 [u_d, u_m], [log_d, log_m], env, cwd, app,
                 retries=retries, label_prefix=f"batch {name}", tag_prefix="lead",
                 say=say, renew_cb=_renew_pair_lock, rename_on_retry=True,
+                validate=reservation.check if enforce else None,
             )
+            if enforce:
+                reservation.check()
             pair_slot_q = round(float(u_d.get("_pair_slot_queued_secs") or 0.0), 1)
             if pair_slot_q >= 1.0:
                 st["pairSlotQueuedSecs"] = round(float(st.get("pairSlotQueuedSecs") or 0.0) + pair_slot_q, 1)
@@ -11311,6 +11451,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             _write_local_json(cwd, LEAD_FILE, st)
             idx += 2
             continue
+        if reservation and key != "deploy":
+            phase = "PUBLISHING" if unit["step"] in ("push", "done") else "TESTING"
+            reservation.stage(phase, _check_stage(unit))
         t0 = time.monotonic()
         log = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', key)[:60].strip('-')}.log"
         ok, note, tries, no_start = True, "", 1, False
@@ -11333,6 +11476,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             repo_k, rel_k = unit["probe_gate"]
             with _PowerWatch() as pw:
                 verdict, alone_log = _gate_alone(cwd, app, repo_k, rel_k, holder=str(batch.get("holder") or ""), tag=f"{tag}-{i:02d}")
+            if enforce:
+                reservation.check()
             if verdict in ("fail", "skip") and pw.seen and battery_rerun(unit, [alone_log] if alone_log else [], verdict):
                 continue
             answers = verdict == "pass"
@@ -11352,6 +11497,13 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 st["siteAfterCommit"] = _head(cwd)
         elif key == "done":
             done(cwd, quiet=quiet)
+            if reservation:
+                # --from push can mark deploy done by hand. A journal entry by
+                # itself does not prove that the live parity gate passed.
+                if reservation.publishing or (st.get("byHand") != "push" and "deploy" in st["done"]):
+                    reservation.finish("VERIFIED", "Release verified")
+                else:
+                    reservation.finish("RECONCILING", "Confirm manual deployment")
         elif key == "deploy" and not _synced_shell(cwd, batch)[0]:
             ok, note = _synced_shell(cwd, batch)   # refused before the deploy command is started: nothing is uploaded
         else:
@@ -11377,12 +11529,26 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     # theirs: it is taken in first. Gates kept for these trees are not run again, except where the
                     # leader asked for this very step (--from) or a failed check is being tried (changes set aside).
                     gate_passes_out = logs / f"sync-gate-passes-{tkey[:16]}.json"
-                    _merge_gate_passes(cwd, app, tkey, trees, gate_passes_out, left_over=True)
+                    if enforce:
+                        gate_passes_out = logs / f"sync-gate-passes-{uuid.uuid4().hex}.json"
+                    else:
+                        _merge_gate_passes(cwd, app, tkey, trees, gate_passes_out, left_over=True)
                     unit_env = {**unit_env, GATE_PASSES_OUT_ENV: str(gate_passes_out)}
                     if not from_step and not (batch.get("probe") or {}).get("peeled"):
                         unit_env[GATE_PASSES_IN_ENV] = str(_gate_passes_path(tkey))
                         gates_offered = _kept_gate_count(tkey)
             if ok and key == "deploy":
+                if enforce:
+                    if not _catch_up_on():
+                        for repo in (cwd, app):
+                            _fetch_main(repo)
+                        if _main_shas(cwd, app) != batch["base"]:
+                            raise BatchError("Main changed before publication. Rebuild this batch.")
+                    if shell and batch_version(cwd, app, asked=(batch.get("plan") or {}).get("asked", ""),
+                                               level=batch.get("level") or "fix") != shell:
+                        raise BatchError("Release version changed before publication. Rebuild this batch.")
+                if reservation:
+                    reservation.publish()
                 # Written before the deploy command starts: from here on the bundle may be live, whether the step
                 # then passes, fails after its upload, or is cut off with the PC (drive reads it when this batch's
                 # lock is lost: such a record is never cleared as "before it deployed").
@@ -11411,8 +11577,12 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             try:
                 with sync_cm:
                     while ok:
+                        if enforce and key != "deploy":
+                            reservation.check()
                         with _PowerWatch() as pw:
                             rc = _lead_exec(run_unit, log, unit_env, cwd)
+                        if enforce:
+                            reservation.check()
                         on_bat = pw.seen and unit["step"] in POWER_STEPS
                         if rc != 0 and key == "push:app" and _catch_up_on() and carry_tries < 2:   # noqa: PLR2004
                             carry_tries += 1
