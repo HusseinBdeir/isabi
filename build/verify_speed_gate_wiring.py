@@ -313,6 +313,9 @@ try:
             seen_envs = []
             sa.subprocess.run = lambda cmd, **kw: (seen_envs.append((cmd, dict(kw.get("env") or {}))), subprocess.CompletedProcess(cmd, 0, "ok\n", ""))[1]
             sa.concurrent.futures.ThreadPoolExecutor = RecordingPool
+            # A parent sync can supply its own wait. Exercise the default and explicit override separately.
+            wait_key = "ISABI_LIGHT_SUITES_WAIT_MS"
+            saved_wait = os.environ.pop(wait_key, None)
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     sa.run_release_gates()
@@ -355,7 +358,19 @@ try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     sa.run_release_gates()
                 low_ram_workers = list(seen_workers)
+                default_envs = list(seen_envs)
+                seen_envs.clear()
+                os.environ[wait_key] = "1120000"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sa.run_release_gates()
+                explicit = [e.get(wait_key) for c, e in seen_envs if any("t_light" in str(a) for a in c)]
+                check(bool(explicit) and all(v == "1120000" for v in explicit),
+                      "7 an explicit light-suite wait survives a nested sync", repr(explicit))
             finally:
+                if saved_wait is None:
+                    os.environ.pop(wait_key, None)
+                else:
+                    os.environ[wait_key] = saved_wait
                 if saved_prio is None:
                     os.environ.pop("ISABI_BROWSER_SLOT_PRIORITY", None)
                 else:
@@ -389,7 +404,7 @@ try:
                     os.environ.pop(sa.BL.FREE_RAM_MB_ENV, None)
                 else:
                     os.environ[sa.BL.FREE_RAM_MB_ENV] = saved_ram
-            light_envs = [e for c, e in seen_envs if any("t_light" in str(a) for a in c)]
+            light_envs = [e for c, e in default_envs if any("t_light" in str(a) for a in c)]
             check(
                 leader_16g_workers == [2, 4, 2]
                 and leader_5g_workers == [2, 3, 2]
