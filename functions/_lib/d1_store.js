@@ -47,7 +47,7 @@ import { collectLegacyCandidates, scheduleLegacyIdHits, takeMfgLegacySignals } f
 import { DEPLOYED_SHELL_VER } from './deployed_shell.js';
 import { isWebPushConfigured, sendOverrideRequestPush } from './approval_push.js';
 import { attachUserPasskeysMeta, clearStepUpReceipt, verifyPasskeyOverrideAssertion, writeStepUpReceipt } from './webauthn.js';
-import { attachUserTotpMeta, clearPendingTotpSetup, verifyTotpOverrideCode } from './totp.js';
+import { issueDeviceProof, isTotpEligibleSeat, ensureTotpSchema, attachUserTotpMeta, clearPendingTotpSetup, verifyTotpOverrideCode } from './totp.js';
 import { validateBase64MediaDataUrl } from './gemini.js';
 import { recordStoreSave } from './save_log.js';
 import { invalidateMapsUsageMemCache, MAPS_QUOTA_RULE_IDS } from './google_maps.js';
@@ -1519,7 +1519,15 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
   const ipHash = await hashClientIp(request);
   const isStepUp = Boolean(body && body.step_up === true);
   const isVerifyOnly = Boolean((body && body.verify_only === true) || isStepUp);
-  if (!isVerifyOnly && !isStepUp && method !== 'Owner Impersonation') {
+  const deviceStep = body?.device_step;
+  if (deviceStep) {
+    if (!['options', 'verify'].includes(deviceStep) || isVerifyOnly || !['PIN', 'Face ID'].includes(method) ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      return jsonResponse({ ok: false, error: 'Enter a valid work email.' }, 400);
+    }
+    const limit = await checkD1RateLimit(env, 'device-login:' + ipHash, 30, 60);
+    if (!limit.allowed) return jsonResponse({ ok: false, error: 'Please wait a minute and try again.' }, 429);
+  } else if (!isVerifyOnly && !isStepUp && method !== 'Owner Impersonation') {
     if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
       return jsonResponse({
         ok: false,
@@ -1675,11 +1683,19 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
     }
   }
 
+  if (deviceStep) {
+    await ensureTotpSchema(env.DB);
+    const enrolled = isTotpEligibleSeat(row) && await env.DB.prepare("SELECT 1 FROM user_totp WHERE user_id = ?1 AND secret_enc != ''").bind(String(row.id)).first();
+    if (!enrolled) return failAuth('Invalid email or Access PIN.');
+  }
   const wsFaceSettings = await readWorkspaceFaceSettings(env.DB);
   // No default PIN: a seat with no PIN on file cannot pass a PIN check until an Owner sets one.
   const expectedPin = String(row.pin_code || '').trim();
   const hasEnrolledBio = safeJsonParse(row.face_samples, []).some(isValidFaceVec);
   const authMode = resolveServerSeatAuthMode(row, wsFaceSettings, hasEnrolledBio);
+  if (deviceStep === 'options') {
+    return jsonResponse({ ok: true, mode: hasEnrolledBio ? authMode : 'pin_only' });
+  }
   // Face ID or PIN, never both (owner decision 2026-11-12): under `either` a verified Face ID alone
   // signs in, and a PIN alone signs in. Only a seat or workspace set to `both` still asks for the two.
   const needsTwoFactor = (authMode === 'both' && hasEnrolledBio) || /2fa/i.test(method);
@@ -1810,6 +1826,9 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
     await upgradePlaintextSeatPinIfNeeded(env.DB, row, pin);
   }
 
+  if (deviceStep === 'verify') {
+    return jsonResponse({ ok: true, device_proof: await issueDeviceProof(env.DB, row, authMode) });
+  }
   if (isVerifyOnly) {
     if (!isKioskVerifyOnly) {
       await clearAuthFailure(env.DB, ipHash, row.email, { face: verifiedFaceDist !== null, keepIp: !pinVerified && verifiedFaceDist !== null, keepEmail: !pinVerified && verifiedFaceDist !== null });

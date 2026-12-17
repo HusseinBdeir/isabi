@@ -15,7 +15,6 @@ import {
   constantTimeEqual,
   hashClientIp,
   isAllowedCorsOrigin,
-  isBrowserTrustRequired,
   isOwnerOrFullGroupSession,
   jsonResponse,
   resolveEdgeJwtSecret,
@@ -693,6 +692,36 @@ async function sha256HexIsabi(text) {
   const dig = new Uint8Array(await crypto.subtle.digest('SHA-256', ENC.encode(String(text || ''))));
   return Array.from(dig, b => b.toString(16).padStart(2, '0')).join('');
 }
+
+// A primary credential never grants a session or browser trust. Store only a
+// domain-separated digest, bound to the account and its current sign-in policy.
+async function deviceNonce(row, mode, proof) {
+  return 'device:' + await sha256HexIsabi(JSON.stringify([row.id, row.email, mode, proof]));
+}
+
+export async function issueDeviceProof(db, row, mode) {
+  await ensureTotpSchema(db);
+  const proof = u8ToB64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const now = Date.now();
+  await db.prepare('DELETE FROM user_totp_push_nonces WHERE expires_at_ms <= ?1').bind(now).run();
+  await db.prepare('INSERT INTO user_totp_push_nonces (nonce, expires_at_ms) VALUES (?1, ?2)')
+    .bind(await deviceNonce(row, mode, proof), now + 300000).run();
+  return proof;
+}
+
+async function checkDeviceProof(db, row, body, consume = false) {
+  const proof = body?.device_proof;
+  if (!row || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) return false;
+  const key = await deviceNonce(row, await getSeatAuthMode(db, row), proof);
+  const where = ' FROM user_totp_push_nonces WHERE nonce = ?1 AND expires_at_ms > ?2';
+  if (!consume) return Boolean(await db.prepare('SELECT 1' + where).bind(key, Date.now()).first());
+  const result = await db.prepare('DELETE' + where).bind(key, Date.now()).run();
+  return result.meta?.changes === 1;
+}
+
+const deviceRequired = () => jsonResponse({
+  ok: false, device_required: true, error: 'Verify your Access PIN or Face ID first.'
+}, 403);
 
 function generateIsabiMatchChoices() {
   const span = 90;
@@ -1624,6 +1653,8 @@ export async function handleTotpApi(request, env, session, body, url) {
     };
 
     const row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
+    const newDevice = !(await verifyBrowserTrustCookie(request, env));
+    if (newDevice && !(await checkDeviceProof(env.DB, row, body))) return deviceRequired();
     const totpRow = row
       ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
       : null;
@@ -1651,42 +1682,15 @@ export async function handleTotpApi(request, env, session, body, url) {
     // Check authMode ONLY after a valid TOTP code so unauthenticated callers cannot probe seat auth_mode.
     const hasBio = rowHasEnrolledFaceBio(row);
     const authMode = await getSeatAuthMode(env.DB, row);
-    const browserUntrustedNow = (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env));
-    if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
-      if (!browserUntrustedNow) {
-        return failLogin(authMode === 'pin_only' ? 'PIN sign-in active for this seat.' : 'This seat requires Face ID sign-in.', 401);
-      }
-      const nowIsoTrust = new Date(nowMs).toISOString();
-      const burnedTrust = await burnTotpStepAtomic(env.DB, row.id, vr.matchedStep, nowIsoTrust);
-      if (!burnedTrust) {
-        return failLogin('Invalid email or Authenticator code.', 401);
-      }
-      await Promise.all([
-        clearAuthFailure(env.DB, ipHash, row.email, {}),
-        clearKeys(env.DB, lockKeysTotp)
-      ]);
-      const trustMsg = authMode === 'pin_only'
-        ? 'Browser verified. Enter your Access PIN to sign in.'
-        : 'Browser verified. Look at the camera for Face ID sign-in.';
-      const trustOut = jsonResponse({
-        ok: false,
-        browser_trusted_now: true,
-        second_factor_mode: authMode,
-        email: row.email,
-        error: trustMsg
-      }, 401);
-      try {
-        const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
-        const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
-        const trustTok = await signBrowserTrustToken(env);
-        trustOut.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
-      } catch (_) {}
-      return trustOut;
+    if (newDevice) {
+      if (!(await checkDeviceProof(env.DB, row, body, true))) return deviceRequired();
+    } else if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
+      return failLogin(authMode === 'pin_only' ? 'PIN sign-in active for this seat.' : 'This seat requires Face ID sign-in.', 401);
     }
 
     let usedMethod = 'Authenticator (TOTP)';
     let confidenceVal = 100;
-    if (authMode === 'both' && hasBio) {
+    if (!newDevice && authMode === 'both' && hasBio) {
       const faceDesc = body && body.face_descriptor;
       if (!isValidFaceVec(faceDesc)) {
         return jsonResponse({
@@ -1873,7 +1877,8 @@ export async function handleTotpApi(request, env, session, body, url) {
       ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
       : null;
     let eligibleReal = Boolean(row && isTotpEligibleSeat(row) && totpRow && totpRow.secret_enc);
-    const browserUntrustedPushStart = purpose === 'login' && (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env));
+    const browserUntrustedPushStart = purpose === 'login' && !(await verifyBrowserTrustCookie(request, env));
+    if (browserUntrustedPushStart && !(await checkDeviceProof(env.DB, row, body))) return deviceRequired();
     if (eligibleReal) {
       const hasBio = rowHasEnrolledFaceBio(row);
       const authMode = await getSeatAuthMode(env.DB, row);
@@ -2191,38 +2196,10 @@ export async function handleTotpApi(request, env, session, body, url) {
     }
     const hasBio = rowHasEnrolledFaceBio(row);
     const authMode = await getSeatAuthMode(env.DB, row);
-    const browserUntrustedPushPoll = purpose === 'login' && (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env));
-    if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
-      if (browserUntrustedPushPoll) {
-        const claimedTrust = await env.DB.prepare(
-          "UPDATE user_totp_challenges SET status = 'claimed' WHERE challenge_id = ?1 AND status = 'approved'"
-        ).bind(challengeId).run();
-        if (!claimedTrust || !claimedTrust.meta || claimedTrust.meta.changes !== 1) {
-          return jsonResponse({ ok: false, status: 'claimed', error: 'Challenge already claimed.' }, 409);
-        }
-        const pollEmail = String(row.email || '').trim().toLowerCase();
-        await Promise.all([
-          clearAuthFailure(env.DB, ipHash, pollEmail, {}),
-          clearKeys(env.DB, [`rl:totp_ip:${ipHash}`, ...(pollEmail ? [`rl:totp_em_ip:${ipHash}:${pollEmail}`] : [])])
-        ]);
-        const trustMsg = authMode === 'pin_only'
-          ? 'Browser verified. Enter your Access PIN to sign in.'
-          : 'Browser verified. Look at the camera for Face ID sign-in.';
-        const trustOut = jsonResponse({
-          ok: false,
-          browser_trusted_now: true,
-          second_factor_mode: authMode,
-          email: row.email,
-          error: trustMsg
-        }, 401);
-        try {
-          const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
-          const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
-          const trustTok = await signBrowserTrustToken(env);
-          trustOut.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
-        } catch (_) {}
-        return trustOut;
-      }
+    const newDevice = purpose === 'login' && !(await verifyBrowserTrustCookie(request, env));
+    if (newDevice) {
+      if (!(await checkDeviceProof(env.DB, row, body, true))) return deviceRequired();
+    } else if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
       await env.DB.prepare(
         "UPDATE user_totp_challenges SET status = 'denied' WHERE challenge_id = ?1 AND status = 'approved'"
       ).bind(challengeId).run();
@@ -2230,7 +2207,7 @@ export async function handleTotpApi(request, env, session, body, url) {
     }
     let usedMethod = 'Authenticator Push (Number Match)';
     let confidenceVal = 100;
-    if (authMode === 'both' && hasBio && (purpose === 'login' || purpose === 'step_up')) {
+    if (!newDevice && authMode === 'both' && hasBio && (purpose === 'login' || purpose === 'step_up')) {
       const faceDesc = body && body.face_descriptor;
       if (!isValidFaceVec(faceDesc)) {
         return jsonResponse({
