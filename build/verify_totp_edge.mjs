@@ -908,6 +908,19 @@ async function runPartAEdge() {
   check('Edge push_pending lists challenge with 3 sorted choices & no claimSecret',
     Boolean(chItemU1 && Array.isArray(chItemU1.choices) && chItemU1.choices.length === 3 && chItemU1.choices.includes(startU1.json.matchNumber) && !chItemU1.claimSecret)
   );
+  {
+    const old = 'previous@isabi.test';
+    d1.db.prepare("INSERT INTO auth_sessions (id, user_id, email) VALUES ('old-login','u1',?)").run(old);
+    const recovered = await bellPendingFor(old, secU1, devU1);
+    const unrelated = await bellPendingFor('unknown@isabi.test', secU1, devU1);
+    const wrongPhone = await bellPendingFor(old, secU1, 'other_phone');
+    const wrongKey = await bellPendingFor(old, secU3, devU1);
+    check('Paired phone with previous email recovers current address and pending sign-in only with current key',
+      recovered.json.accountEmail === 'owner@isabi.test' &&
+      recovered.json.challenges?.some(c => c.challengeId === startU1.json.challengeId) &&
+      [unrelated, wrongPhone, wrongKey].every(r => r.status === 401 && !r.json.accountEmail && !r.json.challenges));
+    d1.db.prepare("DELETE FROM auth_sessions WHERE id = 'old-login'").run();
+  }
   check('Signed phone sees the same browser tag and session capability',
     pendU1.json.activeSessions && chItemU1?.appLabel === 'iSabi #AB1234');
   {

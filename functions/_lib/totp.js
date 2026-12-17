@@ -2012,8 +2012,20 @@ export async function handleTotpApi(request, env, session, body, url) {
     if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > TOTP_PUSH_CLOCK_WINDOW_MS) {
       return replyJson({ ok: false, error: 'Signature timestamp expired.' }, 401);
     }
-    const row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 OR lower(id) = ?1 LIMIT 1')
+    let row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 OR lower(id) = ?1 LIMIT 1')
       .bind(accountIdent).first();
+    // A paired phone may still sign with the address saved at enrollment.
+    // Resolve only an unambiguous previous address for this phone. The current
+    // seat key must authenticate the original message before disclosing anything.
+    if (!row && accountIdent.includes('@') && accountIdent.length <= 254) {
+      const paired = (await env.DB.prepare(
+        `SELECT u.* FROM user_totp_push p JOIN users u ON u.id = p.user_id
+         WHERE p.device_id = ?1 AND EXISTS (
+           SELECT 1 FROM auth_sessions s WHERE s.user_id = u.id AND lower(s.email) = ?2
+         ) LIMIT 2`
+      ).bind(deviceId, accountIdent).all()).results || [];
+      if (paired.length === 1 && isTotpEligibleSeat(paired[0])) row = paired[0];
+    }
     const totpRow = row
       ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
       : null;
@@ -2051,7 +2063,7 @@ export async function handleTotpApi(request, env, session, body, url) {
         createdAt: Number(r.created_at_ms)
       };
     });
-    return replyJson({ ok: true, activeSessions: true, challenges });
+    return replyJson({ ok: true, activeSessions: true, challenges, accountEmail: String(row.email || '').trim().toLowerCase() });
   }
 
   if (action === 'push_respond') {
