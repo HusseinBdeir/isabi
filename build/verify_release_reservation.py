@@ -318,6 +318,48 @@ class Runner(Offline):
         self.assertFalse(self.room.calls)
         self.assertFalse(self.ticket.exists())
 
+    def test_owner_priority_can_test_beside_a_lease_but_cannot_publish(self):
+        ordinary = self.reserve()
+        ordinary.received(dict(site=dict(sha="b" * 40)), [])
+        ordinary.claim(1)
+        old = self.room.owner, self.room.fence
+        slot = Mock(return_value=contextlib.nullcontext())
+        self.replace(RB, _acquire_host_preflight_slot=slot)
+        self.entry["priority"] = {"at": "2026-12-17T00:00:00Z"}
+        self.assertEqual(self.preflight(), "PASSED")
+        self.assertTrue(slot.call_args.kwargs["priority"])
+        self.assertEqual(self.ran, ["static:fast", "main:desktop", "sync"])
+        self.assertEqual(old, (self.room.owner, self.room.fence))
+        self.assertEqual(self.room.ops.count("claim"), 1)
+        self.assertNotIn("publish", self.room.ops)
+        ordinary.check()
+        self.assertEqual(self.lead(), "SHIPPED")
+        self.assertEqual(self.room.ops.count("adopt"), 1)
+        self.assertEqual(self.room.ops.count("publish"), 1)
+        with self.assertRaises(RL.LockError):
+            ordinary.check()
+
+    def test_priority_rebuilds_on_change_and_fails_closed_on_leader_refusal(self):
+        def move(key):
+            if key == "main:desktop":
+                self.main["site"] = "4" * 40
+            return 0
+        self.on_run = move
+        result = RB.preflight(self.site, holder="test", app_branch="change", full=True, quiet=True, priority=True)
+        self.assertEqual(result[0], "PASSED")
+        self.assertEqual(self.ran.count("main:desktop"), 2)
+        self.assertEqual(RB._read_json_file(self.ticket)["main"], self.main)
+        self.room.reject = "adopt"
+        with self.assertRaises(RL.LockError):
+            self.lead()
+        self.assertNotIn("deploy", self.ran)
+
+    def test_unrelated_mark_cannot_grant_priority(self):
+        self.entry.update(priority={"at": "now"}, app={"sha": "b" * 40})
+        self.assertEqual(self.preflight(), "PASSED")
+        self.assertIn("claim", self.room.ops)
+        self.assertIn("ready", self.room.ops)
+
     def test_shadow_offline_does_not_change_checks_or_ticket(self):
         os.environ[RR.MODE] = "shadow"
         self.replace(RL, _cf_request=Mock(side_effect=TimeoutError))
@@ -360,6 +402,21 @@ class Runner(Offline):
         self.assertEqual(self.ran, ["static:fast", "static:fast", "main:desktop", "sync"])
         self.assertEqual(self.room.calls[-1]["event"]["entryIds"], [ENTRY["id"]])
         self.assertEqual(self.room.ops[-1], "ready")
+
+    def test_displaced_preflight_rejoins_with_new_owner_on_new_main(self):
+        def move(key):
+            if key == "main:desktop" and self.ran.count(key) == 1:
+                self.main["site"] = "4" * 40
+                self.room.fence += 1
+                self.room.until = 0
+            return 0
+
+        self.on_run = move
+        self.assertEqual(self.preflight(), "PASSED")
+        self.assertEqual(self.ran, ["static:fast", "main:desktop", "static:fast", "main:desktop", "sync"])
+        self.assertEqual(RB._read_json_file(self.ticket)["main"], self.main)
+        self.assertEqual(len({r["ownerId"] for r in self.room.calls if r["op"] == "claim"}), 2)
+        self.assertEqual(self.room.ops.count("ready"), 1)
 
     def test_late_result_does_not_create_pass_ticket_or_void(self):
         os.environ[RB.PASSES_ENV] = "on"
@@ -457,6 +514,26 @@ class Runner(Offline):
 
 
 class StepProgress(unittest.TestCase):
+    def test_parallel_output_before_log_flush_and_heartbeat(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(RR, "_observe") as send:
+            log, out = Path(td) / "sync.log", Path(td) / "passes.json"
+            log.write_text("KEPT: release gate isabi/build/a.py passed earlier\n")
+            passed = {"at": "2026-12-18T00:00:00Z", "secs": 17}
+            out.write_text(json.dumps({"v": 1, "gates": {"isabi/build/a.py": passed,
+                "isabi-app/build/b.py": passed, "untrusted": passed, "isabi/build/c.py": {}}}))
+            r = RR.Reservation("shadow")
+            stamp = out.stat().st_mtime_ns
+            self.assertEqual(r.report_checks(log, 1, output=str(out), since_ns=stamp+1), 1)
+            send.assert_not_called()
+            self.assertEqual(r.report_checks(log, 1, output=str(out), since_ns=stamp), 2)
+            out.write_text("broken")
+            self.assertEqual(r.report_checks(log, 2, output=str(out), since_ns=stamp, alive=True), 2)
+            self.assertEqual(send.call_count, 2)
+            event = send.call_args.args[0]["event"]
+            self.assertEqual(event["passed"], 2)
+            self.assertEqual(event["stage"], "Checks still running")
+            self.assertNotIn("b.py", str(send.call_args))
+
     def test_distinct_results_only(self):
         with tempfile.TemporaryDirectory() as td, patch.object(RR, "_observe") as send:
             log = Path(td) / "sync.log"
