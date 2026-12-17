@@ -86,3 +86,27 @@ counts and receipt-to-verification seconds. Only a verified outcome contributes
 to latency. A small sample, a missing event, a new attempt or a combined batch
 can bias these numbers. Compare equivalent workloads and check the full batch
 log for reruns, queue age and throughput before changing scheduling.
+
+## Using reservations
+
+Cloudflare runs use shadow telemetry by default. It records observations only.
+The existing production lock, queue rules and ticket checks still decide what
+ships. Set ISABI_RELEASE_RESERVATION to off to disable the new runner hooks.
+Local Git fixtures remain independent of the room.
+
+In enforce mode a preflight claims the shared test slot after its cheap checks.
+A 30-second heartbeat renews the 180-second lease. Ready hands off for 120
+seconds. The leader with the production lock can take over before publication.
+A new owner receives a different fence, so a delayed former worker cannot renew.
+Combined batches still use the production lock for final assembly and checks.
+An interrupted publication requires reconciliation against live, the deployment
+journal and both repository heads. Stop new attempts until the outcome is known.
+A receipt, a test reservation and a claim to deploy each fall short of live proof.
+
+Enforcement requires ISABI_RELEASE_RESERVATION=enforce and
+ISABI_RESERVATION_FLEET_READY=1 on the Cloudflare backend. Fleet readiness is
+an operator assertion. Older branches and other machines can still run legacy
+commands. Leave enforcement disabled while any such path exists, or while busy
+and idle comparisons lack evidence of an improvement. Before rollback, resolve
+any in-flight publication and allow older claims to drain. Never use the rollback
+switch to bypass the publication journal or resolve uncertain deploy state.
