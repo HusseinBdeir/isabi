@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_replay.observations import summarize
 from release_replay.model import (
     BUSY, CHECKS, IDLE, Job, Lane, Pin, Ticket, batch, batch_ready, metrics, replay,
 )
@@ -13,6 +14,22 @@ from release_replay.timings import VERSIONS, extract, groups, load, overlap
 
 
 class Evidence(unittest.TestCase):
+    def test_receipt_report(self):
+        def row(key, revision, start, end, phase="VERIFIED", shadow=True):
+            return dict(submissionId=key, revision=revision, submittedAt=start * 1000,
+                        updatedAt=end * 1000, phase=phase, shadow=shadow)
+        data = [row("a", 4, 1, 5), row("a", 1, 1, 2, "TESTING"),
+                row("b", 3, 2, 4), row("c", 5, 5, 8, shadow=False),
+                row("d", 6, 9, 10, "INTERVENTION"), row("e", 7, 42, 3)]
+        result = summarize(data)
+        self.assertEqual(result["shadow busy"], dict(verified=2, intervention=0, other=0,
+                                                      medianSecs=3, p95Secs=4))
+        self.assertEqual(result["coordinated no overlap seen"]["verified"], 1)
+        self.assertEqual(result["shadow no overlap seen"]["intervention"], 1)
+        self.assertNotIn("medianSecs", result["shadow no overlap seen"])
+        self.assertEqual(result, summarize(reversed(data)))
+        self.assertEqual(summarize([]), {})
+
     def test_pinned_window(self):
         history, actual = load()
         self.assertEqual([r["version"] for r in history], VERSIONS)

@@ -76,3 +76,13 @@ passes, independent targets, forced rechecks, app/site/version changes, failed
 checks, expiry, fencing and reconciliation. Check names represent required
 groups. The model does not execute the 194 checks, exercise real concurrency,
 or establish production latency, sustained throughput or rollout safety.
+
+## Monitoring the rollout
+
+Run `python build/release_replay/observations.py --live` to read the configured
+room. Pass `--file snapshot.json` instead for a saved reservation response.
+This reads the most recent event per retained submission and emits aggregate
+counts and receipt-to-verification seconds. Only a verified outcome contributes
+to latency. A small sample, a missing event, a new attempt or a combined batch
+can bias these numbers. Compare equivalent workloads and check the full batch
+log for reruns, queue age and throughput before changing scheduling.
