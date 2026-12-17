@@ -66,7 +66,7 @@ function makeDoc(slug = T) {
     accountType: 'client',
     tenantSlug: slug,
     isolatedFromOwnerApp: true,
-    entities: [{ key: `${slug}_group` }, { key: N }, { key: S }],
+    entities: [{ key: `${slug}_group` }, { key: N, defaultCurrency: 'KWD' }, { key: S, defaultCurrency: 'KWD' }],
     stores: [
       { site_id: 'n1', entity_key: N },
       { site_id: 'n2', entity_key: N },
@@ -76,16 +76,16 @@ function makeDoc(slug = T) {
 }
 
 const baseRows = () => [
-  { entity_key: N, site: 'n1', month: '2026-08', feed: 'stock', metrics: { food: 100.5, packaging: 20, waste: 3.25 } },
-  { entity_key: N, site: 'n1', month: '2026-09', feed: 'stock', metrics: { food: 90, packaging: null, waste: 4 } },
-  { entity_key: N, site: 'n2', month: '2026-09', feed: 'stock', metrics: { food: null } },
-  { entity_key: S, site: 's1', month: '2026-09', feed: 'stock', metrics: { food: 50 } },
-  { entity_key: N, site: 'n1', month: '2026-09', feed: 'pay', metrics: { cost: 1000, workers: 10, due: 900, overtime: 50 } },
-  { entity_key: N, site: 'n2', month: '2026-09', feed: 'pay', metrics: { cost: 300, workers: 4, due: 280, overtime: 0 } },
-  { entity_key: S, site: 's1', month: '2026-09', feed: 'pay', metrics: { cost: 500, workers: 5 } },
-  { entity_key: N, site: 'n1', month: '2026-09', feed: 'channels', platform: 'aggregator_b', metrics: { sales: 100 } },
-  { entity_key: N, site: 'n1', month: '2026-09', feed: 'channels', platform: 'aggregator_a', metrics: { fees: -12.5, sales: 400, orders: 37, net: 380, promotions: 5, bank: 380, base: 400 } },
-  { entity_key: S, site: 's1', month: '2026-09', feed: 'channels', platform: 'aggregator_a', metrics: { sales: 250, orders: 20 } }
+  { entity_key: N, site: 'n1', currency: 'KWD', month: '2026-08', feed: 'stock', metrics: { food: 100.5, packaging: 20, waste: 3.25 } },
+  { entity_key: N, site: 'n1', currency: 'KWD', month: '2026-09', feed: 'stock', metrics: { food: 90, packaging: null, waste: 4 } },
+  { entity_key: N, site: 'n2', currency: 'KWD', month: '2026-09', feed: 'stock', metrics: { food: null } },
+  { entity_key: S, site: 's1', currency: 'KWD', month: '2026-09', feed: 'stock', metrics: { food: 50 } },
+  { entity_key: N, site: 'n1', currency: 'KWD', month: '2026-09', feed: 'pay', metrics: { cost: 1000, workers: 10, due: 900, overtime: 50, overtime_workers: 5 } },
+  { entity_key: N, site: 'n2', currency: 'KWD', month: '2026-09', feed: 'pay', metrics: { cost: 300, workers: 4, due: 280, overtime: 0 } },
+  { entity_key: S, site: 's1', currency: 'KWD', month: '2026-09', feed: 'pay', metrics: { cost: 500, workers: 5 } },
+  { entity_key: N, site: 'n1', currency: 'KWD', month: '2026-09', feed: 'channels', platform: 'aggregator_b', metrics: { sales: 100 } },
+  { entity_key: N, site: 'n1', currency: 'KWD', month: '2026-09', feed: 'channels', platform: 'aggregator_a', metrics: { fees: -12.5, sales: 400, orders: 37, net: 380, promotions: 5, bank: 380, base: 400 } },
+  { entity_key: S, site: 's1', currency: 'KWD', month: '2026-09', feed: 'channels', platform: 'aggregator_a', metrics: { sales: 250, orders: 20 } }
 ];
 
 const makeVersion = (over = {}) => ({
@@ -101,7 +101,7 @@ const makeVersion = (over = {}) => ({
 });
 
 const row = (entity_key, site, month, feed, metrics, platform) =>
-  (platform ? { entity_key, site, month, feed, metrics, platform } : { entity_key, site, month, feed, metrics });
+  (platform ? { entity_key, site, month, feed, currency: 'KWD', metrics, platform } : { entity_key, site, month, feed, currency: 'KWD', metrics });
 const EXPECTED_ALL = [
   row(N, 'n1', '2026-08', 'stock', { food: 100.5, packaging: 20, waste: 3.25 }),
   row(N, 'n1', '2026-09', 'channels', { fees: -12.5, sales: 400, orders: 37, net: 380, promotions: 5, bank: 380, base: 400 }, 'aggregator_a'),
@@ -156,8 +156,8 @@ await check('platform owner gets every approved aggregate, sorted, small pay gro
   assert.deepEqual(out, EXPECTED_ALL);
   for (const r of out) {
     assert.deepEqual(Object.keys(r), r.feed === 'channels'
-      ? ['entity_key', 'site', 'month', 'feed', 'metrics', 'platform']
-      : ['entity_key', 'site', 'month', 'feed', 'metrics']);
+      ? ['entity_key', 'site', 'month', 'feed', 'currency', 'metrics', 'platform']
+      : ['entity_key', 'site', 'month', 'feed', 'currency', 'metrics']);
   }
 });
 await check('Admin and Owner seats with all companies get pay', async () => {
@@ -274,6 +274,8 @@ await check('every version contract violation refuses the whole version', async 
     'cross-company site': v => { v.rows.push({ entity_key: S, site: 'n1', month: '2026-10', feed: 'stock', metrics: { food: 1 } }); },
     'unknown site': v => { v.rows.push({ entity_key: N, site: 'shared_all', month: '2026-10', feed: 'stock', metrics: { food: 1 } }); },
     'padded entity key': v => { firstStock(v).entity_key = ` ${N}`; },
+    'missing currency': v => { delete firstStock(v).currency; },
+    'wrong currency': v => { firstStock(v).currency = 'SAR'; },
     'row extra key': v => { firstStock(v).sheet = 'Sheet1'; },
     'row staff key': v => { firstPay(v).employee = 'Synthetic Person'; },
     'pay staff metric': v => { firstPay(v).metrics.employee_name = 1; },
@@ -376,8 +378,8 @@ await check('rollback via the pointer restores the earlier approved output exact
 });
 
 // 10. Pay disclosure: version differencing
-const pay = (ek, site, month, workers, cost) => ({ entity_key: ek, site, month, feed: 'pay', metrics: { cost, workers } });
-const stockRow = { entity_key: N, site: 'n1', month: '2026-09', feed: 'stock', metrics: { food: 90 } };
+const pay = (ek, site, month, workers, cost) => ({ entity_key: ek, site, currency: 'KWD', month, feed: 'pay', metrics: { cost, workers } });
+const stockRow = { entity_key: N, site: 'n1', currency: 'KWD', month: '2026-09', feed: 'stock', metrics: { food: 90 } };
 const payKeys = rows => rows.filter(r => r.feed === 'pay').map(r => `${r.site}:${r.month}:${r.metrics.workers}`).sort();
 
 await check('worker changes of 1 to 4 against published ancestors are suppressed', async () => {
@@ -430,7 +432,18 @@ await check('an unverifiable supersedes chain drops pay but keeps other feeds', 
   point(b, T, publish(b, T, makeVersion({ supersedes: anc, rows })));
   assert.deepEqual(await run({ BUCKET: b }, OWNER), expectStockOnly);
 });
-await check('differencing reaches 6 ancestors and stops beyond', async () => {
+await check('overtime requires enough contributors and the contributor count stays private', async () => {
+  for (const count of [null, 0, 4, 5.5, 11]) {
+    const b = makeBucket();
+    const r = pay(N, 'n2', '2026-07', 10, 2000);
+    Object.assign(r.metrics, { overtime: 73, overtime_workers: count });
+    point(b, T, publish(b, T, makeVersion({ rows: [r] })));
+    const [out] = await run({ BUCKET: b }, OWNER);
+    assert.equal(out.metrics.workers, 10);
+    assert.ok(!('overtime' in out.metrics) && !('overtime_workers' in out.metrics));
+  }
+});
+await check('differencing reaches 6 ancestors and fails closed beyond', async () => {
   const chain = (gap) => {
     const b = makeBucket();
     let prev = publish(b, T, makeVersion({ rows: [pay(N, 'n2', '2026-07', 20, 2000)] }));
@@ -441,7 +454,7 @@ await check('differencing reaches 6 ancestors and stops beyond', async () => {
     return { BUCKET: b };
   };
   assert.deepEqual(payKeys(await run(chain(5), OWNER)), []);
-  assert.deepEqual(payKeys(await run(chain(6), OWNER)), ['n2:2026-07:18']);
+  assert.deepEqual(payKeys(await run(chain(6), OWNER)), []);
 });
 
 const total = passed + failures.length;

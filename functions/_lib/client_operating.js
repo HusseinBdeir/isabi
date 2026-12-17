@@ -10,10 +10,10 @@ const POINTER_SCHEMA = 'isabi.client_operating.pointer/1';
 const VERSION_SCHEMA = 'isabi.client_operating.version/1';
 const POINTER_KEYS = ['schema', 'tenant_slug', 'version'];
 const VERSION_KEYS = ['schema', 'tenant_slug', 'companies', 'state', 'finance_signoff', 'disclosure_review', 'supersedes', 'rows'];
-const ROW_KEYS = new Set(['entity_key', 'site', 'month', 'feed', 'metrics', 'platform']);
+const ROW_KEYS = new Set(['entity_key', 'site', 'month', 'feed', 'currency', 'metrics', 'platform']);
 const FEED_METRICS = new Map([
   ['stock', ['food', 'packaging', 'waste']],
-  ['pay', ['cost', 'workers', 'due', 'overtime']],
+  ['pay', ['cost', 'workers', 'due', 'overtime', 'overtime_workers']],
   ['channels', ['fees', 'sales', 'orders', 'net', 'promotions', 'bank', 'base']]
 ]);
 const MAX_POINTER_BYTES = 1024;
@@ -56,7 +56,7 @@ async function loadScopedRows(env, tenantSlug, access, doc) {
   const version = await loadVersion(bucket, slug, pointer.version);
   if (!version) return [];
   for (const company of version.companies) if (!index.entities.has(company)) return [];
-  for (const row of version.rows) if (index.siteEntity.get(row.site) !== row.entity_key) return [];
+  for (const row of version.rows) if (index.siteEntity.get(row.site) !== row.entity_key || index.entities.get(row.entity_key) !== row.currency) return [];
 
   const visible = version.rows.filter(r => scope.all || scope.allowed.has(r.entity_key));
   let blocked = null;
@@ -68,7 +68,7 @@ async function loadScopedRows(env, tenantSlug, access, doc) {
       if (!blocked || blocked.has(r.key) || !Number.isInteger(workers) || workers < MIN_PAY_GROUP) continue;
     }
     if (!Object.keys(r.metrics).length) continue;
-    const row = { entity_key: r.entity_key, site: r.site, month: r.month, feed: r.feed, metrics: { ...r.metrics } };
+    const row = { entity_key: r.entity_key, site: r.site, month: r.month, feed: r.feed, currency: r.currency, metrics: { ...r.metrics } };
     if (r.platform) row.platform = r.platform;
     out.push(row);
   }
@@ -93,8 +93,8 @@ function readScope(access, slug) {
 function indexDoc(doc, slug) {
   if (!isPlainObject(doc) || doc.accountType !== 'client' || doc.isolatedFromOwnerApp !== true
       || String(doc.tenantSlug || '').toLowerCase() !== slug || !Array.isArray(doc.entities) || !Array.isArray(doc.stores)) return null;
-  const entities = new Set();
-  for (const e of doc.entities) if (e && typeof e.key === 'string' && e.key.trim()) entities.add(e.key.trim());
+  const entities = new Map();
+  for (const e of doc.entities) if (e && typeof e.key === 'string' && e.key.trim()) entities.set(e.key.trim(), e.defaultCurrency);
   const siteEntity = new Map();
   for (const st of doc.stores) {
     if (!st || st.site_id == null) continue;
@@ -161,6 +161,7 @@ function parseRow(r, companies) {
   if (!isPlainObject(r) || !Object.keys(r).every(k => ROW_KEYS.has(k))) return null;
   const { entity_key: ek, site, month, feed, metrics } = r;
   if (!isKey(ek) || !companies.has(ek) || !isKey(site) || typeof month !== 'string' || !MONTH_RE.test(month)) return null;
+  if (typeof r.currency !== 'string' || !/^[A-Z]{3}$/.test(r.currency)) return null;
   const names = typeof feed === 'string' ? FEED_METRICS.get(feed) : undefined;
   if (!names || !isPlainObject(metrics) || !Object.keys(metrics).every(k => names.includes(k))) return null;
   const hasPlatform = hasOwn(r, 'platform');
@@ -171,8 +172,13 @@ function parseRow(r, companies) {
     if (typeof metrics[name] !== 'number' || !Number.isFinite(metrics[name])) return null;
     out[name] = metrics[name];
   }
+  if (feed === 'pay') {
+    if (!Number.isInteger(out.overtime_workers) || out.overtime_workers < MIN_PAY_GROUP
+        || out.overtime_workers > out.workers) delete out.overtime;
+    delete out.overtime_workers;
+  }
   const platform = feed === 'channels' ? r.platform : '';
-  return { key: JSON.stringify([ek, site, month, feed, platform]), entity_key: ek, site, month, feed, platform, metrics: out };
+  return { key: JSON.stringify([ek, site, month, feed, platform]), entity_key: ek, site, month, feed, currency: r.currency, platform, metrics: out };
 }
 
 // Pay keys whose worker count moved by 1 to 4 against any recent published ancestor, or null when the chain cannot be verified
@@ -194,7 +200,7 @@ async function differencingBlocks(bucket, slug, version) {
     }
     next = prev.supersedes;
   }
-  return blocked;
+  return next ? null : blocked;
 }
 
 async function loadAncestor(bucket, slug, sha) {

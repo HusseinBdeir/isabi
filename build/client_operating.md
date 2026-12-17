@@ -49,6 +49,7 @@ const operatingRows = await loadClientOperating(env, tenantSlug, access, loaded.
 | Key | Rule |
 |---|---|
 | `entity_key` | Listed in `companies`. |
+| `currency` | Three uppercase letters matching the company default currency. Amounts must be in this native currency. |
 | `site` | Equals a `doc.stores[].site_id` whose `entity_key` is this row's `entity_key`. Shared or unallocated buckets cannot be published unless the snapshot lists them as a store of that company. |
 | `month` | `YYYY-MM`, service month. |
 | `feed` | `stock`, `pay` or `channels`. |
@@ -58,7 +59,7 @@ const operatingRows = await loadClientOperating(env, tenantSlug, access, loaded.
 | Feed | Metric names |
 |---|---|
 | `stock` | `food`, `packaging`, `waste` |
-| `pay` | `cost`, `workers`, `due`, `overtime` |
+| `pay` | `cost`, `workers`, `due`, `overtime`, `overtime_workers` (input only) |
 | `channels` | `fees`, `sales`, `orders`, `net`, `promotions`, `bank`, `base` |
 
 `(entity_key, site, month, feed, platform)` must be unique, so a summary never sits beside its components. Never put names, staff details, file names, sheets, row numbers, parser versions, reviewer identities, raw review content, exceptions or reasons in a version. Any unknown key at any level refuses the whole version.
@@ -68,7 +69,7 @@ const operatingRows = await loadClientOperating(env, tenantSlug, access, loaded.
 The response is a plain array sorted by `entity_key, site, month, feed, platform`. Each row looks like this:
 
 ```json
-{"entity_key":"…","site":"…","month":"2026-09","feed":"channels","metrics":{"sales":400,"orders":37},"platform":"aggregator_a"}
+{"entity_key":"…","site":"…","month":"2026-09","feed":"channels","currency":"KWD","metrics":{"sales":400,"orders":37},"platform":"aggregator_a"}
 ```
 
 Only finite metrics are included. Rows with no remaining metric are dropped. `platform` appears on channels rows only.
@@ -87,9 +88,9 @@ Only finite metrics are included. Rows with no remaining metric are dropped. `pl
 
 1. A version with pay rows and no `disclosure_review` is refused entirely.
 2. A pay row is served only when `workers` is an integer of at least 5. Smaller or missing groups are dropped.
-3. **Version differencing.** The server follows `supersedes` for up to 6 ancestors. Each ancestor must exist, match its hash, belong to this tenant and be approved. A pay row is dropped when any ancestor has the same key with an integer `workers` of at least 5 and the change is 1 to 4 workers. If the chain cannot be verified, every pay row is dropped. Stock and channels are still served.
+3. **Version differencing.** The server follows `supersedes` for up to 6 ancestors. Each ancestor must exist, match its hash, belong to this tenant and be approved. A pay row is dropped when any ancestor has the same key with an integer `workers` of at least 5 and the change is 1 to 4 workers. If more than six ancestors exist or the chain cannot be verified, every pay row is dropped. Stock and channels are still served.
 4. Rollback re-serves an earlier version whose values were already published, so it discloses nothing new. The version published after a rollback must name the rolled-back version in `supersedes`, so the server compares against everything that was live.
-5. `overtime` and `due` are group totals, and the server cannot see how many workers they cover. Before approval, the disclosure review must set `overtime` to `null` when fewer than 5 workers share it.
+5. `overtime` and `due` are group totals, and require disclosure review. The server strips the input-only contributor count and omits overtime unless that count is an integer from 5 through the group size. Before approval, the disclosure review must set `overtime` to `null` when fewer than 5 workers share it.
 
 ## Publish and roll back (operator, private workstation only)
 
@@ -113,6 +114,6 @@ Only finite metrics are included. Rows with no remaining metric are dropped. `pl
 
 ## Limits
 
-- Differencing covers 6 ancestors. Older history, month-to-month changes within one version and filter combinations rely on the independent disclosure review. Every site row has at least 5 workers, so totals over several sites also have at least 5.
+- Differencing covers 6 ancestors. Longer chains suppress payroll. Month-to-month changes within one version and filter combinations rely on the independent disclosure review. Every site row has at least 5 workers, so totals over several sites also have at least 5.
 - Ancestor worker counts are cached per isolate by tenant and hash. This is safe because versions are immutable. The pointer and the current version are read on every call.
 - No operator-side validator CLI exists yet. A candidate version can be checked privately by calling `loadClientOperating` with a local in-memory bucket.
