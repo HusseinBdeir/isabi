@@ -456,5 +456,23 @@ class Runner(Offline):
         self.assertTrue(self.room.publishing)
 
 
+class StepProgress(unittest.TestCase):
+    def test_distinct_results_only(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(RR, "_observe") as send:
+            log = Path(td) / "sync.log"
+            r = RR.Reservation("shadow")
+            self.assertEqual(r.report_checks(log, 0), 0)
+            log.write_text("OK: release gate isabi/build/verify_a.py (0.1s): secret text\n"
+                           "KEPT: release gate isabi/build/verify_a.py passed earlier\n"
+                           "KEPT: release gate isabi-app/build/verify_b.mjs passed earlier\n"
+                           "ERROR: release gate isabi/build/verify_c.py failed\n")
+            self.assertEqual(r.report_checks(log, 0), 2)
+            self.assertEqual(r.report_checks(log, 2), 2)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0]["event"]["passed"], 2)
+            self.assertNotIn("verify_a", str(send.call_args))
+            self.assertNotIn("secret text", str(send.call_args))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

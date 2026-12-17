@@ -217,8 +217,33 @@ class Reservation:
         else:
             self._cas("observe", event)
 
+    def report_checks(self, log: Path, previous: int) -> int:
+        """Show only a count from this step's fresh log. The gate runner still decides what passed."""
+        try:
+            with log.open("rb") as source:
+                # Avoid reading an unbounded diagnostic dump in the subprocess poll loop.
+                output = source.read(2 * 1024 * 1024)
+            gates = set(re.findall(
+                rb"^(?:OK|KEPT): release gate (isabi(?:-app)?/build/[A-Za-z0-9_./-]+) (?:\(|passed )",
+                output, re.MULTILINE))
+            if len(gates) > previous:
+                event = self._event("TESTING", "Release checks")
+                event["passed"] = len(gates)
+                if self.enforced:
+                    self.check(event)
+                else:
+                    self._cas("observe", event)
+                return len(gates)
+        except Exception:
+            # Never interrupt a running subprocess for progress reporting. A failed
+            # ownership check is latched by check() and enforced at the stage boundary.
+            pass
+        return previous
+
     def publish(self) -> None:
         with self._mutex:
+            if self.publishing and not self.enforced:
+                return  # A repeated observation neither queues another event nor interrupts the runner.
             if self.enforced and (self.publishing or self._lost or self._finished or not self._fence or not self._lock_id):
                 raise RL.LockError("Cannot start publication with this reservation.")
             self.publishing = True  # Even a lost acknowledgement must never trigger release.

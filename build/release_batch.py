@@ -7679,7 +7679,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 bf_out = logs / f"{tag}-{i:02d}-browser-free-passes.json"
                 bf_out.unlink(missing_ok=True)
                 unit_env = {**env, GATE_PASSES_OUT_ENV: str(bf_out)}
-            run_unit = unit
+            run_unit = ({**unit, "_progress": reservation}
+                        if reservation and key in ("sync", BROWSER_FREE_KEY) else unit)
             tp_file: Path | None = None
             if key == "sync":   # what sync_app.py notes beside its timings: a gate it left out (set aside) among them
                 notes_file = logs / f"{tag}-{i:02d}-sync-telemetry.json"
@@ -7688,7 +7689,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 if unit.get("tier_plan") and _sync_takes_tier_plan(wt_site):
                     tp_file = logs / f"{tag}-{i:02d}-tier-plan.json"
                     _write_json_atomic(tp_file, unit["tier_plan"])
-                    run_unit = {**unit, "argv": [*unit["argv"], "--tier-plan", str(tp_file)]}
+                    run_unit = {**run_unit, "argv": [*unit["argv"], "--tier-plan", str(tp_file)]}
                 # The trees are read once more here, as lead does: a suite since then may have written into them, and
                 # then nothing is kept or offered (what ran after that ran on other contents).
                 if keep_gates and _trees_key(wt_site, wt_app)[0] == tkey:
@@ -10027,12 +10028,15 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
             cap = float(GC.slot_wait_max_s())
             proc = subprocess.Popen(unit["argv"], cwd=str(unit["cwd"]), env=BL.with_battery_env(run_env), stdout=fh,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            last_passed = 0
             started = renewed = time.monotonic()
             while True:
                 try:
                     return proc.wait(timeout=LEAD_POLL_S)
                 except subprocess.TimeoutExpired:
                     pass
+                if unit.get("_progress") is not None:
+                    last_passed = unit["_progress"].report_checks(log, last_passed)
                 limit = float(unit.get("timeout", 3600))
                 credit = min(clock.queued_s(), cap) if clock is not None else 0.0
                 if time.monotonic() - started > limit + credit:
@@ -11560,7 +11564,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     # its claim in the lock). The word changes nothing by itself: the deploy command and the claim
                     # each read the rule again (RL.tools_only_ahead) and refuse anything that is not tools only.
                     unit_env = {**unit_env, RL.TOOLS_DEPLOY_ENV: "1"}
-            run_unit = unit
+            run_unit = ({**unit, "_progress": reservation}
+                        if reservation and key in ("sync", BROWSER_FREE_KEY) else unit)
             tp_file: Path | None = None
             if key == "sync" and unit.get("tier_plan") and _sync_takes_tier_plan(cwd):
                 tp_file = logs / f"{tag}-{i:02d}-tier-plan.json"
