@@ -725,28 +725,26 @@ async function runPartAEdge() {
     { start: pinOnlyStart.status, row: pinOnlyRow, bell: pinOnlyBell.status }
   );
 
-  // Email-less sign-in with no push seat anywhere: several enrolled seats -> email_required;
-  // exactly one enrolled seat -> that seat's real challenge.
+  // No account inference, even with only one eligible account.
   const emailLessMany = await api('auth/totp', { body: { action: 'push_start', purpose: 'login' }, headers: { 'CF-Connecting-IP': '198.51.100.98' } });
   const savedStatuses = d1.db.prepare('SELECT id, status FROM users').all();
   d1.db.prepare("UPDATE users SET status = 'Suspended' WHERE id != 'u1'").run();
   const emailLessOne = await api('auth/totp', { body: { action: 'push_start', purpose: 'login' }, headers: { 'CF-Connecting-IP': '198.51.100.98' } });
-  const emailLessRow = d1.db.prepare('SELECT user_id, is_dummy FROM user_totp_challenges WHERE challenge_id = ?').get(emailLessOne.json && emailLessOne.json.challengeId);
-  // The owner's open request (made email-less, or by a kiosk) must not tell the owner's email
-  // from an unknown one: both typed-email starts right after answer alike.
-  const afterEmailLessOwner = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.111' } });
-  const afterEmailLessGhost = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost3@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.112' } });
+  const explicitStart = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.98' } });
+  // An open request must not reveal whether a typed address exists.
+  const afterPhoneOwner = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.111' } });
+  const afterPhoneGhost = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost3@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.112' } });
   d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run();
   const kioskFirst = await api('kiosk/verify', { body: { op: 'device_bootstrap_push_start', scope: 'pos', site: 'LAUNA' }, headers: { 'CF-Connecting-IP': '198.51.100.113' } });
   const afterKioskOwner = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.114' } });
   const afterKioskGhost = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost4@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.115' } });
   // A retired request must look untouched to whoever holds its claim secret: fill the owner's
-  // three slots email-less, start with a typed email, then poll the first one.
+  // three slots by email, start with a typed email, then poll the first one.
   const pollAfterTyped = async (typedEmail, ipBase) => {
     d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run();
     const starts = [];
     for (let i = 0; i < 3; i += 1) {
-      starts.push(await api('auth/totp', { body: { action: 'push_start', purpose: 'login' }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + i}` } }));
+      starts.push(await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + i}` } }));
       // The in-memory D1 can answer several starts inside one millisecond; distinct created_at_ms
       // keeps "the oldest open request" (the one retired) unambiguous.
       await new Promise(r => setTimeout(r, 5));
@@ -760,24 +758,24 @@ async function runPartAEdge() {
   const oracleOwner = await pollAfterTyped('owner@isabi.test', 130);
   const oracleGhost = await pollAfterTyped('ghost6@isabi.test', 140);
   for (const r of savedStatuses) d1.db.prepare('UPDATE users SET status = ? WHERE id = ?').run(r.status, r.id);
-  check('Edge poll of an earlier email-less request answers alike after a typed owner email and an unknown email (retire hides, never expires)',
+  check('Edge poll of an earlier request answers alike after a typed owner email and an unknown email (retire hides, never expires)',
     oracleOwner.starts.every(s => s === 200) && oracleGhost.starts.every(s => s === 200) &&
     oracleOwner.typed === 200 && oracleGhost.typed === 200 &&
     oracleOwner.poll === oracleGhost.poll && oracleOwner.pollStatus === 'pending' && oracleGhost.pollStatus === 'pending' &&
     oracleOwner.firstHidden === true && oracleGhost.firstHidden === false,
     { oracleOwner, oracleGhost }
   );
-  check('Edge email-less push_start with no push seat: several enrolled seats ask for the email, one enrolled seat gets a real challenge',
-    emailLessMany.status === 400 && emailLessMany.json.email_required === true &&
-    emailLessOne.status === 200 && Boolean(emailLessRow) && emailLessRow.user_id === 'u1' && Number(emailLessRow.is_dummy) === 0,
-    [emailLessMany.status, emailLessOne.status, emailLessRow]
+  check('Edge phone sign-in requires email with one or many eligible accounts',
+    [emailLessMany, emailLessOne].every(r => r.status === 400 && r.json.email_required && !r.json.challengeId) &&
+    explicitStart.status === 200 && Boolean(explicitStart.json.challengeId),
+    [emailLessMany.status, emailLessOne.status, explicitStart.status]
   );
-  check('Edge owner email answers like an unknown email right after an email-less or kiosk start for the owner',
-    afterEmailLessOwner.status === 200 && afterEmailLessGhost.status === 200 && keysOf(afterEmailLessOwner.json) === keysOf(afterEmailLessGhost.json) &&
+  check('Edge owner email answers like an unknown email right after a phone or kiosk start for the owner',
+    afterPhoneOwner.status === 200 && afterPhoneGhost.status === 200 && keysOf(afterPhoneOwner.json) === keysOf(afterPhoneGhost.json) &&
     kioskFirst.status === 200 && afterKioskOwner.status === 200 && afterKioskGhost.status === 200 &&
     keysOf(afterKioskOwner.json) === keysOf(afterKioskGhost.json) &&
-    afterEmailLessOwner.json.pushedDevices === afterEmailLessGhost.json.pushedDevices && afterKioskOwner.json.pushedDevices === afterKioskGhost.json.pushedDevices,
-    [afterEmailLessOwner.status, afterEmailLessGhost.status, kioskFirst.status, afterKioskOwner.status, afterKioskGhost.status]
+    afterPhoneOwner.json.pushedDevices === afterPhoneGhost.json.pushedDevices && afterKioskOwner.json.pushedDevices === afterKioskGhost.json.pushedDevices,
+    [afterPhoneOwner.status, afterPhoneGhost.status, kioskFirst.status, afterKioskOwner.status, afterKioskGhost.status]
   );
   d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run();
 
@@ -1219,8 +1217,8 @@ async function runPartAEdge() {
     body: { action: 'login', code: emaillessCode },
     headers: { 'CF-Connecting-IP': '198.51.100.120' }
   });
-  check('Edge email-less TOTP login succeeds for unique matching seat (200)',
-    emaillessRes.status === 200 && Boolean(emaillessRes.json.token) && emaillessRes.json.user.id === 'u1',
+  check('Edge valid TOTP alone cannot create a session',
+    emaillessRes.status === 400 && emaillessRes.json.email_required && !emaillessRes.json.token,
     JSON.stringify({ status: emaillessRes.status, err: emaillessRes.json?.error })
   );
 
@@ -1378,7 +1376,11 @@ server.create_http_server('127.0.0.1', int(sys.argv[1])).serve_forever()
     const replayLocal = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'login', email: 'owner@isabi.local', code: nodeComputeTotp(bU1.json.secret, sNow) }, originHdr);
     check('local immediate replay blocked (401)', replayLocal.status === 401);
 
-    const loginLocal = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'login', email: 'owner@isabi.local', code: nodeComputeTotp(bU1.json.secret, sNow + 1) }, originHdr);
+    for (const body of [{ action: 'login', code: nodeComputeTotp(bU1.json.secret, sNow + 1) }, { action: 'push_start', purpose: 'login' }]) {
+    const missing = await httpReq(`${base}/api/auth/totp`, 'POST', body, originHdr);
+    check('Local requires work email for ' + body.action, missing.status === 400 && missing.json.email_required && !missing.json.token && !missing.json.challengeId, missing.status);
+  }
+  const loginLocal = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'login', email: 'owner@isabi.local', code: nodeComputeTotp(bU1.json.secret, sNow + 1) }, originHdr);
     const localSetCookies = [].concat(loginLocal.headers['set-cookie'] || []).join('; ');
     const localTrustMatch = localSetCookies.match(/isabi_browser_trust=[^;]+/);
     const localBrowserTrustCookie = localTrustMatch ? localTrustMatch[0] : '';
