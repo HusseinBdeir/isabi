@@ -4,6 +4,7 @@
  * Zero Microsoft dependency; zero hardcoded tenant/currency/store constants.
  */
 
+import { loadClientOperating } from './client_operating.js';
 import { isStrictPlatformOwnerSession } from './owner_billing.js';
 import {
   RESERVED_SUBDOMAINS,
@@ -305,9 +306,11 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
   </script>
   <link rel="stylesheet" href="${assetBase}css/form_craft.css?v=${ver}">
   <link rel="stylesheet" href="${assetBase}css/client_portal.css?v=${ver}">
+  <link rel="stylesheet" href="${assetBase}css/client_operating.css?v=${ver}">
   <script defer src="${assetBase}js/icons.js?v=${ver}"></script>
   <script defer src="${assetBase}js/i18n.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_diagnosis.js?v=${ver}"></script>
+  <script defer src="${assetBase}js/client_operating.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_portal.js?v=${ver}"></script>
 </head>
 <body class="cp-body">
@@ -2414,7 +2417,8 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   if (!loaded) {
     return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
   }
-  const [presets, pinOverrides, aggregatorStatements, aggregatorMappings, advisoryNotes, actions] = await Promise.all([
+  const [operatingRows, presets, pinOverrides, aggregatorStatements, aggregatorMappings, advisoryNotes, actions] = await Promise.all([
+    loaded.workbookMeta?.active ? Promise.resolve([]) : loadClientOperating(env, tenantSlug, access, loaded.doc).catch(() => []),
     listTenantPresets(env, tenantSlug, access.allowedEntities),
     listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities),
     listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
@@ -2426,7 +2430,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   // neither, never an empty letter or the seed alone) instead of failing the whole portal
   const actionsUnavailable = actions === null || advisoryNotes === null;
   // Stamped from exactly what this caller is sent, so a draft the client cannot read never moves its ETag
-  const advStamp = (await sha256Hex(JSON.stringify([advisoryNotes, actions]))).slice(0, 16);
+  const advStamp = (await sha256Hex(JSON.stringify([advisoryNotes, actions, operatingRows]))).slice(0, 16);
   const presetsStamp = presets.length ? presets.map(p => `${p.id}:${p.updatedAt}`).join(',') : '0';
   const pinVals = Object.values(pinOverrides);
   const pinsStamp = pinVals.length
@@ -2461,6 +2465,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     access: publicAccessInfo(access),
     reviewDate,
     snapshot: outDoc,
+    operatingRows,
     presets,
     pinOverrides,
     aggregatorStatements,
