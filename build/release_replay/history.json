@@ -1,0 +1,102 @@
+[
+  {
+    "version": "19.6.574",
+    "bothReused": true,
+    "lockSecs": 310.0
+  },
+  {
+    "version": "19.6.575",
+    "bothReused": false,
+    "lockSecs": 3515.0
+  },
+  {
+    "version": "19.6.576",
+    "bothReused": true,
+    "lockSecs": 364.0
+  },
+  {
+    "version": "19.6.577",
+    "bothReused": false,
+    "lockSecs": 3757.0
+  },
+  {
+    "version": "19.6.578",
+    "bothReused": false,
+    "lockSecs": 4173.0
+  },
+  {
+    "version": "19.6.579",
+    "bothReused": false,
+    "lockSecs": 4268.0
+  },
+  {
+    "version": "19.6.580",
+    "bothReused": false,
+    "lockSecs": 3879.0
+  },
+  {
+    "version": "19.6.581",
+    "bothReused": false,
+    "lockSecs": 4576.0
+  },
+  {
+    "version": "19.6.582",
+    "bothReused": true,
+    "lockSecs": 269.0
+  },
+  {
+    "version": "19.6.583",
+    "bothReused": true,
+    "lockSecs": 308.0
+  },
+  {
+    "version": "19.6.584",
+    "bothReused": true,
+    "lockSecs": 317.0
+  },
+  {
+    "version": "19.6.585",
+    "bothReused": false,
+    "lockSecs": 9188.0
+  },
+  {
+    "version": "19.6.586",
+    "bothReused": false,
+    "lockSecs": 3606.0
+  },
+  {
+    "version": "19.6.587",
+    "bothReused": true,
+    "lockSecs": 383.0
+  },
+  {
+    "version": "19.6.588",
+    "bothReused": true,
+    "lockSecs": 376.0
+  },
+  {
+    "version": "19.6.589",
+    "bothReused": false,
+    "lockSecs": 4198.0
+  },
+  {
+    "version": "19.6.590",
+    "bothReused": true,
+    "lockSecs": 321.0
+  },
+  {
+    "version": "19.6.591",
+    "bothReused": true,
+    "lockSecs": 321.0
+  },
+  {
+    "version": "19.7.0",
+    "bothReused": false,
+    "lockSecs": 4042.0
+  },
+  {
+    "version": "19.7.1",
+    "bothReused": true,
+    "lockSecs": 446.0
+  }
+]
