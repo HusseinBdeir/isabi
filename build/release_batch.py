@@ -7403,6 +7403,13 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     wt_site, wt_app = root / "isabi", root / "isabi-app"
     reservation = _reservation(cwd)
     enforce = bool(reservation and reservation.enforced)
+    # An owner's priority jump can use the existing isolated ticket path while another
+    # preflight tests. It does not take, interrupt or release the ordinary test lease.
+    # Keep enforce=True for all input checks and private pass outputs. The locked
+    # leader always obtains its own fence, even for a priority ticket.
+    if enforce and first:
+        reservation = RR.Reservation("shadow")
+        say("[preflight] owner priority: isolated tests can run alongside an ordinary reservation")
     if enforce and _queued and RR.submission_id(_queued) != RR.submission_id(parts):
         raise BatchError("The queued change moved before preflight. Retry with the current branches.")
     root.mkdir(parents=True, exist_ok=True)
@@ -7491,7 +7498,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 _check_preflight_inputs(cwd, app, parts, main, ver, version_level)
                 if not tkey or _trees_key(wt_site, wt_app)[0] != tkey:
                     raise BatchError("The preflight trees changed. Discarding the result.")
-                reservation.check()
+                if reservation.enforced:
+                    reservation.check()
 
         if reservation:
             reservation.version = shell
@@ -7805,11 +7813,11 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         if reservation and not in_slot:   # even an all-static ticket needs a current fence
             reservation.claim(DEFAULT_PREFLIGHT_SLOT_WAIT_S)
         validate()
-        if enforce:
+        if reservation and reservation.enforced:
             # Do not expose a ticket even briefly if READY loses the race to adoption.
             reservation.finish("READY", "Preflight passed")
         _write_json_atomic(_ticket_path(parts), ticket)
-        if reservation and not enforce:
+        if reservation and not reservation.enforced:
             reservation.finish("READY", "Preflight passed")
         if pf_tier_plan is not None:
             RT.append_shadow_record(pf_tier_plan, version=shell, lock_id=batch["lockId"], holder=holder,
@@ -7832,12 +7840,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             except StopIteration as done:
                 return done.value
 
-    steps = run()
-    try:
-        if reservation:
-            ids = [e["id"] for e in ([_queued] if _queued else line_now)
-                   if e.get("state") == "waiting" and e.get("id") and RR.submission_id(e) == RR.submission_id(parts)]
-            reservation.received(parts, ids)
+    def attempt():
+        nonlocal ver, steps, merged_on
         try:
             merged_on = next(steps)
         except StopIteration as done:   # CLASH, a static check failed, or nothing left that needs the slot
@@ -7876,6 +7880,35 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                             _fetch_main(repo)
                         ver = batch_version(cwd, app, level=version_level)
                         steps = run(slot_held=True)
+        return state, msg
+
+    steps = run()
+    merged_on = None
+    try:
+        if reservation:
+            ids = [e["id"] for e in ([_queued] if _queued else line_now)
+                   if e.get("state") == "waiting" and e.get("id") and RR.submission_id(e) == RR.submission_id(parts)]
+            reservation.received(parts, ids)
+        try:
+            state, msg = attempt()
+        except RL.LockError:
+            # A priority publication can supersede an ordinary test lease. Retry once
+            # outside the host slot, only on a confirmed new base, with a new owner.
+            # An expired lease on unchanged main must still fail closed.
+            if not (reservation and reservation.lost_preflight and merged_on):
+                raise
+            for repo in (cwd, app):
+                _fetch_main(repo)
+            if _main_shas(cwd, app) == merged_on:
+                raise
+            reservation.close()
+            steps.close()
+            ver = batch_version(cwd, app, level=version_level)
+            say("[preflight] main advanced after lease loss. Discarding old work and rejoining the test queue.")
+            reservation = RR.Reservation("enforce")
+            reservation.received(parts, ids)
+            steps = run()
+            state, msg = attempt()
     finally:
         if reservation:
             reservation.close()
@@ -10026,6 +10059,9 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
                 step_reader = GC.WaitReader(wait_dir, not_before_ms=time.time() * 1000.0, nested=True)
             clock = reader or step_reader
             cap = float(GC.slot_wait_max_s())
+            progress = unit.get("_progress")
+            since_ns = time.time_ns()
+            next_update = time.monotonic() + 120 if progress is not None else 0
             proc = subprocess.Popen(unit["argv"], cwd=str(unit["cwd"]), env=BL.with_battery_env(run_env), stdout=fh,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             last_passed = 0
@@ -10035,8 +10071,13 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
                     return proc.wait(timeout=LEAD_POLL_S)
                 except subprocess.TimeoutExpired:
                     pass
-                if unit.get("_progress") is not None:
-                    last_passed = unit["_progress"].report_checks(log, last_passed)
+                if progress is not None:
+                    now = time.monotonic()
+                    count = progress.report_checks(log, last_passed, output=run_env.get(GATE_PASSES_OUT_ENV, ""),
+                                                   since_ns=since_ns, alive=now >= next_update)
+                    if count > last_passed or now >= next_update:
+                        next_update = now + 120
+                    last_passed = count
                 limit = float(unit.get("timeout", 3600))
                 credit = min(clock.queued_s(), cap) if clock is not None else 0.0
                 if time.monotonic() - started > limit + credit:

@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_replay.observations import summarize
 from release_replay.model import (
-    BUSY, CHECKS, IDLE, Job, Lane, Pin, Ticket, batch, batch_ready, metrics, replay,
+    BUSY, CHECKS, IDLE, Job, Lane, Pin, Ticket, batch, batch_ready, metrics, priority_overlap, replay,
 )
 from release_replay.timings import VERSIONS, extract, groups, load, overlap
 
@@ -116,6 +116,19 @@ class Scheduling(unittest.TestCase):
                                             maxQueueAge=2100, completedDayOne=3))
         self.assertEqual(metrics(new), dict(median=5100, p95=10500, discarded=0,
                                             maxQueueAge=5400, completedDayOne=3))
+
+    def test_priority_overlap(self):
+        self.assertEqual(priority_overlap(IDLE), replay(IDLE, True))
+        runs = priority_overlap(BUSY)
+        self.assertEqual([r.job.name for r in runs], ["urgent", "solo", "first"])
+        self.assertEqual(runs[0].live - runs[0].job.arrival, 2100)
+        self.assertEqual(metrics(runs), dict(median=7500, p95=12000, discarded=3600,
+                                              maxQueueAge=4500, completedDayOne=3))
+        self.assertEqual(runs[2].first_start, 0)
+        self.assertEqual(runs[2].tests_done - runs[1].live, BUSY[0].duration)
+        normal, urgent = priority_overlap([Job("normal", 0, 100), Job("urgent", 50, 200, priority=True)])
+        self.assertEqual(urgent.discarded, 200)
+        self.assertEqual(urgent.tests_done, normal.live + 200)
 
     def test_isolation_and_combined_candidate(self):
         jobs = [Job(str(i)) for i in range(7)]
