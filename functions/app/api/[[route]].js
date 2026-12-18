@@ -55,6 +55,7 @@ import { handleDayClosePush } from '../../_lib/web_push.js';
 import { handlePushApi } from '../../_lib/approval_push.js';
 import { handlePasskeysApi } from '../../_lib/webauthn.js';
 import { handleTotpApi } from '../../_lib/totp.js';
+import { handleEmployeeDeviceApi, verifyEmployeeSessionGrant } from '../../_lib/employee_device.js';
 import { handleStatutorySeals } from '../../_lib/statutory_seals.js';
 import { handleClientPortalApi, handleOwnerClientsApi, handleUnifiedClientAuthApi } from '../../_lib/client_portal.js';
 import { handleOwnerBillingApi } from '../../_lib/owner_billing.js';
@@ -211,9 +212,15 @@ async function routeAppApi(context) {
   }
   let rawSession = await extractRequestSession(request, env);
   if (rawSession && subPath !== '/auth/logout') {
-    const verifiedHdr = await hasVerifiedHeaderSession(request, env);
-    if (!verifiedHdr && (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
-      rawSession = null;
+    if (rawSession.edg) {
+      // Minted through an employee device grant: only that grant, on the browser holding its key and still valid
+      // for the employee as approved, admits it. A header token or general browser trust never does.
+      if (!(await verifyEmployeeSessionGrant(request, env, rawSession))) rawSession = null;
+    } else {
+      const verifiedHdr = await hasVerifiedHeaderSession(request, env);
+      if (!verifiedHdr && (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
+        rawSession = null;
+      }
     }
   }
   if (parts[0] === 'map-tiles') {
@@ -237,7 +244,7 @@ async function routeAppApi(context) {
   const isClientAggRoute = parts[0] === 'client' && String(parts[2] || '').toLowerCase() === 'aggregators';
   const bodyLimit = (subPath === '/map-places' || subPath === '/map-route' || subPath === '/map-usage' || subPath === '/resolve-map-link')
     ? 4096
-    : (subPath === '/geo/gate-suggestions' || subPath === '/auth/totp'
+    : (subPath === '/geo/gate-suggestions' || subPath === '/auth/totp' || subPath === '/auth/employee-device'
       ? 16384
       : (isClientWorkbookRoute
         ? 8912896
@@ -295,7 +302,12 @@ async function routeAppApi(context) {
       'push_revoke_session',
       'push_device_status',
       'push_device_test',
-      'push_device_clear'
+      'push_device_clear',
+      'emp_pending',
+      'emp_respond',
+      'emp_devices',
+      'emp_rename',
+      'emp_remove'
     ]);
     if (!publicOrSignedActs.has(act) && !session) {
       return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
@@ -305,6 +317,15 @@ async function routeAppApi(context) {
       evictCachedMapSession(session);
     }
     return totpRes;
+  }
+  if (subPath === '/auth/employee-device') {
+    if (request.method !== 'POST') {
+      return jsonResponse({ ok: false, error: 'POST required.' }, 405);
+    }
+    if (parseError) {
+      return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+    }
+    return handleEmployeeDeviceApi(request, env, session, body, url);
   }
   if (subPath === '/auth/logout' && request.method === 'POST') {
     evictCachedMapSession(session || rawSession);

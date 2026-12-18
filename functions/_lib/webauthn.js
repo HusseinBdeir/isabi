@@ -35,6 +35,16 @@ import {
   shareAnyAllowedCompany
 } from './d1_store.js';
 import { attachUserTotpMeta } from './totp.js';
+import {
+  browserHasActiveEmployeeGrant,
+  cancelOtherBrowserRequests,
+  employeeDeviceBlockedResponse,
+  employeeGateBlockResponse,
+  findEmployeeGrant,
+  grantSessionTtlSec,
+  recordEmployeeGrantSession,
+  resolveEmployeeGate
+} from './employee_device.js';
 
 const ENC = new TextEncoder();
 const DEC = new TextDecoder('utf-8', { fatal: true });
@@ -1322,12 +1332,15 @@ export async function handlePasskeysApi(request, env, session, body, url) {
     }
 
     if (purpose === 'login') {
-      if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
-        return jsonResponse({
-          ok: false,
-          browser_trust_required: true,
-          error: 'First-time Authenticator verification is required on this browser.'
-        }, 403);
+      const trustRes = () => jsonResponse({
+        ok: false,
+        browser_trust_required: true,
+        error: 'First-time Authenticator verification is required on this browser.'
+      }, 403);
+      // A browser holding an employee device grant may try a passkey; the seat must then be that grant's.
+      const generalTrustMissing = (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env));
+      if (generalTrustMissing && !(await browserHasActiveEmployeeGrant(env, request))) {
+        return trustRes();
       }
       const expectedEmail = String((body && body.email) || '').trim().toLowerCase();
       const lockState = await checkAuthLockout(env.DB, ipHash, expectedEmail, false);
@@ -1360,6 +1373,13 @@ export async function handlePasskeysApi(request, env, session, body, url) {
         return jsonResponse({ ok: false, error: 'PIN sign-in active for this seat.' }, 401);
       }
 
+      const empGate = await resolveEmployeeGate(env, row);
+      if (empGate && empGate.block) return employeeGateBlockResponse(empGate);
+      const empGrant = empGate ? await findEmployeeGrant(env, request, row, empGate) : null;
+      if (empGate && !empGrant) return employeeDeviceBlockedResponse();
+      if (!empGate && generalTrustMissing) return trustRes();
+      const sessTtlSec = empGrant ? grantSessionTtlSec(empGrant) : 60 * 60 * 24 * 14;
+
       const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
       const randSess = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('');
       const sessId = `sess-${Date.now()}-${randSess}`;
@@ -1384,8 +1404,9 @@ export async function handlePasskeysApi(request, env, session, body, url) {
           role: row.role,
           companies: row.companies,
           custom_perms: cpParsed
-        })
-      }, env);
+        }),
+        ...(empGrant ? { edg: String(empGrant.id) } : {})
+      }, env, sessTtlSec);
 
       const cleanupOps = [];
       if (session && session.sid && session.sid !== sessId) {
@@ -1403,12 +1424,14 @@ export async function handlePasskeysApi(request, env, session, body, url) {
         clearAuthFailure(env.DB, ipHash, row.email, {}),
         ...cleanupOps
       ]);
+      if (empGrant) await recordEmployeeGrantSession(env, empGrant, sessId);
+      await cancelOtherBrowserRequests(env, request, row.id);
 
       const userOut = hydrateUserRow(Object.assign({}, row, { last_login_at: nowIso }), true, false);
       await attachUserPasskeysMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
       await attachUserTotpMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
       const isHttps = rp.expectedOrigin.startsWith('https://');
-      const headers = { 'Set-Cookie': buildSessionCookie(edgeToken, 60 * 60 * 24 * 14, isHttps) };
+      const headers = { 'Set-Cookie': buildSessionCookie(edgeToken, sessTtlSec, isHttps) };
       const isBrowser = Boolean(request.headers.get('Sec-Fetch-Site'));
       const respObj = {
         ok: true,

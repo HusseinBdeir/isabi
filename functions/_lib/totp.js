@@ -47,6 +47,17 @@ import {
   sendEncryptedPush,
   validatePushEndpoint
 } from './web_push.js';
+import {
+  cancelOtherBrowserRequests,
+  EMPLOYEE_PHONE_ACTIONS,
+  employeeDeviceBlockedResponse,
+  employeeGateBlockResponse,
+  findEmployeeGrant,
+  grantSessionTtlSec,
+  handleEmployeeDevicePhoneAction,
+  recordEmployeeGrantSession,
+  resolveEmployeeGate
+} from './employee_device.js';
 
 const ENC = new TextEncoder();
 const DEC = new TextDecoder('utf-8', { fatal: true });
@@ -90,7 +101,13 @@ const CROSS_ORIGIN_PUSH_ACTIONS = new Set([
   'push_revoke_session',
   'push_device_status',
   'push_device_test',
-  'push_device_clear'
+  'push_device_clear',
+  // Owner approval of employee browsers (employee_device.js), signed by the approver's paired phone.
+  'emp_pending',
+  'emp_respond',
+  'emp_devices',
+  'emp_rename',
+  'emp_remove'
 ]);
 const DUMMY_TOTP_SECRET = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
 
@@ -753,6 +770,10 @@ async function consumeIsabiPushNonce(db, nonce, nowMs) {
   return Boolean(ins && ins.meta && ins.meta.changes === 1);
 }
 
+export async function loadAuthPushVapid(db) {
+  return loadIsabiAuthPushVapid(db);
+}
+
 async function loadIsabiAuthPushVapid(db) {
   const r = await db.prepare('SELECT payload_json FROM edge_kv_store WHERE doc_key = ?1 LIMIT 1')
     .bind(AUTH_PUSH_VAPID_KV_KEY).first();
@@ -794,6 +815,11 @@ async function verifyIsabiCrossOriginPushDevice(env, body, msgBuilder) {
     return { errStatus: 401, errMsg: 'Unauthorized device signature.' };
   }
   return { row, accountIdent, deviceId, nowMs };
+}
+
+// A request signed by an enrolled seat's Authenticator (fresh timestamp, single-use nonce), for other modules.
+export async function verifyAuthenticatorSignedRequest(env, body, msgBuilder) {
+  return verifyIsabiCrossOriginPushDevice(env, body, msgBuilder);
 }
 
 async function sendTestPushToSeatDevices(env, row, nowMs) {
@@ -899,6 +925,14 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
   const randSess = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('');
   const sessId = `sess-${nowMs}-${randSess}`;
 
+  // A seat under its company's employee device approval signs in here only through its own grant for this
+  // browser; general browser trust never stands in for it, and this path never grants it.
+  const empGate = await resolveEmployeeGate(env, row);
+  if (empGate && empGate.block) return employeeGateBlockResponse(empGate);
+  const empGrant = empGate ? await findEmployeeGrant(env, request, row, empGate) : null;
+  if (empGate && !empGrant) return employeeDeviceBlockedResponse();
+  const sessTtlSec = empGrant ? grantSessionTtlSec(empGrant, nowMs) : 60 * 60 * 24 * 14;
+
   let cpParsed = row.custom_perms;
   if (typeof cpParsed === 'string' && cpParsed.trim()) {
     try { cpParsed = JSON.parse(cpParsed); } catch (_) { cpParsed = null; }
@@ -920,8 +954,9 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
         role: row.role,
         companies: row.companies,
         custom_perms: cpParsed
-      })
-    }, env);
+      }),
+      ...(empGrant ? { edg: String(empGrant.id) } : {})
+    }, env, sessTtlSec);
   } catch (_) {
     return jsonResponse({ ok: false, error: 'Edge authentication secret is not configured.' }, 503);
   }
@@ -944,6 +979,8 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
     clearKeys(env.DB, extraClearKeys || []),
     ...cleanupOps
   ]);
+  if (empGrant) await recordEmployeeGrantSession(env, empGrant, sessId);
+  await cancelOtherBrowserRequests(env, request, row.id);
 
   const userOut = hydrateUserRow(Object.assign({}, row, { last_login_at: nowIso }), true, false);
   await attachUserPasskeysMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
@@ -951,7 +988,7 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
 
   const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
   const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
-  const headers = { 'Set-Cookie': buildSessionCookie(edgeToken, 60 * 60 * 24 * 14, isHttps) };
+  const headers = { 'Set-Cookie': buildSessionCookie(edgeToken, sessTtlSec, isHttps) };
   const isBrowser = Boolean(request.headers.get('Sec-Fetch-Site'));
   const respObj = Object.assign({
     ok: true,
@@ -962,10 +999,12 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
   }, extraFields || {});
   if (!isBrowser) respObj.token = edgeToken;
   const outRes = jsonResponse(respObj, 200, headers);
-  try {
-    const trustTok = await signBrowserTrustToken(env);
-    outRes.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
-  } catch (_) {}
+  if (!empGate) {
+    try {
+      const trustTok = await signBrowserTrustToken(env);
+      outRes.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
+    } catch (_) {}
+  }
   return outRes;
 }
 
@@ -1276,6 +1315,10 @@ export async function handleTotpApi(request, env, session, body, url) {
   await ensureTotpSchema(env.DB);
   const ipHash = await hashClientIp(request);
 
+  if (EMPLOYEE_PHONE_ACTIONS.has(action)) {
+    return handleEmployeeDevicePhoneAction(request, env, body || {}, action, replyJson);
+  }
+
   if (action === 'status') {
     if (!session) return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
     const reqUid = String((body && body.user_id) || session.sub || '').trim();
@@ -1455,10 +1498,13 @@ export async function handleTotpApi(request, env, session, body, url) {
       totp_created_at: nowIso,
       user: userOut
     });
-    try {
-      const trustTok = await signBrowserTrustToken(env);
-      outRes.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
-    } catch (_) {}
+    // An employee under device approval never turns this browser into a generally trusted one.
+    if (!(await resolveEmployeeGate(env, callerRow))) {
+      try {
+        const trustTok = await signBrowserTrustToken(env);
+        outRes.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
+      } catch (_) {}
+    }
     return outRes;
   }
 

@@ -48,6 +48,18 @@ import { DEPLOYED_SHELL_VER } from './deployed_shell.js';
 import { isWebPushConfigured, sendOverrideRequestPush } from './approval_push.js';
 import { attachUserPasskeysMeta, clearStepUpReceipt, verifyPasskeyOverrideAssertion, writeStepUpReceipt } from './webauthn.js';
 import { issueDeviceProof, isTotpEligibleSeat, ensureTotpSchema, attachUserTotpMeta, clearPendingTotpSetup, verifyTotpOverrideCode } from './totp.js';
+import {
+  browserHasActiveEmployeeGrant,
+  cancelOtherBrowserRequests,
+  describeEmployeeSessionGrant,
+  employeeDeviceRequiredResponse,
+  employeeGateBlockResponse,
+  findEmployeeGrant,
+  forgetEmployeeSession,
+  grantSessionTtlSec,
+  recordEmployeeGrantSession,
+  resolveEmployeeGate
+} from './employee_device.js';
 import { validateBase64MediaDataUrl } from './gemini.js';
 import { recordStoreSave } from './save_log.js';
 import { invalidateMapsUsageMemCache, MAPS_QUOTA_RULE_IDS } from './google_maps.js';
@@ -1520,6 +1532,16 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
   const isStepUp = Boolean(body && body.step_up === true);
   const isVerifyOnly = Boolean((body && body.verify_only === true) || isStepUp);
   const deviceStep = body?.device_step;
+  // A sign-in that would open a session for the seat itself (not a check, step-up, device proof or preview).
+  const isNormalSignIn = !deviceStep && !isVerifyOnly && !isStepUp && method !== 'Owner Impersonation';
+  const browserTrustRequiredRes = () => jsonResponse({
+    ok: false,
+    browser_trust_required: true,
+    error: 'First-time Authenticator verification is required on this browser.'
+  }, 403);
+  // How a browser without general trust may still reach a gated employee's sign-in: '' none,
+  // 'explicit' the app asked for the employee device path, 'grant' this browser already holds a grant.
+  let empMode = '';
   if (deviceStep) {
     if (!['options', 'verify'].includes(deviceStep) || isVerifyOnly || !['PIN', 'Face ID'].includes(method) ||
         !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
@@ -1527,13 +1549,17 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
     }
     const limit = await checkD1RateLimit(env, 'device-login:' + ipHash, 30, 60);
     if (!limit.allowed) return jsonResponse({ ok: false, error: 'Please wait a minute and try again.' }, 429);
-  } else if (!isVerifyOnly && !isStepUp && method !== 'Owner Impersonation') {
+  } else if (isNormalSignIn) {
     if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
-      return jsonResponse({
-        ok: false,
-        browser_trust_required: true,
-        error: 'First-time Authenticator verification is required on this browser.'
-      }, 403);
+      if (body && body.employee_device === true) {
+        empMode = 'explicit';
+        const limit = await checkD1RateLimit(env, 'employee-login:' + ipHash, 30, 60);
+        if (!limit.allowed) return jsonResponse({ ok: false, error: 'Please wait a minute and try again.' }, 429);
+      } else if (await browserHasActiveEmployeeGrant(env, request)) {
+        empMode = 'grant';
+      } else {
+        return browserTrustRequiredRes();
+      }
     }
   }
   let callerSess = null;
@@ -1656,6 +1682,16 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
     }
   } else {
     return jsonResponse({ ok: false, error: 'Email and Access PIN are required.' }, 400);
+  }
+  // Employee device approval: resolve the gate before any factor is checked. On a browser without general
+  // trust only a gated seat may continue: any other seat (or none) gets the answer it got before, and its
+  // PIN is never tested here (the same rule as device_step for a seat without Authenticator).
+  let empGate = null;
+  if (isNormalSignIn) {
+    empGate = (row && String(row.status || '') !== 'Suspended') ? await resolveEmployeeGate(env, row) : null;
+    if (empMode && !empGate) {
+      return empMode === 'grant' ? browserTrustRequiredRes() : failAuth('Invalid email or Access PIN.');
+    }
   }
   if (!row) {
     return failAuth('Invalid email or Access PIN.');
@@ -1852,9 +1888,26 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
     return jsonResponse(verifyOut);
   }
 
+  // A gated employee opens a session only through their own grant for this browser and company. Without one
+  // the verified factors become a short ticket to request the Owner's approval (employee_device.js).
+  // A gate that fails closed (policy unreadable, more than one gated company) answers only after the factors
+  // passed, so it never tells an unverified caller anything about the seat.
+  let empGrant = null;
+  if (isNormalSignIn && empGate) {
+    if (empGate.block) return employeeGateBlockResponse(empGate);
+    empGrant = await findEmployeeGrant(env, request, row, empGate);
+    if (!empGrant) {
+      const credentialMethod = verifiedFaceDist !== null ? (pinVerified ? 'Face ID + PIN' : 'Face ID') : 'PIN';
+      await clearAuthFailure(env.DB, ipHash, row.email, { face: verifiedFaceDist !== null, keepIp: !pinVerified, keepEmail: !pinVerified });
+      return employeeDeviceRequiredResponse(env, request, row, empGate, credentialMethod);
+    }
+  }
+
   const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
   const sessId = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const sessTtlSec = allowOwnerImpersonation ? SEAT_PREVIEW_TTL_SEC : SESSION_TTL_SEC;
+  const sessTtlSec = allowOwnerImpersonation
+    ? SEAT_PREVIEW_TTL_SEC
+    : (empGrant ? grantSessionTtlSec(empGrant) : SESSION_TTL_SEC);
 
   let token = '';
   try {
@@ -1875,7 +1928,8 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
         custom_perms: typeof row.custom_perms === 'string'
           ? safeJsonParse(row.custom_perms, row.custom_perms)
           : row.custom_perms
-      })
+      }),
+      ...(empGrant ? { edg: String(empGrant.id) } : {})
     }, env, sessTtlSec);
   } catch (_) {
     return jsonResponse({ ok: false, error: 'Edge authentication secret is not configured.' }, 503);
@@ -1903,6 +1957,8 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
     env.DB.batch(authBatch),
     clearAuthFailure(env.DB, ipHash, row.email, { face: verifiedFaceDist !== null, keepIp: !pinVerified && !allowOwnerImpersonation, keepEmail: !pinVerified && !allowOwnerImpersonation })
   ]);
+  if (empGrant) await recordEmployeeGrantSession(env, empGrant, sessId);
+  if (isNormalSignIn) await cancelOtherBrowserRequests(env, request, row.id);
 
   const isHttps = new URL(request.url).protocol === 'https:';
   const userOut = hydrateUserRow(Object.assign({}, row, { last_login_at: nowIso }), true, false);
@@ -1912,6 +1968,7 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
   // Non-browser CLI / verification clients omit `Sec-Fetch-Site` and receive `token` for header-based API calls.
   const isBrowserFetch = Boolean(request.headers.get('Sec-Fetch-Site'));
   const loginPayload = { ok: true, edge: true, user: userOut, session_id: sessId, face_dist: verifiedFaceDist };
+  if (empGrant) loginPayload.employee_device = { granted: true, label: String(empGrant.label || ''), nickname: String(empGrant.nickname || '') };
   if (!isBrowserFetch) loginPayload.token = token;
 
   return jsonResponse(
@@ -1927,6 +1984,7 @@ export async function handleAuthLogout(request, env, session) {
       await env.DB.prepare('DELETE FROM auth_sessions WHERE id = ?1').bind(String(session.sid)).run();
     } catch (_) {}
     await clearStepUpReceipt(env.DB, session.sid);
+    if (session.edg) await forgetEmployeeSession(env, session.sid);
   }
   if (env && env.DB && session && session.sub) {
     await clearPendingTotpSetup(env.DB, session.sub);
@@ -12191,7 +12249,12 @@ export async function handleAuthMe(env, session, url = null, request = null) {
       await attachUserTotpMeta(env.DB, [userOut], session);
     }
   } catch (_) {}
-  return jsonResponse({ ok: true, edge: true, authenticated: true, impersonated, session, user: userOut, browser_trust_required: trustRequired, browser_trusted: trusted });
+  // A session minted through an employee device grant reached here only after the router checked that grant
+  // on this browser: this browser is trusted for this employee (never generally).
+  const employeeDevice = session.edg ? await describeEmployeeSessionGrant(env, session) : null;
+  const meOut = { ok: true, edge: true, authenticated: true, impersonated, session, user: userOut, browser_trust_required: trustRequired, browser_trusted: employeeDevice ? true : trusted };
+  if (employeeDevice) meOut.employee_device = employeeDevice;
+  return jsonResponse(meOut);
 }
 
 function pickSyncBase(dbr, pr) {
