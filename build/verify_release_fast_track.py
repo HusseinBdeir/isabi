@@ -477,8 +477,9 @@ def main() -> int:  # noqa: PLR0915
                 ("app/sw.js", V.SW), ("functions/_lib/deployed_shell.js", "export const DEPLOYED_SHELL_VER = '19.6.100';\n"),
                 ("functions/_lib/d1_store.js", "export const MIN_SYNC_SHELL_VER = '19.6.95';\n"),
                 ("functions/_lib/totp.js", "// totp edge\n"),
-                ("build/sync_app.py", 'RELEASE_GATES = [("isabi", "build/verify_totp_edge.mjs", "node")]\n# "--scoped-fast-track" "--gates-passed"\n'),
+                ("build/sync_app.py", 'RELEASE_GATES = [("isabi", "build/verify_totp_edge.mjs", "node"), ("isabi", "build/verify_employee_device_edge.mjs", "node")]\n# "--scoped-fast-track" "--gates-passed"\n'),
                 ("build/verify_totp_edge.mjs", "// totp edge\n"),
+                ("build/verify_employee_device_edge.mjs", "// employee device edge\n"),
                 ("build/verify_pwa_ios_contract.py", "# pwa\n"),
             ):
                 put(seed / rel, body)
@@ -736,6 +737,7 @@ def main() -> int:  # noqa: PLR0915
             calls.clear()
             st_site_pf, msg_site_pf = quiet(RB.preflight, S1, holder="s1", summary="site totp", site_branch="wt/site-totp-edge")
             site_pf_keys = [c[0] for c in calls]
+            site_pf_sync = next((c[1] for c in calls if c[0] == "sync"), [])
             e_site = quiet(RB.join, S1, holder="s1", summary="site totp", site_branch="wt/site-totp-edge")
             calls.clear()
             V.tick()
@@ -746,6 +748,7 @@ def main() -> int:  # noqa: PLR0915
             site_ps_keys = [c[0] for c in calls]
             check(
                 st_site_pf == "PASSED" and "(scoped)" in msg_site_pf and "main:boot" in site_pf_keys
+                and "isabi/build/verify_employee_device_edge.mjs" in site_pf_sync
                 and st_site_ld == "SHIPPED"
                 and (site_shipped.get("postDeploySweep") or {}).get("state") == "pending"
                 and st_site_ps == "OK" and site_ps_keys == ["sync"],
