@@ -921,7 +921,10 @@ async function sessionResponse(env, request, employee, grantId, sessionId, sessi
   } catch (_) {
     return jsonResponse({ ok: false, error: 'Edge authentication secret is not configured.' }, 503);
   }
-  const userOut = hydrateUserRow(employee, true, true);
+  // Same user shape as a personal sign-in (validated custom_perms kept, PIN and face samples redacted by
+  // hydrateUserRow), except that face thumbnails are never sent on this path either.
+  const userOut = hydrateUserRow(employee, true, false);
+  delete userOut.face_thumbs;
   const sess = { sub: employee.id, role: employee.role, companies: employee.companies };
   await attachUserPasskeysMeta(env.DB, [userOut], sess);
   await attachUserTotpMeta(env.DB, [userOut], sess);
@@ -941,8 +944,26 @@ async function sessionResponse(env, request, employee, grantId, sessionId, sessi
   return res;
 }
 
-async function completeRequest(request, env, body, ipHash) {
+// The session this browser presented (already verified by the router). A completion replaces it the way a
+// sign-in replaces the caller's session: only that one session, never other sessions of either account.
+function callerSessionId(session) {
+  const sid = String((session && session.sid) || '');
+  return sid && !(session && session.build_ticket) ? sid : '';
+}
+
+function replaceCallerStatements(db, callerSid, guardSql = '', guardBinds = []) {
+  const tail = guardSql ? ` AND EXISTS (${guardSql})` : '';
+  const n = guardBinds.length;
+  return [
+    db.prepare(`DELETE FROM auth_sessions WHERE id = ?${n + 1}${tail}`).bind(...guardBinds, callerSid),
+    db.prepare(`DELETE FROM edge_kv_store WHERE doc_key = ?${n + 1}${tail}`).bind(...guardBinds, `stepup_ok:${callerSid}`),
+    db.prepare(`DELETE FROM employee_device_sessions WHERE session_id = ?${n + 1}${tail}`).bind(...guardBinds, callerSid)
+  ];
+}
+
+async function completeRequest(request, env, body, ipHash, callerSession = null) {
   const db = env.DB;
+  const callerSid = callerSessionId(callerSession);
   const key = readEmployeeBrowserKey(request);
   if (!key) return jsonResponse({ ok: false, code: 'not_found', error: 'No approval request on this browser.' }, 404);
   await ensureEmployeeDeviceSchema(db);
@@ -961,6 +982,8 @@ async function completeRequest(request, env, body, ipHash) {
     const valid = Boolean(grant && employee) && await isGrantStillValid(env, grant, employee, await resolveEmployeeGate(env, employee), nowMs);
     if (valid && sessRow &&
         nowMs - Number(req.completed_at_ms) <= EMPLOYEE_DEVICE_LIMITS.recoveryWindowMs && Number(req.session_expires_at_ms) > nowMs) {
+      // The browser may already hold the recovered session (it is kept) or still an earlier one (replaced).
+      if (callerSid && callerSid !== String(req.session_id)) await db.batch(replaceCallerStatements(db, callerSid));
       return sessionResponse(env, request, employee, grant.id, req.session_id, req.session_expires_at_ms, {
         recovered: true, method: String(grant.method || ''), device: { label: String(grant.label || '') }
       });
@@ -1057,7 +1080,9 @@ async function completeRequest(request, env, body, ipHash) {
        SELECT ?3, ?2, ?4, ?5 WHERE EXISTS (${wonSql})`
     ).bind(req.id, grantId, sessionId, req.user_id, nowMs),
     db.prepare(`UPDATE users SET last_login_at = ?3 WHERE id = ?4 AND EXISTS (${wonSql})`)
-      .bind(req.id, grantId, loginIso, req.user_id)
+      .bind(req.id, grantId, loginIso, req.user_id),
+    // Account switch: the session this browser presented ends, only if this claim won (a lost race keeps it).
+    ...(callerSid && callerSid !== sessionId ? replaceCallerStatements(db, callerSid, wonSql, [req.id, grantId]) : [])
   ]);
   const after = await db.prepare('SELECT * FROM employee_device_requests WHERE id = ?1 LIMIT 1').bind(req.id).first();
   if (!after || after.status !== 'completed' || after.grant_id !== grantId) {
@@ -1558,7 +1583,7 @@ export async function handleEmployeeDeviceApi(request, env, session, body, _url)
     }
     if (action === 'start') return startRequest(request, env, body, ipHash);
     if (action === 'status') return requestStatus(request, env, body);
-    if (action === 'complete') return completeRequest(request, env, body, ipHash);
+    if (action === 'complete') return completeRequest(request, env, body, ipHash, session);
     if (action === 'cancel') return cancelFromBrowser(request, env, body, ipHash);
     return resendFromBrowser(request, env, body);
   }

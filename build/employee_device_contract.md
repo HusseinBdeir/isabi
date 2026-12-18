@@ -91,7 +91,9 @@ All browser actions need the request to be same-origin (`Origin`, `Referer` or `
 * without `code`: needs the phone approval. Pending answers `200 { status: "pending", request }`.
 * with `code` (6 digits): the device code shown on the approver's phone.
 * success: `200 { status: "completed", user, session_id, permissions: { role, companies }, method: "phone" \| "code", device: { label }, company }` + session cookie (with `edg`). Never sets general trust, never a token for a browser.
-* lost answer: repeat `complete` from the same browser within 5 minutes returns the same `session_id` with `recovered: true` while the grant is still valid; otherwise `409 already_completed`.
+* `user` has the personal sign-in shape: validated `custom_perms` (an object, or `null` when empty or invalid), PIN and face samples redacted (`pin_redacted`, `face_redacted` flags only). Unlike personal sign-in, `face_thumbs` is never included. Recovery answers with the same shape.
+* account switch: if the browser presented a verified session (another employee, or anyone), a successful completion ends exactly that session (and its step-up receipt), as a normal sign-in does. Other sessions of either account and the earlier employee's grant are untouched. A completion that loses its claim (denied, expired, cancelled, raced) leaves the presented session alone.
+* lost answer: repeat `complete` from the same browser within 5 minutes returns the same `session_id` with `recovered: true` while the grant is still valid; otherwise `409 already_completed`. Recovery never ends the recovered session; if the browser still presents an earlier verified session, that one is replaced as above.
 
 ### 4.3 `GET /app/api/auth/me` (changed)
 

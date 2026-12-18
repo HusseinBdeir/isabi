@@ -267,7 +267,12 @@ const seats = [
   { id: 'u30', name: 'Karim Pilot', email: 'karim@isabi.test', role: 'Entry', cos: 'Blanca', pin: '9630' },
   { id: 'u31', name: 'Lina Not Pilot', email: 'lina@isabi.test', role: 'Entry', cos: 'Blanca', pin: '7410' },
   { id: 'u32', name: 'Maya Limits', email: 'maya@isabi.test', role: 'Entry', cos: 'WTC', pin: '9517' },
-  { id: 'u33', name: 'Nour Paused', email: 'nour@isabi.test', role: 'Entry', cos: 'Palms', pin: '3579' }
+  { id: 'u33', name: 'Nour Paused', email: 'nour@isabi.test', role: 'Entry', cos: 'Palms', pin: '3579' },
+  { id: 'u34', name: 'Omar Custom', email: 'omar@isabi.test', role: 'Custom', cos: 'WTC', pin: '4682' },
+  { id: 'u35', name: 'Pia Earlier', email: 'pia@isabi.test', role: 'Entry', cos: 'WTC', pin: '5791' },
+  { id: 'u36', name: 'Qais Switch', email: 'qais@isabi.test', role: 'Entry', cos: 'WTC', pin: '6802' },
+  { id: 'u37', name: 'Rana Lost', email: 'rana@isabi.test', role: 'Entry', cos: 'WTC', pin: '7913' },
+  { id: 'u38', name: 'Sami Denied', email: 'sami@isabi.test', role: 'Entry', cos: 'WTC', pin: '8024' }
 ];
 const faceVec = i => { const v = new Array(128).fill(0.01); v[i] = 0.85; return v; };
 const tokens = {};
@@ -280,6 +285,10 @@ for (const s of seats) {
     .run(sid, s.id, s.email, s.name, s.role, s.cos, new Date().toISOString().replace('T', ' ').slice(0, 19));
   tokens[s.id] = await signEdgeSession({ sid, sub: s.id, email: s.email, role: s.role, companies: s.cos, pbi: 'full' }, env);
 }
+const U34_PERMS = { rights: { read_ops: true, enter_dispatch: true }, forms: { staff: false } };
+const U34_THUMB = 'data:image/jpeg;base64,U34THUMBMARKER';
+d1.db.prepare('UPDATE users SET custom_perms = ?, face_samples = ?, face_thumbs = ?, face_updated_at = ? WHERE id = ?')
+  .run(JSON.stringify(U34_PERMS), JSON.stringify([faceVec(34)]), JSON.stringify([U34_THUMB]), '2026-12-01T00:00:00.000Z', 'u34');
 const hdr = id => ({ 'X-ISABI-Session': tokens[id] });
 const seatPin = Object.fromEntries(seats.map(s => [s.id, s.pin]));
 const seatEmail = Object.fromEntries(seats.map(s => [s.id, s.email]));
@@ -1001,6 +1010,95 @@ section('P. Pause, limits, Owner web removal and rollback');
   const l4 = await login(T4, 'u32');
   const fourth = await edev(T4, { action: 'start', ticket: l4.json.ticket });
   check('at most three open requests per employee across browsers', opened.length === 3 && fourth.status === 429 && fourth.json.code === 'too_many_open', fourth.json);
+}
+
+// =========================================================================================================
+section('R. Completion user shape and account switch');
+{
+  // Same validated custom_perms as a personal sign-in; PIN, face samples and thumbnails never sent.
+  const T = newBrowser();
+  const r = await requestOn(T, 'u34');
+  await approveByPhone('u1', r);
+  const done = await edev(T, { action: 'complete' });
+  const rec = await edev(T, { action: 'complete' });
+  const personal = await api('auth/login', { browser: T, body: { email: 'omar@isabi.test', pin: '4682', method: 'PIN' } });
+  const pinHash = d1.db.prepare("SELECT pin_code FROM users WHERE id = 'u34'").get().pin_code;
+  const clean = res => {
+    const u = res.json.user || {};
+    const text = JSON.stringify(res.json);
+    return !('pin_code' in u) && !('pin_hash' in u) && !('face_samples' in u) && !('face_thumbs' in u) && u.face_redacted === true &&
+      !text.includes(pinHash) && !text.includes('U34THUMBMARKER') && !text.includes('0.85');
+  };
+  check('completion keeps validated custom_perms like a personal sign-in',
+    done.status === 200 && JSON.stringify(done.json.user.custom_perms) === JSON.stringify(U34_PERMS) &&
+    JSON.stringify(done.json.user.custom_perms) === JSON.stringify(personal.json.user.custom_perms), [done.json.user && done.json.user.custom_perms, personal.json.user && personal.json.user.custom_perms]);
+  check('completion never sends the PIN, face samples or face thumbnails', clean(done), done.json.user);
+  check('recovery keeps the same custom_perms and the same redaction', rec.status === 200 && rec.json.recovered === true &&
+    JSON.stringify(rec.json.user.custom_perms) === JSON.stringify(U34_PERMS) && clean(rec), rec.json.user);
+  const emptyPerms = await (async () => {
+    const T0 = newBrowser();
+    const r0 = await requestOn(T0, 'u36');
+    await approveByPhone('u1', r0);
+    const d0 = await edev(T0, { action: 'complete' });
+    await api('auth/logout', { browser: T0 });
+    return d0;
+  })();
+  check('an empty custom_perms is validated to null as on personal sign-in', emptyPerms.status === 200 && emptyPerms.json.user.custom_perms === null);
+
+  // Account switch: Pia is signed in on TS; Qais completes there. Only Pia's session on TS ends.
+  const TS = newBrowser();
+  await approvedSession(TS, 'u35');
+  const piaSid = jwtPayload(decodeURIComponent(TS.jar.get('isabi_edge_sess'))).sid;
+  d1.db.prepare('INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) VALUES (?,?,?,?,1)')
+    .run(`stepup_ok:${piaSid}`, JSON.stringify({ userId: 'u35', verifiedAtMs: Date.now(), method: 'PIN' }), new Date().toISOString(), 'u35');
+  const sessionsBefore = d1.db.prepare('SELECT id FROM auth_sessions').all().map(x => x.id);
+  const rq = await requestOn(TS, 'u36');
+  await approveByPhone('u1', rq);
+  const sw = await edev(TS, { action: 'complete' });
+  const sessionsAfter = d1.db.prepare('SELECT id FROM auth_sessions').all().map(x => x.id);
+  const removed = sessionsBefore.filter(id => !sessionsAfter.includes(id));
+  const added = sessionsAfter.filter(id => !sessionsBefore.includes(id));
+  check('employee completion replaces the session this browser presented',
+    sw.status === 200 && removed.length === 1 && removed[0] === piaSid && added.length === 1 && added[0] === sw.json.session_id, { removed, added });
+  check('its step-up receipt and grant-session link go too; the earlier employee keeps the grant and other sessions',
+    !d1.db.prepare('SELECT 1 FROM edge_kv_store WHERE doc_key = ?').get(`stepup_ok:${piaSid}`) &&
+    !d1.db.prepare('SELECT 1 FROM employee_device_sessions WHERE session_id = ?').get(piaSid) &&
+    grantsFor('u35').some(g => g.revoked_at_ms === 0) && d1.db.prepare("SELECT 1 FROM auth_sessions WHERE id = 'sess-u35-hdr'").get() &&
+    d1.db.prepare("SELECT 1 FROM auth_sessions WHERE id = 'sess-u1-hdr'").get());
+  check('the browser now resumes the new employee', (await me(TS)).user.id === 'u36');
+  // Retry from the browser that already holds the recovered session: kept.
+  const again = await edev(TS, { action: 'complete' });
+  check('recovery never deletes the session it recovers', again.status === 200 && again.json.recovered === true &&
+    again.json.session_id === sw.json.session_id && d1.db.prepare('SELECT 1 FROM auth_sessions WHERE id = ?').get(sw.json.session_id) &&
+    (await me(TS)).user.id === 'u36');
+  // Pia signs back in on TS through her grant: her own sign-in replaces Qais's session there, nothing else.
+  const piaBack = await api('auth/login', { browser: TS, body: { email: 'pia@isabi.test', pin: '5791', method: 'PIN' } });
+  check('the earlier employee signs back in with her own grant', piaBack.status === 200 && (await me(TS)).user.id === 'u35' &&
+    !d1.db.prepare('SELECT 1 FROM auth_sessions WHERE id = ?').get(sw.json.session_id));
+
+  // Lost answer: the first completion replaced the caller session, the answer never arrived (old cookie kept).
+  const TL = newBrowser();
+  await approvedSession(TL, 'u35');
+  const piaSid2 = jwtPayload(decodeURIComponent(TL.jar.get('isabi_edge_sess'))).sid;
+  const rl = await requestOn(TL, 'u37');
+  await approveByPhone('u1', rl);
+  const jarBefore = new Map(TL.jar);
+  const first = await edev(TL, { action: 'complete' });
+  TL.jar = jarBefore;
+  const retry = await edev(TL, { action: 'complete' });
+  check('after a lost answer the retry recovers the same session; the replaced one stays gone',
+    first.status === 200 && retry.status === 200 && retry.json.recovered === true && retry.json.session_id === first.json.session_id &&
+    !d1.db.prepare('SELECT 1 FROM auth_sessions WHERE id = ?').get(piaSid2) &&
+    d1.db.prepare('SELECT 1 FROM auth_sessions WHERE id = ?').get(first.json.session_id) && (await me(TL)).user.id === 'u37');
+
+  // A completion that loses its claim keeps the caller signed in.
+  const rd = await requestOn(TL, 'u38');
+  await approveByPhone('u1', rd);
+  const ranaSid = jwtPayload(decodeURIComponent(TL.jar.get('isabi_edge_sess'))).sid;
+  d1.beforeClaim = () => d1.db.prepare("UPDATE employee_device_requests SET status = 'denied' WHERE id = ?").run(rd.id);
+  const lost = await edev(TL, { action: 'complete' });
+  check('a completion that loses its claim leaves the browser session alone', lost.status === 403 &&
+    d1.db.prepare('SELECT 1 FROM auth_sessions WHERE id = ?').get(ranaSid) && (await me(TL)).user.id === 'u37');
 }
 
 // =========================================================================================================
