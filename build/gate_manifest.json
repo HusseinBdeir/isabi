@@ -316,6 +316,13 @@
       "costSecs": 4.91,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_employee_device_e2e.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 52,
+      "supportsFilter": false
+    },
     "isabi/build/verify_employee_device_edge.mjs": {
       "covers": "all",
       "views": "all",

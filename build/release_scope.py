@@ -174,10 +174,12 @@ _SITE_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
     "functions/_lib/client_workbook.js": _CLIENT_PORTAL_GATES,
     "functions/_lib/owner_billing.js": _OWNER_BILLING_GATES,
     "functions/_lib/totp.js": (
+        ("isabi", "build/verify_employee_device_edge.mjs", "node"),
         ("isabi", "build/verify_totp_edge.mjs", "node"),
         ("isabi-app", "build/verify_totp_e2e.mjs", "node"),
     ),
     "functions/_lib/webauthn.js": (
+        ("isabi", "build/verify_employee_device_edge.mjs", "node"),
         ("isabi", "build/verify_passkeys_edge.mjs", "node"),
         ("isabi-app", "build/verify_passkeys_e2e.mjs", "node"),
     ),
