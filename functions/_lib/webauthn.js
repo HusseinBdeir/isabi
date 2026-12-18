@@ -38,12 +38,14 @@ import { attachUserTotpMeta } from './totp.js';
 import {
   browserHasActiveEmployeeGrant,
   cancelOtherBrowserRequests,
+  closeBrowserRecovery,
   employeeDeviceBlockedResponse,
   employeeGateBlockResponse,
   findEmployeeGrant,
   grantSessionTtlSec,
   recordEmployeeGrantSession,
-  resolveEmployeeGate
+  resolveEmployeeGate,
+  signInUnavailableResponse
 } from './employee_device.js';
 
 const ENC = new TextEncoder();
@@ -1378,6 +1380,7 @@ export async function handlePasskeysApi(request, env, session, body, url) {
       const empGrant = empGate ? await findEmployeeGrant(env, request, row, empGate) : null;
       if (empGate && !empGrant) return employeeDeviceBlockedResponse();
       if (!empGate && generalTrustMissing) return trustRes();
+      if (!(await closeBrowserRecovery(env, request))) return signInUnavailableResponse();
       const sessTtlSec = empGrant ? grantSessionTtlSec(empGrant) : 60 * 60 * 24 * 14;
 
       const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);

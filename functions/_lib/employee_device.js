@@ -134,6 +134,7 @@ const SCHEMA_SQL = [
      session_id TEXT NOT NULL DEFAULT '',
      session_expires_at_ms INTEGER NOT NULL DEFAULT 0,
      completed_at_ms INTEGER NOT NULL DEFAULT 0,
+     recovery_closed_at_ms INTEGER NOT NULL DEFAULT 0,
      cancel_reason TEXT NOT NULL DEFAULT '',
      ip_hash TEXT NOT NULL DEFAULT '',
      created_at_ms INTEGER NOT NULL DEFAULT 0,
@@ -195,6 +196,10 @@ const _schemaDbs = new WeakSet();
 export async function ensureEmployeeDeviceSchema(db) {
   if (!db || _schemaDbs.has(db)) return;
   await db.batch(SCHEMA_SQL.map(sql => db.prepare(sql)));
+  // A requests table created before recovery closing existed gains the column (no-op otherwise).
+  try {
+    await db.prepare('ALTER TABLE employee_device_requests ADD COLUMN recovery_closed_at_ms INTEGER NOT NULL DEFAULT 0').run();
+  } catch (_) {}
   _schemaDbs.add(db);
 }
 
@@ -527,6 +532,41 @@ export async function cancelOtherBrowserRequests(env, request, userId) {
        WHERE browser_hash = ?1 AND status IN ${OPEN} AND user_id != ?2`
     ).bind(bh, String(userId || '')).run();
   } catch (_) {}
+}
+
+// Lost-answer recovery of a completed request lasts only until the next sign-in on the same browser. Every
+// session-issuing path calls this, keyed on the browser key alone (never on whatever session cookie the
+// browser still holds), before it issues its session: on a shared tablet a later sign-in, by anyone, ends
+// recovery of every earlier completion here for good. Other browsers and grants are untouched. Answers false
+// only when the close could not be recorded, so the caller refuses the sign-in (fail closed).
+const MISSING_REQUESTS_TABLE_RE = /no such table:?\s*(main\.)?employee_device_requests\b/i;
+
+export async function closeBrowserRecovery(env, request) {
+  const key = readEmployeeBrowserKey(request);
+  if (!key || !env || !env.DB) return true; // no key: nothing on this browser can be recovered
+  const close = async () => env.DB.prepare(
+    `UPDATE employee_device_requests SET recovery_closed_at_ms = ?1
+      WHERE browser_hash = ?2 AND status = 'completed' AND recovery_closed_at_ms = 0`
+  ).bind(Date.now(), await browserHashFor(env, key)).run();
+  try {
+    await close();
+    return true;
+  } catch (err) {
+    const msg = String((err && err.message) || err || '');
+    if (MISSING_REQUESTS_TABLE_RE.test(msg)) return true; // feature never used: no completed request exists
+    if (/no such column/i.test(msg)) {
+      try {
+        await ensureEmployeeDeviceSchema(env.DB);
+        await close();
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+}
+
+export function signInUnavailableResponse() {
+  return jsonResponse({ ok: false, code: 'sign_in_unavailable', retry: true, error: 'Sign-in is temporarily unavailable. Try again in a minute.' }, 503);
 }
 
 export async function forgetEmployeeSession(env, sessionId) {
@@ -980,7 +1020,8 @@ async function completeRequest(request, env, body, ipHash, callerSession = null)
     const sessRow = req.session_id ? await db.prepare('SELECT id FROM auth_sessions WHERE id = ?1 LIMIT 1').bind(req.session_id).first() : null;
     const employee = await loadSeat(db, req.user_id);
     const valid = Boolean(grant && employee) && await isGrantStillValid(env, grant, employee, await resolveEmployeeGate(env, employee), nowMs);
-    if (valid && sessRow &&
+    // Closed for good once any later sign-in or completion succeeded on this browser (closeBrowserRecovery).
+    if (valid && sessRow && Number(req.recovery_closed_at_ms || 0) === 0 &&
         nowMs - Number(req.completed_at_ms) <= EMPLOYEE_DEVICE_LIMITS.recoveryWindowMs && Number(req.session_expires_at_ms) > nowMs) {
       // The browser may already hold the recovered session (it is kept) or still an earlier one (replaced).
       if (callerSid && callerSid !== String(req.session_id)) await db.batch(replaceCallerStatements(db, callerSid));
@@ -1082,7 +1123,13 @@ async function completeRequest(request, env, body, ipHash, callerSession = null)
     db.prepare(`UPDATE users SET last_login_at = ?3 WHERE id = ?4 AND EXISTS (${wonSql})`)
       .bind(req.id, grantId, loginIso, req.user_id),
     // Account switch: the session this browser presented ends, only if this claim won (a lost race keeps it).
-    ...(callerSid && callerSid !== sessionId ? replaceCallerStatements(db, callerSid, wonSql, [req.id, grantId]) : [])
+    ...(callerSid && callerSid !== sessionId ? replaceCallerStatements(db, callerSid, wonSql, [req.id, grantId]) : []),
+    // This completion is the newest sign-in on this browser: no earlier completion here is recoverable any more,
+    // whatever session cookie the browser holds (closeBrowserRecovery does the same for every other sign-in).
+    db.prepare(
+      `UPDATE employee_device_requests SET recovery_closed_at_ms = ?3
+        WHERE browser_hash = ?4 AND status = 'completed' AND recovery_closed_at_ms = 0 AND id != ?1 AND EXISTS (${wonSql})`
+    ).bind(req.id, grantId, nowMs, bh)
   ]);
   const after = await db.prepare('SELECT * FROM employee_device_requests WHERE id = ?1 LIMIT 1').bind(req.id).first();
   if (!after || after.status !== 'completed' || after.grant_id !== grantId) {

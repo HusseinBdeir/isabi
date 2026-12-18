@@ -94,6 +94,7 @@ All browser actions need the request to be same-origin (`Origin`, `Referer` or `
 * `user` has the personal sign-in shape: validated `custom_perms` (an object, or `null` when empty or invalid), PIN and face samples redacted (`pin_redacted`, `face_redacted` flags only). Unlike personal sign-in, `face_thumbs` is never included. Recovery answers with the same shape.
 * account switch: if the browser presented a verified session (another employee, or anyone), a successful completion ends exactly that session (and its step-up receipt), as a normal sign-in does. Other sessions of either account and the earlier employee's grant are untouched. A completion that loses its claim (denied, expired, cancelled, raced) leaves the presented session alone.
 * lost answer: repeat `complete` from the same browser within 5 minutes returns the same `session_id` with `recovered: true` while the grant is still valid; otherwise `409 already_completed`. Recovery never ends the recovered session; if the browser still presents an earlier verified session, that one is replaced as above.
+* recovery ends for good on this browser as soon as any later sign-in succeeds there: PIN, Face ID or both, Owner seat preview, Authenticator code or personal push, passkey, or another employee completion. It is keyed on the browser key only, whatever session cookie the browser holds (or lacks), so on a shared tablet a later user can never replay an earlier request `id` to obtain that person's session (`409 already_completed`, no session). The newest completion stays recoverable until the next sign-in. Other browsers and all grants are unaffected. If the close cannot be recorded the sign-in is refused (`503 sign_in_unavailable`, retry).
 
 ### 4.3 `GET /app/api/auth/me` (changed)
 
@@ -165,6 +166,7 @@ The lock screen shows a generic employee device request until `expiresAt`. The p
 | 423 | `approvals_paused` | Approvals paused. |
 | 429 | `rate_limited`, `too_many_open`, `code_limit` | Wait (`Retry-After`). |
 | 503 | `employee_policy_unavailable` | Policy unreadable: fail closed, retry shortly. |
+| 503 | `sign_in_unavailable` | Any sign-in on a browser holding an employee key, when closing earlier recovery could not be recorded: retry shortly. |
 
 ## 8. Storage and audit
 

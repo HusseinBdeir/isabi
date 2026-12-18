@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS employee_device_requests (
   session_id TEXT NOT NULL DEFAULT '',
   session_expires_at_ms INTEGER NOT NULL DEFAULT 0,
   completed_at_ms INTEGER NOT NULL DEFAULT 0,
+  -- Set when any later sign-in or completion succeeds on the same browser: lost-answer recovery ends for good.
+  recovery_closed_at_ms INTEGER NOT NULL DEFAULT 0,
   cancel_reason TEXT NOT NULL DEFAULT '',
   ip_hash TEXT NOT NULL DEFAULT '',
   created_at_ms INTEGER NOT NULL DEFAULT 0,

@@ -64,9 +64,10 @@ class FailStmt {
 }
 const CLAIM_RE = /SET status = 'completed'/;
 class D1 {
-  constructor() { this.db = new DatabaseSync(':memory:'); this.policyReadError = ''; this.beforeClaim = null; this.failNextClaimBatch = false; }
+  constructor() { this.db = new DatabaseSync(':memory:'); this.policyReadError = ''; this.recoveryCloseError = ''; this.beforeClaim = null; this.failNextClaimBatch = false; }
   prepare(sql) {
     if (this.policyReadError && /^\s*SELECT[\s\S]*FROM employee_device_policy\b/i.test(sql)) return new FailStmt(this.policyReadError);
+    if (this.recoveryCloseError && /SET recovery_closed_at_ms/.test(sql) && !/EXISTS \(/.test(sql)) return new FailStmt(this.recoveryCloseError);
     if (this.beforeClaim && CLAIM_RE.test(sql)) { const f = this.beforeClaim; this.beforeClaim = null; f(); }
     return new Stmt(this.db, sql);
   }
@@ -238,6 +239,11 @@ section('A. Feature off by default (no policy table)');
   const explicit = await api('auth/login', { browser: untrusted, body: { email: 'off.emp@isabi.test', pin: '2468', method: 'PIN', employee_device: true } });
   check('untrusted browser still answers browser_trust_required', plain.status === 403 && plain.json.browser_trust_required === true);
   check('employee_device flag with no policy gives the generic refusal and no ticket', explicit.status === 401 && !explicit.json.ticket && !untrusted.jar.has('isabi_emp_dev'), explicit.json);
+  const forged = newBrowser();
+  forged.jar.set('isabi_browser_trust', encodeURIComponent(await signBrowserTrustToken(env)));
+  forged.jar.set('isabi_emp_dev', crypto.randomBytes(32).toString('base64url'));
+  const forgedLogin = await api('auth/login', { browser: forged, body: { email: 'off.emp@isabi.test', pin: '2468', method: 'PIN' } });
+  check('a stray employee key cookie changes nothing while the feature is off', forgedLogin.status === 200, forgedLogin.json);
   const tables = d1.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'employee_device_%'").all();
   check('no employee device table is created while the feature is off', tables.length === 0, tables);
   const st = await api('auth/employee-device', { browser: untrusted, body: { action: 'status' } });
@@ -268,11 +274,17 @@ const seats = [
   { id: 'u31', name: 'Lina Not Pilot', email: 'lina@isabi.test', role: 'Entry', cos: 'Blanca', pin: '7410' },
   { id: 'u32', name: 'Maya Limits', email: 'maya@isabi.test', role: 'Entry', cos: 'WTC', pin: '9517' },
   { id: 'u33', name: 'Nour Paused', email: 'nour@isabi.test', role: 'Entry', cos: 'Palms', pin: '3579' },
-  { id: 'u34', name: 'Fixture Custom', email: 'fixture34@isabi.test', role: 'Custom', cos: 'WTC', pin: '4682' },
+  { id: 'u34', name: 'Fixture34 Custom', email: 'fixture34@isabi.test', role: 'Custom', cos: 'WTC', pin: '4682' },
   { id: 'u35', name: 'Pia Earlier', email: 'pia@isabi.test', role: 'Entry', cos: 'WTC', pin: '5791' },
   { id: 'u36', name: 'Qais Switch', email: 'qais@isabi.test', role: 'Entry', cos: 'WTC', pin: '6802' },
   { id: 'u37', name: 'Rana Lost', email: 'rana@isabi.test', role: 'Entry', cos: 'WTC', pin: '7913' },
-  { id: 'u38', name: 'Fixture Denied', email: 'fixture38@isabi.test', role: 'Entry', cos: 'WTC', pin: '8024' }
+  { id: 'u38', name: 'Fixture38 Denied', email: 'fixture38@isabi.test', role: 'Entry', cos: 'WTC', pin: '8024' },
+  { id: 'u40', name: 'Fixture40 First', email: 'fixture40@isabi.test', role: 'Entry', cos: 'WTC', pin: '1209' },
+  { id: 'u41', name: 'Fixture41 Second', email: 'fixture41@isabi.test', role: 'Entry', cos: 'WTC', pin: '2310' },
+  { id: 'u42', name: 'Fixture42 First', email: 'fixture42@isabi.test', role: 'Entry', cos: 'WTC', pin: '3421' },
+  { id: 'u43', name: 'Fixture43 Returning', email: 'fixture43@isabi.test', role: 'Entry', cos: 'WTC', pin: '4532' },
+  { id: 'u44', name: 'Fixture44 First', email: 'fixture44@isabi.test', role: 'Entry', cos: 'WTC', pin: '5643' },
+  { id: 'u45', name: 'Fixture45 First', email: 'fixture45@isabi.test', role: 'Entry', cos: 'WTC', pin: '6754' }
 ];
 const faceVec = i => { const v = new Array(128).fill(0.01); v[i] = 0.85; return v; };
 const tokens = {};
@@ -1099,6 +1111,111 @@ section('R. Completion user shape and account switch');
   const lost = await edev(TL, { action: 'complete' });
   check('a completion that loses its claim leaves the browser session alone', lost.status === 403 &&
     d1.db.prepare('SELECT 1 FROM auth_sessions WHERE id = ?').get(ranaSid) && (await me(TL)).user.id === 'u37');
+}
+
+// =========================================================================================================
+section('S. Recovery closes for good after a later sign-in on the same browser');
+{
+  const sessionRow = sid => d1.db.prepare('SELECT 1 AS ok FROM auth_sessions WHERE id = ?').get(sid);
+  const closedAt = id => Number(reqRow(id).recovery_closed_at_ms || 0);
+  const noSession = res => res.status === 409 && res.json.code === 'already_completed' && !res.json.token &&
+    !res.json.user && !res.json.session_id && !res.setCookies.some(c => /^isabi_edge_sess=/.test(c));
+
+  // First completion on a shared tablet, then the immediate retry still recovers it.
+  const TA = newBrowser();
+  const TB = newBrowser();
+  const ra = await requestOn(TA, 'u40');
+  await approveByPhone('u1', ra);
+  const umaA = await edev(TA, { action: 'complete' });
+  const umaAgain = await edev(TA, { action: 'complete', id: ra.id });
+  check('immediate same-request recovery still works', umaA.status === 200 && umaAgain.status === 200 && umaAgain.json.recovered === true &&
+    umaAgain.json.session_id === umaA.json.session_id && closedAt(ra.id) === 0);
+  // Fixture40 also completes on another browser: it must not be affected by what happens on TA.
+  const rb = await requestOn(TB, 'u40');
+  await approveByPhone('u1', rb);
+  const umaB = await edev(TB, { action: 'complete' });
+
+  // The first session cookie is missing when the second employee completes on the same tablet.
+  TA.jar.delete('isabi_edge_sess');
+  const rv = await requestOn(TA, 'u41');
+  await approveByPhone('u1', rv);
+  const vera = await edev(TA, { action: 'complete' });
+  check('second completion works with the first session cookie missing (nothing to replace)',
+    vera.status === 200 && vera.json.user.id === 'u41' && sessionRow(umaA.json.session_id));
+  const replayFixture40 = await edev(TA, { action: 'complete', id: ra.id });
+  check('replaying the first request id after the switch returns no session', noSession(replayUma) && closedAt(ra.id) > 0 &&
+    (await me(TA)).user.id === 'u41', replayUma.json);
+  const veraAgain = await edev(TA, { action: 'complete', id: rv.id });
+  check('the newest completion on that browser is still recoverable right away', veraAgain.status === 200 && veraAgain.json.recovered === true &&
+    veraAgain.json.session_id === vera.json.session_id && closedAt(rv.id) === 0);
+  const umaOtherBrowser = await edev(TB, { action: 'complete', id: rb.id });
+  check('other browsers and grants are unchanged', umaOtherBrowser.status === 200 && umaOtherBrowser.json.recovered === true &&
+    umaOtherBrowser.json.session_id === umaB.json.session_id && closedAt(rb.id) === 0 &&
+    grantsFor('u40').filter(g => g.revoked_at_ms === 0).length === 2 && grantsFor('u41').filter(g => g.revoked_at_ms === 0).length === 1);
+  const stillClosed = await edev(TA, { action: 'complete', id: ra.id });
+  check('closed recovery stays closed on later retries', noSession(stillClosed));
+
+  // Ordinary PIN sign-in through a grant, first session cookie missing.
+  const TC = newBrowser();
+  await approvedSession(TC, 'u43');
+  const rc = await requestOn(TC, 'u42');
+  await approveByPhone('u1', rc);
+  await edev(TC, { action: 'complete' });
+  TC.jar.delete('isabi_edge_sess');
+  const xena = await api('auth/login', { browser: TC, body: { email: 'fixture43@isabi.test', pin: '4532', method: 'PIN' } });
+  const replayPin = await edev(TC, { action: 'complete', id: rc.id });
+  check('PIN sign-in by another employee closes recovery of the earlier completion', xena.status === 200 && noSession(replayPin) &&
+    closedAt(rc.id) > 0 && (await me(TC)).user.id === 'u43', replayPin.json);
+
+  // Authenticator code sign-in (TOTP), first session cookie missing.
+  const TD = newBrowser();
+  const rd = await requestOn(TD, 'u44');
+  await approveByPhone('u1', rd);
+  await edev(TD, { action: 'complete' });
+  TD.jar.delete('isabi_edge_sess');
+  const proof = await api('auth/login', { browser: TD, body: { device_step: 'verify', email: 'owner@isabi.test', pin: '4321', method: 'PIN' } });
+  check('Authenticator device check alone closes nothing (no session issued)', Boolean(proof.json.device_proof) && closedAt(rd.id) === 0);
+  const totp = await api('auth/totp', { browser: TD, body: { action: 'login', email: 'owner@isabi.test', code: totpCode(owners.u1.secret, Math.floor(Date.now() / 30000)), device_proof: proof.json.device_proof } });
+  const replayTotp = await edev(TD, { action: 'complete', id: rd.id });
+  check('TOTP sign-in closes recovery of the earlier completion', totp.status === 200 && noSession(replayTotp) && closedAt(rd.id) > 0 &&
+    (await me(TD)).user.id === 'u1', [totp.status, totp.json.error, replayTotp.json]);
+
+  // Passkey sign-in on a generally trusted office browser, first session cookie missing.
+  const TE = newBrowser();
+  const re = await requestOn(TE, 'u45');
+  await approveByPhone('u1', re);
+  await edev(TE, { action: 'complete' });
+  TE.jar.delete('isabi_edge_sess');
+  TE.jar.set('isabi_browser_trust', encodeURIComponent(await signBrowserTrustToken(env)));
+  const opts = await api('auth/passkeys', { browser: TE, body: { action: 'auth_options', purpose: 'login' } });
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const credId = b64u(crypto.randomBytes(16));
+  d1.db.prepare('INSERT INTO user_passkeys (id, user_id, credential_id, public_key_spki, alg, sign_count, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run('pk_edev_owner', 'u1', credId, b64u(publicKey.export({ type: 'spki', format: 'der' })), -7, 0, new Date().toISOString());
+  const clientData = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: opts.json.options.challenge, origin: 'https://isabisystems.com', crossOrigin: false }));
+  const authData = Buffer.concat([crypto.createHash('sha256').update('isabisystems.com').digest(), Buffer.from([0x05, 0, 0, 0, 1])]);
+  const sig = crypto.sign('sha256', Buffer.concat([authData, crypto.createHash('sha256').update(clientData).digest()]), privateKey);
+  const pk = await api('auth/passkeys', { browser: TE, body: {
+    action: 'auth_verify', purpose: 'login', challengeId: opts.json.challengeId, email: 'owner@isabi.test',
+    credential: { id: credId, rawId: credId, type: 'public-key', response: { clientDataJSON: b64u(clientData), authenticatorData: b64u(authData), signature: b64u(sig), userHandle: b64u(Buffer.from('u1')) } }
+  } });
+  const replayPk = await edev(TE, { action: 'complete', id: re.id });
+  check('passkey sign-in closes recovery of the earlier completion', pk.status === 200 && noSession(replayPk) && closedAt(re.id) > 0 &&
+    (await me(TE)).user.id === 'u1', [pk.status, pk.json.error, replayPk.json]);
+
+  // If the close cannot be recorded, the sign-in is refused (fail closed); a browser without a key is unaffected.
+  TA.jar.delete('isabi_edge_sess');
+  d1.recoveryCloseError = 'D1_ERROR: Network connection lost.';
+  const blocked = await api('auth/login', { browser: TA, body: { email: 'fixture41@isabi.test', pin: '2310', method: 'PIN' } });
+  const plainOwner = newBrowser();
+  plainOwner.jar.set('isabi_browser_trust', encodeURIComponent(await signBrowserTrustToken(env)));
+  const ownerOk = await api('auth/login', { browser: plainOwner, body: { email: 'owner@isabi.test', pin: '4321', method: 'PIN' } });
+  d1.recoveryCloseError = '';
+  check('an unrecorded close refuses the sign-in; Owner sign-in elsewhere is unaffected', blocked.status === 503 && blocked.json.code === 'sign_in_unavailable' &&
+    !blocked.setCookies.some(c => /^isabi_edge_sess=/.test(c)) && closedAt(rv.id) === 0 && ownerOk.status === 200, blocked.json);
+  const veraBack = await api('auth/login', { browser: TA, body: { email: 'fixture41@isabi.test', pin: '2310', method: 'PIN' } });
+  check('once recorded, that sign-in succeeds and closes the remaining completion', veraBack.status === 200 && closedAt(rv.id) > 0 &&
+    noSession(await edev(TA, { action: 'complete', id: rv.id })));
 }
 
 // =========================================================================================================

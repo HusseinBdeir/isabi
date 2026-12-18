@@ -51,6 +51,7 @@ import { issueDeviceProof, isTotpEligibleSeat, ensureTotpSchema, attachUserTotpM
 import {
   browserHasActiveEmployeeGrant,
   cancelOtherBrowserRequests,
+  closeBrowserRecovery,
   describeEmployeeSessionGrant,
   employeeDeviceRequiredResponse,
   employeeGateBlockResponse,
@@ -58,7 +59,8 @@ import {
   forgetEmployeeSession,
   grantSessionTtlSec,
   recordEmployeeGrantSession,
-  resolveEmployeeGate
+  resolveEmployeeGate,
+  signInUnavailableResponse
 } from './employee_device.js';
 import { validateBase64MediaDataUrl } from './gemini.js';
 import { recordStoreSave } from './save_log.js';
@@ -1902,6 +1904,9 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
       return employeeDeviceRequiredResponse(env, request, row, empGate, credentialMethod);
     }
   }
+
+  // A session is about to be issued to this browser: earlier employee completions here stop being recoverable.
+  if (!(await closeBrowserRecovery(env, request))) return signInUnavailableResponse();
 
   const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
   const sessId = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;

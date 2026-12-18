@@ -49,6 +49,7 @@ import {
 } from './web_push.js';
 import {
   cancelOtherBrowserRequests,
+  closeBrowserRecovery,
   EMPLOYEE_PHONE_ACTIONS,
   employeeDeviceBlockedResponse,
   employeeGateBlockResponse,
@@ -56,7 +57,8 @@ import {
   grantSessionTtlSec,
   handleEmployeeDevicePhoneAction,
   recordEmployeeGrantSession,
-  resolveEmployeeGate
+  resolveEmployeeGate,
+  signInUnavailableResponse
 } from './employee_device.js';
 
 const ENC = new TextEncoder();
@@ -931,6 +933,7 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
   if (empGate && empGate.block) return employeeGateBlockResponse(empGate);
   const empGrant = empGate ? await findEmployeeGrant(env, request, row, empGate) : null;
   if (empGate && !empGrant) return employeeDeviceBlockedResponse();
+  if (!(await closeBrowserRecovery(env, request))) return signInUnavailableResponse();
   const sessTtlSec = empGrant ? grantSessionTtlSec(empGrant, nowMs) : 60 * 60 * 24 * 14;
 
   let cpParsed = row.custom_perms;
