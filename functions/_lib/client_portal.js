@@ -2034,7 +2034,7 @@ async function reviewEvidence(doc, action) {
   if (rows.length !== 1 || !Number.isFinite(rows[0][m.fields[0]])) return '';
   const r = rows[0];
   return sha256Hex(JSON.stringify([actionMeasurementKey(action.entityKey, m), r.currency,
-    r.source_file, r.source_sha256, r[m.fields[0]], r.sales]));
+    r[m.fields[0]], r.sales]));
 }
 
 function savedReviewHash(row) {
@@ -2408,6 +2408,14 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
   ]);
   const applied = Array.isArray(results) && results[0] && results[0].meta && Number(results[0].meta.changes || 0) === 1;
   if (!applied) {
+    if (op === 'save' && !current && body.reviewKey) {
+      const actions = await listTenantActions(env, tenantSlug, access, loaded.doc);
+      const prior = actions.find(a => a.id === next.id && a.entityKey === next.entityKey);
+      if (prior && !prior.archived && !changedActionFields(prior, next).length
+          && prior.events.some(e => e.kind === 'created' && e.note === evNote)) {
+        return jsonResponse({ ok: true, tenantSlug, id: next.id, actions });
+      }
+    }
     return actionConflict();
   }
   // The change is stored: a failed refresh of the list must not read as a failed save

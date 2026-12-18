@@ -2829,10 +2829,12 @@ check(
   const beforeEvents = count('client_action_events');
   const createdReview = await actPost(hOwner, reviewDraft);
   const repeatedReview = await actPost(hOwner, reviewDraft);
+  const changedReview = await actPost(hOwner, { ...reviewDraft, title: 'Changed draft' });
   stepUpOff();
   const reviewAction = createdReview.json?.actions?.find(a => a.id === createdReview.json.id);
   check(reviewAction?.reviewRevised === false && !JSON.stringify(reviewAction).includes('reviewHash')
-    && createdReview.status === 200 && repeatedReview.status === 409
+    && createdReview.status === 200 && repeatedReview.status === 200 && repeatedReview.json.id === createdReview.json.id
+    && changedReview.status === 409
     && count('client_actions') === beforeReview + 1 && count('client_action_events') === beforeEvents + 1,
     'Branch review retry writes a single action and event', [createdReview.status, repeatedReview.status].join('/'));
 
