@@ -551,10 +551,11 @@ def gate_timeout_s() -> int:
 # itself returns at once when nothing on screen changed since origin/main or this exact screen code already passed it.
 # Split (owner 2026-12-01, "build the split"; the whole gate held the release lock a median 16 minutes of a 57 minute
 # batch): a release runs the gate's checks only (SPEED_GATE_ARGS: A1 to A8, the work counts among them, which do not
-# depend on the PC's load and would have stopped v19.6.384). The stopwatch walk no longer runs under the release lock:
-# the THEO host service times the build after its deploy, while the line is idle, against the build live before, and
-# tells the owner's phone when a screen came out clearly slower (release_batch.py done marks each shipped change
-# "speedCheck pending" for it). An isabi-app tree older than the split ignores the flag and runs the whole gate.
+# depend on the PC's load and would have stopped v19.6.384). An isabi-app tree older than the split ignores the flag
+# and runs the whole gate. The stopwatch walk that the THEO host service ran after each deploy, and the narrow tiers'
+# timed --fast-verify, were retired on 2026-12-18 (theo docs/pwa-periodic-performance.md, Wave 1): no release times
+# anything (release_batch.py done marks no "speedCheck pending"); the THEO Hub's daily PWA Speed scan owns timing.
+# The timed modes of verify_speed_budget.mjs (--stopwatch, --fast-verify, a whole run) stay callable by hand.
 SPEED_GATE = ("isabi-app", "build/verify_speed_budget.mjs", "node")
 SPEED_GATE_ARGS = ("--checks-only",)
 SPEED_GATE_TIMEOUT_S = 2700
@@ -1401,7 +1402,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
     speed_id = f"{SPEED_GATE[0]}/{SPEED_GATE[1]}"
     if overlap_speed_gate:
         print(f"Screen speed gate {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(eff_speed_args)} (the checks; returns at once when nothing on screen changed; "
-              "the stopwatch runs after the deploy) ...", flush=True)
+              "nothing is timed: per-release timing was retired) ...", flush=True)
         tiers["slot"].append((*SPEED_GATE, eff_speed_args, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', True, False))
         if _speed_done is not None:
             _speed_done.append(True)
@@ -1627,7 +1628,7 @@ def run_speed_gate(*, skip_reason: str = "", telemetry: dict | None = None,
         return
     eff_args = tuple(speed_args) if speed_args else SPEED_GATE_ARGS
     print(f"Screen speed gate {repo}/{rel} {' '.join(eff_args)} (the checks; returns at once when nothing on screen changed; "
-          "the stopwatch runs after the deploy) ...", flush=True)
+          "nothing is timed: per-release timing was retired) ...", flush=True)
     t_sp = time.monotonic()
     observed_sp: dict[str, float] = {}
     try:
@@ -1981,18 +1982,9 @@ def _resolve_tier_plan(tier_plan: dict | str | None) -> dict | None:
 
 
 def _speed_args_for_tier_plan(plan: dict | None) -> tuple[str, ...]:
-    full_env = (os.environ.get("ISABI_FULL_GATES") or "").strip().lower() in ("1", "true", "yes", "on")
-    tiers_off = (os.environ.get("ISABI_TIERS") or "").strip().lower() in ("off", "0", "false")
-    if (
-        not full_env
-        and not tiers_off
-        and isinstance(plan, dict)
-        and plan.get("mode") == "on"
-        and not plan.get("runAll")
-        and plan.get("speedMode") == "fast-verify"
-        and plan.get("speedTarget")
-    ):
-        return (f"--fast-verify={plan['speedTarget']}",)
+    """Always the checks only (SPEED_GATE_ARGS). Until 2026-12-18 a narrow tier plan with speedMode "fast-verify" ran
+    `--fast-verify=<view>@<scope>`, which also failed a release on a millisecond budget; per-release timing was retired
+    (theo docs/pwa-periodic-performance.md, Wave 1), so a plan an older release_tiers.py wrote gets the checks too."""
     return SPEED_GATE_ARGS
 
 
@@ -2018,7 +2010,7 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
     scoped_reason = (scoped_fast_track or "").strip()
     scoped_set = _parse_scoped_gate_set(scoped_gates) if scoped_reason else None
     eff_skip_speed = skip_speed_gate or (
-        f"scoped fast-track ({scoped_reason}); post-deploy stopwatch + idle full sweep active" if scoped_reason else ""
+        f"scoped fast-track ({scoped_reason}); idle full sweep active" if scoped_reason else ""
     )
 
     telemetry: dict = {"syncTiers": {}, "gateSecs": {}}
@@ -2403,7 +2395,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         type=_speed_skip_reason,
         help="For deterministic diff-scoped releases only: run only the scoped RELEASE_GATES subset + post-sync bundle gates "
-             "and defer the speed check / full sweep post-deploy.",
+             "and defer the speed gate's checks to the full sweep post-deploy.",
     )
     parser.add_argument(
         "--scoped-gate",
@@ -2528,7 +2520,7 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
     speed_step = (
         f"Screen speed gate -> SKIP ({speed_skip})"
         if speed_skip
-        else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(tier_speed_args)} (checks only, the stopwatch runs after the deploy; not skipped by --skip-release-gates)"
+        else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(tier_speed_args)} (checks only, nothing is timed; not skipped by --skip-release-gates)"
     )
 
     print(f"  Shell    : v{ver} (sw.js, index.html, manifest.json ?v= parity OK)")

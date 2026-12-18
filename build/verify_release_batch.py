@@ -500,22 +500,61 @@ def main() -> int:  # noqa: PLR0915
         check(RL.read_remote_lock(B) == ("", {}) and line_ids(B, "waiting") == [eB["id"], eC["id"], eD["id"]] and not RB._local_json(A, RB.BATCH_FILE)
               and a_now.get("state") == "shipped" and a_now.get("shippedVersion") == "19.6.101" and a_now.get("shippedBy") == "session A",
               "done marks the entry shipped with its version and frees the lock; the waiting ones stay in line")
-        check(a_now.get("speedCheck") == {"state": "pending"},
-              "done marks a change shipped with a new shell for the stopwatch that runs after the deploy (speedCheck pending)")
+        check("speedCheck" not in a_now,
+              "done marks no change for a speed check (the post-deploy stopwatch was retired 2026-12-18), new shell or not")
         os.environ[LIVE] = "19.6.100"
         st, msg, _free = RB.poll_once(A, eA["id"], known=eA)
         check(st == "WAITING" and "live serves v19.6.100" in msg, "a waiting session is not told SHIPPED while live serves an older version")
         os.environ[LIVE] = "19.6.101"
-        check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED"
-              and entry(B, eA["id"]).get("speedCheck") == {"state": "pending"},
-              "once live serves it the session is told SHIPPED; its entry stays while the stopwatch still has to time it")
-        quiet(RB._set_fields, A, eA["id"], {"speedCheck": {"state": "running", "by": "Theo"}})
         check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED" and eA["id"] in line_ids(B),
-              "an entry the stopwatch is timing is not cleared under it either")
-        quiet(RB._set_fields, A, eA["id"], {"speedCheck": {"state": "ok", "by": "Theo"}})
-        check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED" and eA["id"] in line_ids(B),
-              "once it is timed the session's next wait still leaves its entry: THEO's Live for that session reads it "
+              "once live serves it the session is told SHIPPED; its entry stays: THEO's Live for that session reads it "
               "until _prune clears it a day after the ship (section 13i)")
+
+        # 5b. Retirement migration: legacy speed marks an older release left in the room (2026-12-18). speed-retire
+        # lists them (dry run by default), marks the waiting ones and a silent walk superseded under a compare-and-swap,
+        # leaves a walk an older host renewed this hour, settled results, the stopwatch's own claims and every other
+        # field alone, never deletes an entry, and a second run finds nothing.
+        legacy = {
+            "pending": {"state": "pending"},
+            "dead": {"state": "running", "by": "OldHost", "sha": "a" * 40, "at": RL._iso(T0 + dt.timedelta(seconds=CLOCK[0]) - dt.timedelta(hours=2))},
+            "live": {"state": "running", "by": "OldHost", "sha": "b" * 40, "at": RL._iso(T0 + dt.timedelta(seconds=CLOCK[0]) - dt.timedelta(minutes=5))},
+            "ok": {"state": "ok", "by": "Theo", "sha": "c" * 40},
+        }
+        quiet(RB._set_fields, A, eA["id"], {"speedCheck": legacy["pending"]})
+        before5b = {e["id"]: dict(e) for e in RB.read_line(B)}
+        dry5b = quiet(RB.speed_retire, A)
+        check(dry5b["dry"] and [r["id"] for r in dry5b["found"]] == [eA["id"]] and not dry5b["superseded"]
+              and entry(B, eA["id"]).get("speedCheck") == {"state": "pending"},
+              "5b speed-retire is a dry run by default: it lists the legacy mark and writes nothing")
+        variants = []
+        for key in ("dead", "live", "ok"):
+            quiet(RB._set_fields, A, eA["id"], {"speedCheck": legacy[key]})
+            res = quiet(RB.speed_retire, A, apply=True)
+            variants.append((key, res, dict(entry(B, eA["id"]).get("speedCheck") or {})))
+        dead_res, dead_sc = variants[0][1], variants[0][2]
+        check(dead_res["superseded"] and dead_sc.get("state") == "superseded" and dead_sc.get("previousState") == "running"
+              and dead_sc.get("by") and "sha" not in dead_sc,
+              "5b a walk silent for two hours is superseded (never timed, no verdict, previous state kept)")
+        live_res, live_sc = variants[1][1], variants[1][2]
+        check(not live_res["superseded"] and live_res["skipped"] and "timing it now" in live_res["skipped"][0]["why"]
+              and live_sc == legacy["live"],
+              "5b a walk an older host renewed this hour is left exactly as it is and listed (run again later)")
+        ok_res, ok_sc = variants[2][1], variants[2][2]
+        check(not ok_res["found"] and not ok_res["superseded"] and ok_sc == legacy["ok"],
+              "5b a settled result is history: never touched")
+        quiet(RB._set_fields, A, eA["id"], {"speedCheck": legacy["pending"]})
+        applied = quiet(RB.speed_retire, A, apply=True)
+        after = entry(B, eA["id"])
+        check([r["id"] for r in applied["superseded"]] == [eA["id"]] and after.get("speedCheck", {}).get("state") == "superseded"
+              and after.get("speedCheck", {}).get("previousState") == "pending",
+              "5b --apply marks a waiting legacy mark superseded")
+        check({k: v for k, v in after.items() if k not in ("speedCheck", "_sha")} == {k: v for k, v in before5b[eA["id"]].items() if k not in ("speedCheck", "_sha")}
+              and set(line_ids(B)) == set(before5b),
+              "5b nothing else changes: every other field of the entry, and every other entry, stays as it was")
+        again = quiet(RB.speed_retire, A, apply=True)
+        check(not again["found"] and not again["superseded"] and not again["skipped"],
+              "5b idempotent: a second --apply finds nothing")
+        quiet(RB._set_fields, A, eA["id"], {"speedCheck": None})
 
         # 6. whose turn
         check(RB.poll_once(B, eB["id"])[0] == "TURN", "the first in line leads the next batch")
@@ -925,8 +964,8 @@ def main() -> int:  # noqa: PLR0915
         check(RB.wait(A, eSO["id"], wait_s=0, poll_s=0, known=eSO, quiet=True)[0] == "SHIPPED"
               and so_now.get("state") == "shipped" and not so_now.get("shippedVersion") and not so_now.get("speedCheck")
               and entry(B, eSO["id"]).get("state") == "shipped",
-              "a change with no shell number owes no speed check, and its session hearing SHIPPED still leaves its entry "
-              "in the line: it is the only record THEO's Live for that session can read")
+              "a change with no shell number carries no speed mark (no change does since 2026-12-18), and its session "
+              "hearing SHIPPED still leaves its entry in the line: it is the only record THEO's Live for that session can read")
 
         # 13g2. status labels a quiet entry whose change is already on main and live; it only reads, never clears
         feature(appC, "wt/sl", {"js/sl.js": "sl\n"})

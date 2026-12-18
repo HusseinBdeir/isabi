@@ -87,6 +87,18 @@ to latency. A small sample, a missing event, a new attempt or a combined batch
 can bias these numbers. Compare equivalent workloads and check the full batch
 log for reruns, queue age and throughput before changing scheduling.
 
+## Owner priority comparison
+
+The separate priority_overlap scenario compares the same workload with an
+isolated priority preflight. It assumes one uninterrupted stage per job and
+enough host slots to test in parallel. Priority reaches live in 2100 seconds.
+The displaced ordinary job finishes its stale stage, then rejoins behind the
+waiting solo job. Median and p95 match speculative testing at 7500 and 12000
+seconds. Discarded work falls from 8400 to 3600 seconds. The displaced job waits 4500 seconds after its 3600 seconds
+of discarded testing. These are model outputs, not observed savings.
+Repeated priority arrivals, shared browser contention and multi-stage
+interruption require separate measurements.
+
 ## Using reservations
 
 Cloudflare runs use shadow telemetry by default. It records observations only.
@@ -94,7 +106,7 @@ The existing production lock, queue rules and ticket checks still decide what
 ships. Set ISABI_RELEASE_RESERVATION to off to disable the new runner hooks.
 Local Git fixtures remain independent of the room.
 
-In enforce mode a preflight claims the shared test slot after its cheap checks.
+In enforce mode an ordinary preflight claims the shared test slot after its cheap checks.
 A 30-second heartbeat renews the 180-second lease. Ready hands off for 120
 seconds. The leader with the production lock can take over before publication.
 A new owner receives a different fence, so a delayed former worker cannot renew.
@@ -110,3 +122,16 @@ commands. Leave enforcement disabled while any such path exists, or while busy
 and idle comparisons lack evidence of an improvement. Before rollback, resolve
 any in-flight publication and allow older claims to drain. Never use the rollback
 switch to bypass the publication journal or resolve uncertain deploy state.
+
+Only an explicit owner priority request or a matching waiting priority mark
+uses the isolated preflight path. Window urgency alone does not qualify.
+Such tests observe the room without claiming the ordinary lease. They still
+need host capacity, current inputs and the full required ticket. Publication
+always requires the existing lock and leader fence in enforce mode. After
+a lease loss with confirmed main movement, an ordinary preflight discards
+its attempt and can rejoin once under a new owner outside the host slot.
+
+Live test counts combine distinct logged successes with the current step's
+new output file. A running check group refreshes its status about every two
+minutes even if its count is unchanged. The UI cannot infer useful forward
+progress from a process heartbeat. No reporting data authorizes a pass.

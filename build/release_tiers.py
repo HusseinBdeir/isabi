@@ -47,17 +47,6 @@ TIER_DISPLAY_NAMES: dict[str, str] = {
 
 ALL_INDUSTRIES: tuple[str, ...] = GM.ALL_INDUSTRIES
 
-# Default company scope for `verify_speed_budget.mjs --fast-verify=<view>@<scope>` when
-# only industry is known. Multi-company scopes ensure group/industry context loads cleanly.
-_INDUSTRY_SPEED_SCOPE: dict[str, str] = {
-    "mfg": "manufacturing-group",
-    "hsp": "industry:Hospitality & Resorts",
-    "trd": "industry:Automotive & Heavy Trading",
-    "re": "industry:Real Estate & Property",
-    "hld": "bdeirholding",
-    "ins": "insurance",
-}
-
 # Visual / layout / i18n / CSS regression browser gates included in Cosmetic (T0) & Propagation (T2).
 # Every entry must exist in `sync_app.RELEASE_GATES | sync_app.POST_SYNC_ONLY_GATES` (`main:boot` runs `verify_boot_saved_scope.mjs`).
 COSMETIC_VISUAL_GATES: frozenset[str] = frozenset({
@@ -413,31 +402,13 @@ def compute_tier_plan(
         if "isabi-app/build/verify_mfg.mjs" in required_extra and "main:desktop" not in main_suites:
             main_suites = ["main:desktop", *main_suites]
 
-    speed_mode = "none"
+    # The speed gate runs its correctness checks only (Part A: cache parity and work counts), like a Shared core
+    # release. Until 2026-12-18 a plan of 1 to 5 views ran `--fast-verify=<view>@<scope>` instead, which also failed a
+    # release on a millisecond budget: per-release timing was retired (theo docs/pwa-periodic-performance.md, Wave 1)
+    # and the THEO Hub's daily PWA Speed scan owns timing. sync_app._speed_args_for_tier_plan maps an older plan's
+    # "fast-verify" to --checks-only as well.
+    speed_mode = "checks-only" if has_shell else "none"
     speed_target = ""
-    if has_shell:
-        if isinstance(views, list) and 1 <= len(views) <= 5:
-            resolved_pairs: list[tuple[str, str]] = []
-            compat = True
-            for v in views:
-                v_ind = _industry_for_view(v)
-                if v_ind != "all":
-                    if isinstance(inds, list) and v_ind not in inds:
-                        compat = False
-                        break
-                    sc_key = _INDUSTRY_SPEED_SCOPE.get(v_ind, "manufacturing-group")
-                elif isinstance(inds, list) and len(inds) == 1:
-                    sc_key = _INDUSTRY_SPEED_SCOPE.get(inds[0], "manufacturing-group")
-                else:
-                    sc_key = "manufacturing-group"
-                resolved_pairs.append((v, sc_key))
-            if compat and resolved_pairs:
-                speed_mode = "fast-verify"
-                speed_target = ",".join(f"{v}@{sc}" for v, sc in resolved_pairs)
-            else:
-                speed_mode = "checks-only"
-        else:
-            speed_mode = "checks-only"
 
     return {
         # A tier the owner has not switched on yet stays in shadow under a partial list (Phase 5, D4).

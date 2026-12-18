@@ -927,8 +927,9 @@ def main() -> int:
     )
     check(p_loc_mfg["mainSuites"] == ["main:desktop", "main:mobile", "main:boot"]
           and "isabi/build/verify_client_portal_edge.mjs" not in p_loc_mfg["selectedGates"]
-          and p_loc_mfg["speedMode"] == "fast-verify" and p_loc_mfg["speedTarget"] == "daily_ops@manufacturing-group",
-          "4b.4 One-industry mfg includes mobile; single-view drops all-view billing/client edge and uses fast-verify")
+          and p_loc_mfg["speedMode"] == "checks-only" and p_loc_mfg["speedTarget"] == "",
+          "4b.4 One-industry mfg includes mobile; single-view drops all-view billing/client edge; the speed gate runs its "
+          "checks only (the timed --fast-verify was retired 2026-12-18)")
 
     p_forbid = RT.compute_tier_plan(
         {"footprint": fp_app(rep("Venue Revenue</div>", "Venue Takings</div>"))},
@@ -998,15 +999,21 @@ def main() -> int:
           and RT.evaluate_shadow_miss(p_cos, failed_gate="isabi/build/verify_live_parity.mjs", retry_passed=False) == (False, None),
           "4b.11 audit_i18n / STATIC_GATES / deploy / verify_live_parity never record false tierMiss")
 
-    # 4b.12: multi-view and sibling single-view --fast-verify targets
+    # 4b.12: a narrow plan (multi-view sibling, single view, no shell) never times anything: per-release timing was
+    # retired 2026-12-18, so the speed gate runs its correctness checks only, and the gate key stays covered.
     p_sib_multi = RT.compute_tier_plan(
         {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_pos", "hsp_revenue"], "units": []},
         manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, has_shell=True, mode="on",
     )
-    check(p_sib_multi["speedMode"] == "fast-verify"
-          and "hsp_pos@industry:Hospitality & Resorts" in p_sib_multi["speedTarget"]
-          and "hsp_revenue@industry:Hospitality & Resorts" in p_sib_multi["speedTarget"],
-          "4b.12 multi-view sibling plan preserves every view in comma-joined --fast-verify")
+    p_no_shell = RT.compute_tier_plan(
+        {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_pos"], "units": []},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, has_shell=False, mode="on",
+    )
+    check(p_sib_multi["speedMode"] == "checks-only" and p_sib_multi["speedTarget"] == ""
+          and "isabi-app/build/verify_speed_budget.mjs" in RT.main_suite_gate_keys(p_sib_multi)
+          and p_no_shell["speedMode"] == "none"
+          and all(p.get("speedMode") != "fast-verify" for p in (p_loc_mfg, p_sib_multi, p_no_shell)),
+          "4b.12 narrow plans run the speed gate's checks only (no timed --fast-verify), and none without a shell")
 
     # 4b.13: forcedFull / force_full=True forces full main suite and keeps full tier even under ISABI_TIERS=on
     try:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import collections
 import hashlib
+import json
 import os
 import re
 import threading
@@ -93,6 +94,26 @@ def _flush() -> None:
     sender = _sender
     if sender is not None:
         sender.join(timeout=0.35)
+
+
+def _written_passes(path: Path, since_ns: int) -> set[bytes]:
+    """Read only a new atomic v1 snapshot from this invocation, bounded like the log."""
+    try:
+        with path.open("rb") as source:
+            if os.fstat(source.fileno()).st_mtime_ns < since_ns:
+                return set()
+            data = source.read(512 * 1024 + 1)
+        if len(data) > 512 * 1024:
+            return set()
+        doc = json.loads(data)
+        if not isinstance(doc, dict) or doc.get("v") != 1 or not isinstance(doc.get("gates"), dict):
+            return set()
+        return {k.encode("ascii") for k, v in doc["gates"].items()
+                if re.fullmatch(r"isabi(?:-app)?/build/[A-Za-z0-9_./-]+", k)
+                and isinstance(v, dict) and isinstance(v.get("at"), str)
+                and type(v.get("secs")) in (float, int) and v["secs"] >= 0}
+    except (OSError, ValueError, RecursionError):
+        return set()
 
 
 class Reservation:
@@ -210,6 +231,10 @@ class Reservation:
                     self._lost = True
                     raise
 
+    @property
+    def lost_preflight(self) -> bool:
+        return self.enforced and self._lost and not self._lock_id and not self._finished
+
     def stage(self, phase: str, stage: str) -> None:
         event = self._event(phase, stage)
         if self.enforced and self._fence:
@@ -217,28 +242,32 @@ class Reservation:
         else:
             self._cas("observe", event)
 
-    def report_checks(self, log: Path, previous: int) -> int:
-        """Show only a count from this step's fresh log. The gate runner still decides what passed."""
+    def report_checks(self, log: Path, previous: int, *, output: str = "", since_ns: int = 0,
+                      alive: bool = False) -> int:
+        """Display only. Never use these counts to accept a ticket or reuse a pass."""
         try:
             with log.open("rb") as source:
-                # Avoid reading an unbounded diagnostic dump in the subprocess poll loop.
-                output = source.read(2 * 1024 * 1024)
+                data = source.read(2 * 1024 * 1024)
             gates = set(re.findall(
                 rb"^(?:OK|KEPT): release gate (isabi(?:-app)?/build/[A-Za-z0-9_./-]+) (?:\(|passed )",
-                output, re.MULTILINE))
-            if len(gates) > previous:
-                event = self._event("TESTING", "Release checks")
-                event["passed"] = len(gates)
+                data, re.MULTILINE))
+            # sync_app prints a parallel group in order, long after individual passes.
+            # Only its current output is evidence. Never read the offered cache as progress.
+            if output and since_ns:
+                gates.update(_written_passes(Path(output), since_ns))
+            count = max(previous, len(gates))
+            if count > previous or alive:
+                event = self._event("TESTING", "Release checks" if count > previous else "Checks still running")
+                if count:
+                    event["passed"] = count
                 if self.enforced:
                     self.check(event)
                 else:
                     self._cas("observe", event)
-                return len(gates)
+            return count
         except Exception:
-            # Never interrupt a running subprocess for progress reporting. A failed
-            # ownership check is latched by check() and enforced at the stage boundary.
-            pass
-        return previous
+            # Loss of ownership is latched by check() and enforced at the stage boundary.
+            return previous
 
     def publish(self) -> None:
         with self._mutex:

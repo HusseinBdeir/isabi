@@ -105,6 +105,52 @@ def replay(jobs, reserved):
     return sorted(releases, key=lambda r: r.live)
 
 
+def priority_overlap(jobs):
+    """One target, at most one early priority test and one non-interruptible stage per job.
+
+    Independent test capacity, serial publication. A displaced job finishes its
+    current stage before rejoining the tail. A priority test that loses the race
+    must itself restart on the published base. No credit for stale results.
+    """
+    if len({j.target for j in jobs}) > 1 or sum(j.priority for j in jobs) > 1:
+        raise ValueError("model one target and at most one priority job")
+    priority = next((j for j in jobs if j.priority), None)
+    if not priority:
+        return replay(jobs, True)
+    queue = [(j.arrival, j) for j in jobs if not j.priority]
+    clock = 0
+    releases = []
+    discarded = {}
+    started = {}
+    while priority or queue:
+        queue.sort(key=lambda pair: (not pair[1].priority, pair[0]))
+        if priority and (not queue or priority.arrival <= max(clock, queue[0][0])):
+            job, priority = priority, None
+            start = max(clock, job.arrival)
+        else:
+            available, job = queue.pop(0)
+            start = max(clock, available)
+        end = start + job.duration
+        started.setdefault(job, start)
+        if priority and priority.arrival < end:
+            # The active publication itself cannot be interrupted.
+            started.setdefault(priority, priority.arrival)
+            urgent_done = priority.arrival + priority.duration
+            if urgent_done <= end:
+                queue.append((max(end, urgent_done + PUBLISH), job))
+                discarded[job] = job.duration
+                job, priority, end = priority, None, urgent_done
+            else:
+                # Priority finishes on an obsolete base, then rebuilds before the next ordinary job.
+                discarded[priority] = priority.duration
+                queue.append((max(end + PUBLISH, urgent_done), priority))
+                priority = None
+        clock = end + PUBLISH
+        age = end - job.arrival - job.duration - discarded.get(job, 0)
+        releases.append(Release(job, started[job], end, clock, discarded.get(job, 0), age))
+    return releases
+
+
 def metrics(releases):
     elapsed = sorted(r.live - r.job.arrival for r in releases)
     return dict(median=median(elapsed), p95=elapsed[ceil(.95 * len(elapsed)) - 1],
@@ -189,3 +235,5 @@ if __name__ == "__main__":
         for reserved in (False, True):
             results = replay(jobs, reserved)
             print("Synthetic", label, "reserved", reserved, [r.job.name for r in results], metrics(results))
+        results = priority_overlap(jobs)
+        print("Synthetic", label, "priority overlap", [r.job.name for r in results], metrics(results))
