@@ -316,6 +316,13 @@
       "costSecs": 4.91,
       "supportsFilter": false
     },
+    "isabi/build/verify_employee_device_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 6.3,
+      "supportsFilter": false
+    },
     "isabi/build/verify_totp_edge.mjs": {
       "covers": "all",
       "views": "all",
