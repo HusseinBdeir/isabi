@@ -404,9 +404,15 @@ let u20Grant = null;
   const payloads = pushes.map(p => decryptPush(p.body, owners.u1.phones.find(ph => ph.endpoint === p.url).ua));
   const p0 = payloads[0] || {};
   check('approver phones are notified (both paired phones)', s.json.notified === true && pushes.length === 2);
-  check('push carries an opaque reference only (no employee, company, request id or reference)',
-    p0.type === 'bhf_emp_device_v1' && /^edn_[a-f0-9]{24}$/.test(p0.ref) && p0.accountEmail === 'owner@isabi.test' &&
-    !JSON.stringify(payloads).match(/amal|Amal|wtc|WTC|edr_|Tablet|Chrome/) && !JSON.stringify(payloads).includes(r.ref) && !JSON.stringify(payloads).includes(r.id), p0);
+  check('employee push holds exactly type, opaque ref and expiry',
+    payloads.length === 2 && payloads.every(p => Object.keys(p).sort().join(',') === 'expiresAt,ref,type' &&
+      p.type === 'bhf_emp_device_v1' && /^edn_[a-f0-9]{24}$/.test(p.ref) && p.ref === p0.ref && p.expiresAt === r.expiresAt), payloads);
+  const pushText = JSON.stringify(payloads);
+  const leaked = seats.filter(st => pushText.includes(`"${st.id}"`) || pushText.toLowerCase().includes(st.email) || pushText.includes(st.name));
+  check('employee push carries no account identifier (no email, seat id or name of the approver or any seat)',
+    leaked.length === 0 && !pushText.includes('@') && !/accountEmail|userId|email/i.test(pushText), leaked.map(st => st.id));
+  check('employee push carries no employee, company, request id, reference or device label',
+    !pushText.match(/amal|Amal|wtc|WTC|edr_|Tablet|Chrome/) && !pushText.includes(r.ref) && !pushText.includes(r.id), p0);
   const replay = await edev(T1, { action: 'start', ticket: l.json.ticket });
   check('ticket is single use', replay.status === 401 && replay.json.code === 'ticket_invalid');
   const early = await edev(T1, { action: 'complete' });
@@ -457,6 +463,20 @@ let u20Grant = null;
     audit.every(a => a.user_id === 'u20' && a.company_key === 'wtc' && a.approver_user_id === 'u1' && a.request_ref === r.ref), events);
   check('audit holds no ticket, key, match number or code', !JSON.stringify(audit).includes(l.json.ticket) && !JSON.stringify(audit).includes(rawKey) &&
     !audit.some(a => a.detail.includes(r.matchNumber)));
+}
+
+// =========================================================================================================
+section('C1. Personal sign-in pushes are unchanged');
+{
+  const trusted = newBrowser();
+  trusted.jar.set('isabi_browser_trust', encodeURIComponent(await signBrowserTrustToken(env)));
+  const before = pushLog.length;
+  const start = await api('auth/totp', { browser: trusted, body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' } });
+  const personal = pushLog.slice(before).map(p => decryptPush(p.body, owners.u1.phones.find(ph => ph.endpoint === p.url).ua));
+  check('the Owner personal sign-in push still names its account for the Authenticator',
+    start.status === 200 && personal.length === 2 && personal.every(p => p.type === 'bhf_auth_challenge' && p.accountEmail === 'owner@isabi.test' &&
+      p.challengeId === start.json.challengeId), personal.map(p => Object.keys(p)));
+  await api('auth/totp', { browser: trusted, body: { action: 'push_cancel', challengeId: start.json.challengeId, claimSecret: start.json.claimSecret } });
 }
 
 // =========================================================================================================

@@ -122,14 +122,13 @@ Answers:
 * `emp_rename`: `{ grantId, label, nickname }` (nickname cleaned, 40 chars; the label stays).
 * `emp_remove preview`: `{ preview: { account, company, device, scope, sessions, pendingRequests } }`. `device`: revokes the grant, cancels its open requests and ends its sessions; other people on the browser keep theirs. `session`: ends one session (`sid` from `emp_devices`).
 
-Push sent to every paired phone of the approver when a request starts (opaque, nothing for the lock screen):
+Push sent to every paired phone of the approver when a request starts. The encrypted payload holds exactly these three fields and no account identifier (no approver or employee email, seat id or name, no company, request id, reference or device label):
 
 ```json
-{ "type": "bhf_emp_device_v1", "backend": "isabi", "app": "isabi", "appLabel": "ISABI Systems",
-  "accountEmail": "<approver email>", "ref": "edn_<24 hex>", "sentAt": 0, "expiresAt": 0 }
+{ "type": "bhf_emp_device_v1", "ref": "edn_<24 hex>", "expiresAt": 0 }
 ```
 
-On tap, unlock, then call `emp_pending` and match `notifyRef`. If no push arrives the Owner opens Requests (same call).
+The lock screen shows a generic employee device request until `expiresAt`. The push names no account, so after unlocking the Authenticator calls `emp_pending` for each paired iSabi Owner account it holds and opens the request whose `notifyRef` equals `ref`. If no push arrives the Owner opens Requests (same call). Personal sign-in pushes (`bhf_auth_challenge`, `bhf_auth_test`) are unchanged and still carry `accountEmail`.
 
 ## 6. Owner web API (signed-in Owner session)
 

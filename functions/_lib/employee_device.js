@@ -664,14 +664,12 @@ async function notifyApprover(env, req, approver) {
     if (!rl.allowed) return false;
     const vapid = await loadAuthPushVapid(env.DB);
     if (!vapid) return false;
+    // Exactly what the lock screen needs: no account, employee, company or request identifier. The phone
+    // finds the request by `ref` through a signed emp_pending call after unlocking. Personal sign-in pushes
+    // (totp.js) are unchanged.
     const payload = {
       type: 'bhf_emp_device_v1',
-      backend: 'isabi',
-      app: 'isabi',
-      appLabel: 'ISABI Systems',
-      accountEmail: String(approver.row.email || approver.row.id).toLowerCase(),
       ref: req.notify_ref,
-      sentAt: Date.now(),
       expiresAt: Number(req.expires_at_ms)
     };
     let delivered = 0;
