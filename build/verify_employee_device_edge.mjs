@@ -268,11 +268,11 @@ const seats = [
   { id: 'u31', name: 'Lina Not Pilot', email: 'lina@isabi.test', role: 'Entry', cos: 'Blanca', pin: '7410' },
   { id: 'u32', name: 'Maya Limits', email: 'maya@isabi.test', role: 'Entry', cos: 'WTC', pin: '9517' },
   { id: 'u33', name: 'Nour Paused', email: 'nour@isabi.test', role: 'Entry', cos: 'Palms', pin: '3579' },
-  { id: 'u34', name: 'Omar Custom', email: 'omar@isabi.test', role: 'Custom', cos: 'WTC', pin: '4682' },
+  { id: 'u34', name: 'Fixture Custom', email: 'fixture34@isabi.test', role: 'Custom', cos: 'WTC', pin: '4682' },
   { id: 'u35', name: 'Pia Earlier', email: 'pia@isabi.test', role: 'Entry', cos: 'WTC', pin: '5791' },
   { id: 'u36', name: 'Qais Switch', email: 'qais@isabi.test', role: 'Entry', cos: 'WTC', pin: '6802' },
   { id: 'u37', name: 'Rana Lost', email: 'rana@isabi.test', role: 'Entry', cos: 'WTC', pin: '7913' },
-  { id: 'u38', name: 'Sami Denied', email: 'sami@isabi.test', role: 'Entry', cos: 'WTC', pin: '8024' }
+  { id: 'u38', name: 'Fixture Denied', email: 'fixture38@isabi.test', role: 'Entry', cos: 'WTC', pin: '8024' }
 ];
 const faceVec = i => { const v = new Array(128).fill(0.01); v[i] = 0.85; return v; };
 const tokens = {};
@@ -1021,7 +1021,7 @@ section('R. Completion user shape and account switch');
   await approveByPhone('u1', r);
   const done = await edev(T, { action: 'complete' });
   const rec = await edev(T, { action: 'complete' });
-  const personal = await api('auth/login', { browser: T, body: { email: 'omar@isabi.test', pin: '4682', method: 'PIN' } });
+  const personal = await api('auth/login', { browser: T, body: { email: 'fixture34@isabi.test', pin: '4682', method: 'PIN' } });
   const pinHash = d1.db.prepare("SELECT pin_code FROM users WHERE id = 'u34'").get().pin_code;
   const clean = res => {
     const u = res.json.user || {};
