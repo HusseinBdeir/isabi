@@ -428,6 +428,7 @@ _KNOWN_ROUTE_LIB_MODS = frozenset({
     "../../_lib/approval_push.js",
     "../../_lib/webauthn.js",
     "../../_lib/totp.js",
+    "../../_lib/employee_device.js",
     "../../_lib/statutory_seals.js",
     "../../_lib/client_portal.js",
     "../../_lib/owner_billing.js",
@@ -1320,6 +1321,8 @@ def _classify_route_api_symbols(
 
     if oth_b != oth_h:
         return "full", (), "functions/app/api/[[route]].js top-level statements changed", ()
+    if imp_b.get("../../_lib/employee_device.js") != imp_h.get("../../_lib/employee_device.js"):
+        return "full", (), "employee device authorization import changed", ()
     for mod, names in imp_b.items():
         if mod not in imp_h or not set(names).issubset(set(imp_h[mod])):
             return "full", (), f"functions/app/api/[[route]].js removed/changed import from {mod}", ()
@@ -1575,6 +1578,8 @@ def _classify_js_decl_module(
 
     if oth_b != oth_h:
         return "full", (), f"{label} top-level init/other statements changed", ()
+    if imp_b.get("./employee_device.js") != imp_h.get("./employee_device.js"):
+        return "full", (), f"{label} employee device authorization import changed", ()
     for mod, names in imp_b.items():
         if mod not in imp_h or not set(names).issubset(set(imp_h[mod])):
             return "full", (), f"{label} removed/changed import from {mod}", ()
@@ -1657,6 +1662,7 @@ def _classify_d1_store_symbols(
             "./approval_push.js",
             "./webauthn.js",
             "./totp.js",
+            "./employee_device.js",
             "./gemini.js",
             "./web_push.js",
             "./save_log.js",
