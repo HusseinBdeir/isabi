@@ -1130,7 +1130,7 @@ section('S. Recovery closes for good after a later sign-in on the same browser')
   const umaAgain = await edev(TA, { action: 'complete', id: ra.id });
   check('immediate same-request recovery still works', umaA.status === 200 && umaAgain.status === 200 && umaAgain.json.recovered === true &&
     umaAgain.json.session_id === umaA.json.session_id && closedAt(ra.id) === 0);
-  // Fixture40 also completes on another browser: it must not be affected by what happens on TA.
+  // Uma also completes on another browser: it must not be affected by what happens on TA.
   const rb = await requestOn(TB, 'u40');
   await approveByPhone('u1', rb);
   const umaB = await edev(TB, { action: 'complete' });
@@ -1142,7 +1142,7 @@ section('S. Recovery closes for good after a later sign-in on the same browser')
   const vera = await edev(TA, { action: 'complete' });
   check('second completion works with the first session cookie missing (nothing to replace)',
     vera.status === 200 && vera.json.user.id === 'u41' && sessionRow(umaA.json.session_id));
-  const replayFixture40 = await edev(TA, { action: 'complete', id: ra.id });
+  const replayUma = await edev(TA, { action: 'complete', id: ra.id });
   check('replaying the first request id after the switch returns no session', noSession(replayUma) && closedAt(ra.id) > 0 &&
     (await me(TA)).user.id === 'u41', replayUma.json);
   const veraAgain = await edev(TA, { action: 'complete', id: rv.id });
