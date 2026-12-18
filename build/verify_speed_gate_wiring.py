@@ -14,6 +14,8 @@ This gate keeps that wiring in place. Nothing is run: subprocess is replaced by 
   5. sync_command_app runs it after the RELEASE_GATES and before any file is copied
   9. the split (owner 2026-12-01): a release runs the gate's checks only (--checks-only, no stopwatch under the
      release lock); the other gates get no extra argument; the isabi-app gate beside this tree knows the flag
+  9b. per-release timing retired (2026-12-18): a tier plan, even one an older release_tiers.py wrote with the timed
+     --fast-verify, still runs --checks-only, and the sync says nothing is timed
 
 Usage: python build/verify_speed_gate_wiring.py
 """
@@ -682,7 +684,24 @@ with tempfile.TemporaryDirectory() as td9:
         others9 = [c for c in calls if c not in sp9]
         check(len(others9) > 10 and all(len(c["cmd"]) == 2 for c in others9), "9 every other release gate runs with no extra argument",
               repr(sorted({len(c["cmd"]) for c in others9})))
-        check("--checks-only" in out9.getvalue() and "after the deploy" in out9.getvalue(), "9 the sync says the stopwatch runs after the deploy", out9.getvalue().strip()[-200:])
+        check("--checks-only" in out9.getvalue() and "nothing is timed" in out9.getvalue() and "stopwatch" not in out9.getvalue(),
+              "9b the sync says nothing is timed (no post-deploy stopwatch since 2026-12-18)", out9.getvalue().strip()[-200:])
+        # 9b. A narrow tier plan (one written by an older release_tiers.py too) never brings back the timed --fast-verify.
+        fv_plan = {"mode": "on", "runAll": False, "speedMode": "fast-verify", "speedTarget": "daily_ops@manufacturing-group"}
+        saved_env9 = {k: os.environ.pop(k, None) for k in ("ISABI_FULL_GATES", "ISABI_TIERS")}
+        try:
+            check(sa._speed_args_for_tier_plan(fv_plan) == ("--checks-only",) and sa._speed_args_for_tier_plan(None) == ("--checks-only",),
+                  "9b a tier plan with speedMode fast-verify still runs --checks-only", repr(sa._speed_args_for_tier_plan(fv_plan)))
+        finally:
+            for k, v in saved_env9.items():
+                if v is not None:
+                    os.environ[k] = v
+        calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            sa.run_speed_gate(skip_reason="", speed_args=sa._speed_args_for_tier_plan(fv_plan))
+        fv_cmd = speed_calls()[0]["cmd"] if speed_calls() else []
+        check(fv_cmd[-1:] == ["--checks-only"] and not any(a.startswith("--fast-verify") for a in fv_cmd),
+              "9b the sync runs no --fast-verify for such a plan", repr(fv_cmd[-3:]))
     finally:
         sa.subprocess.run = orig_9["run"]
         sa._node_runtime = orig_9["node"]

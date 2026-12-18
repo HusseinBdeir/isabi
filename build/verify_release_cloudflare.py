@@ -499,8 +499,8 @@ def main() -> int:
         check(st_b == "SHIPPED", "waiting session B sees SHIPPED on DO")
         check("GET /release/state" in coord.calls, "poll_once uses atomic GET /release/state endpoint")
         kept_b = next((e for e in RB.read_line(sa) if e["id"] == e2["id"]), {})
-        check(kept_b.get("state") == "shipped" and kept_b.get("speedCheck") == {"state": "pending"},
-              "B's shipped entry stays in the DO while the stopwatch that runs after the deploy still has to time it")
+        check(kept_b.get("state") == "shipped" and "speedCheck" not in kept_b,
+              "B's shipped entry stays in the DO, with no speed check mark (the post-deploy stopwatch was retired 2026-12-18)")
         quiet(RB.leave, sa, e1["id"])
         quiet(RB.leave, sb, e2["id"])
         check(len(RB.read_line(sa)) == 0 and RL.read_remote_lock(sa) == ("", {}),

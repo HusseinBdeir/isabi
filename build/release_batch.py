@@ -5802,10 +5802,11 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
         cwd, app, batch, log_entries, shell=shell, site_tip=site_tip, app_tip=app_tip, quiet=quiet,
     )
     ids = [e["id"] for e in batch["entries"]]
-    # The stopwatch half of the speed gate runs after the deploy (owner 2026-12-01; sync_app.SPEED_GATE_ARGS): a change
-    # that shipped with a new shell is marked for it. The THEO host service times the live build once the line is
-    # idle and writes the outcome into this field (running, ok, slow); the sidebars show it beside "Live".
-    speed_check = {"state": "pending"} if shell else None
+    # No change is marked for a speed check any more: the post-deploy stopwatch (owner 2026-12-01) was retired on
+    # 2026-12-18 (theo docs/pwa-periodic-performance.md, Wave 1) and releases trigger no timing; the THEO Hub's daily
+    # PWA Speed scan owns it. None removes the field, as it always did for a change with no shell; a legacy mark an
+    # older release left is cleared by `speed-retire --apply`.
+    speed_check = None
     scope_obj = batch.get("scope") if isinstance(batch.get("scope"), dict) else {}
     scope_tier = str(scope_obj.get("tier") or "full")
     scope_forced_full = bool(scope_obj.get("forcedFull"))
@@ -14004,12 +14005,12 @@ def _print_status(st: dict) -> None:
             else:
                 scope_tag = ""
             if e.get("stopwatchClaim"):
-                # Not a change: the THEO host service's own claim on a commit it times after a deploy (see done).
+                # Not a change: an older THEO host's own claim on a commit it timed after a deploy (retired 2026-12-18).
                 where = (f"SPEED CHECK of the live build{(' v' + ver) if ver else ''}: {speed.get('state') or '?'} "
-                         "(the stopwatch that runs after a deploy; clears itself after a day)")
-            elif speed.get("state") in ("pending", "running"):
-                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; the speed "
-                         "check that runs after the deploy has still to time it")
+                         "(the retired post-deploy stopwatch; clears itself after a day)")
+            elif speed.get("state") in SPEED_LEGACY_WAITING:
+                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; it still "
+                         "carries a legacy speed check mark (retired; `speed-retire --apply` clears it)")
             else:
                 where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; kept a day "
                          "after the ship (its session's Live)")
@@ -14104,6 +14105,61 @@ def _add_scoped_first_args(p: argparse.ArgumentParser, *, drive_default: bool = 
                      help=f"flush independent scoped-ticketed changes in 1..3 change micro-lanes ahead of full entries{sfx}")
     grp.add_argument("--no-scoped-first", dest="scoped_first", action="store_false",
                      help="disable scoped-first micro-lanes and use strict FIFO ordering")
+
+
+# ---- Retirement of the post-deploy speed stopwatch (2026-12-18, theo docs/pwa-periodic-performance.md, Wave 1) -------
+# `done` no longer marks a shipped change for the stopwatch, and the THEO Hub no longer runs it. A shipped change an
+# older release marked, and that the stopwatch never timed, still carries `speedCheck: pending` (or a `running` mark of
+# a walk that went silent): a THEO service from before the retirement would still time it and push its result. The
+# scoped migration below marks those `superseded` (never timed, no verdict, previous state kept): no host from before
+# the retirement acts on that state, and no host since shows it. Settled results (ok, slow, unmeasured) and the
+# stopwatch's own claims (stopwatchClaim) are history and are never touched. Idempotent: a second run finds nothing.
+SPEED_LEGACY_WAITING = ("pending", "running")
+SPEED_RETIRED_STATE = "superseded"
+# A `running` mark renewed this recently belongs to a walk an older host has in hand (it renews every 20 minutes).
+SPEED_RUNNING_FRESH_S = 60 * 60
+
+
+def _speed_mark_retirable(entry: dict, now: dt.datetime) -> str:
+    """'' when the entry's legacy speed mark may be superseded now, else why not."""
+    if entry.get("state") != "shipped" or entry.get("stopwatchClaim"):
+        return "not a shipped change"
+    sc = entry.get("speedCheck") if isinstance(entry.get("speedCheck"), dict) else {}
+    st = str(sc.get("state") or "")
+    if st not in SPEED_LEGACY_WAITING:
+        return "no legacy mark waiting"
+    if st == "running":
+        at = RL._parse_iso(str(sc.get("at") or ""))
+        if at is not None and now - at < dt.timedelta(seconds=SPEED_RUNNING_FRESH_S):
+            return "an older THEO host is timing it now; run speed-retire again after it ends"
+    return ""
+
+
+def speed_retire(cwd: Path, *, apply: bool = False) -> dict:
+    """Mark the legacy speed check marks of shipped changes superseded (dry run unless `apply`). Each write is a
+    compare-and-swap on the entry as it is then (_set_fields), so a mark another host renewed or settled meanwhile is
+    left alone and listed."""
+    now = RL._now()
+    found: list[dict] = []
+    skipped: list[dict] = []
+    for e in read_line(cwd):
+        sc = e.get("speedCheck") if isinstance(e.get("speedCheck"), dict) else {}
+        if e.get("state") != "shipped" or e.get("stopwatchClaim") or str(sc.get("state") or "") not in SPEED_LEGACY_WAITING:
+            continue
+        row = {"id": e["id"], "state": str(sc.get("state")), "version": str(e.get("shippedVersion") or "")}
+        why = _speed_mark_retirable(e, now)
+        (skipped.append({**row, "why": why}) if why else found.append(row))
+    superseded: list[dict] = []
+    if apply:
+        host = socket.gethostname()
+        for row in found:
+            mark = {"state": SPEED_RETIRED_STATE, "previousState": row["state"], "at": RL._iso(RL._now()), "by": host}
+            res = _set_fields(cwd, row["id"], {"speedCheck": mark}, only_if=lambda x: not _speed_mark_retirable(x, RL._now()))
+            if res is not None:
+                superseded.append(row)
+            else:
+                skipped.append({**row, "why": "renewed, settled or gone meanwhile: left as it is"})
+    return {"ok": True, "dry": not apply, "found": found, "superseded": superseded, "skipped": skipped}
 
 
 def _add_change_arg(p: argparse.ArgumentParser) -> None:
@@ -14255,6 +14311,10 @@ def main(argv: list[str] | None = None) -> int:
                                              "through the THEO host service (nothing fails, freezes or is staged)")
     sdr.add_argument("--wait", type=int, default=180, help="seconds to wait for the service's receipt (0: do not wait)")
     sdr.add_argument("--version", default="", help="shell version the notice names (default: the live one)")
+    srt = sub.add_parser("speed-retire", help="mark the legacy post-deploy speed check marks of shipped changes superseded, "
+                                              "never timed (the stopwatch was retired 2026-12-18); dry run unless --apply")
+    srt.add_argument("--apply", action="store_true", help="write the marks (default: list them only)")
+    srt.add_argument("--json", action="store_true", help="print the result as JSON")
     args = ap.parse_args(argv)
     if getattr(args, "in_main_checkout", False):
         os.environ[LEAD_IN_MAIN_CHECKOUT_ENV] = "1"   # read by take (and by lead and drive through it)
@@ -14417,6 +14477,23 @@ def main(argv: list[str] | None = None) -> int:
             state, msg = sweep_drill(wait_s=args.wait, version=args.version)
             print(f"RESULT: {state}: {msg}")
             return {"SENT": 0, "QUEUED": 0, "WAITING": 4}.get(state, 3)
+        elif args.cmd == "speed-retire":
+            info = speed_retire(cwd, apply=args.apply)
+            if args.json:
+                print(json.dumps(info, indent=2))
+            else:
+                for r in info["found"]:
+                    done = any(s["id"] == r["id"] for s in info["superseded"])
+                    print(f"  {'SUPERSEDED' if done else ('WOULD MARK' if info['dry'] else 'LEFT')} {r['id']} "
+                          f"({r['state']}{', v' + r['version'] if r['version'] else ''})")
+                for s in info["skipped"]:
+                    print(f"  SKIPPED {s['id']} ({s['state']}): {s['why']}")
+            held = [s for s in info["skipped"] if "timing it now" in s["why"]]
+            n = len(info["found"]) if info["dry"] else len(info["superseded"])
+            print(f"RESULT: {'DRY' if info['dry'] else 'DONE'}: {n} legacy speed check mark(s) "
+                  f"{'would be' if info['dry'] else ''} superseded{f', {len(held)} held by an older host (run again later)' if held else ''}"
+                  f"{' (add --apply to write)' if info['dry'] else ''}".replace("  ", " "))
+            return 3 if held else 0
         else:
             leave(cwd, args.id, force=args.force)
     except RL.LockError as exc:
