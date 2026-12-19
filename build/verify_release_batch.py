@@ -625,7 +625,333 @@ def _check_refresh_ownership():
             check(False, "lost batch ownership stops assembly")
 
 
+_REAL_JOIN = RB.join   # the fixture queue stubs join; the request cases below run the real one
+
+
+@contextlib.contextmanager
+def _request_line():
+    """ship --preflight-first on the fixture queue: the real join, an empty line, a remote whose branch a case can move,
+    a preflight that writes the ticket of what the branch holds when it runs, and receipts under the temp folder."""
+    with _refresh_line() as q, contextlib.ExitStack() as stack:
+        q.rows.clear()
+        q.head, q.reads, q.move_on, q.on_main, q.lose = {"wt/a": "a" * 40}, 0, 0, False, ""
+        queue_cas = q.cas
+
+        def cas(method, path, body):
+            eid = body["entryId"]
+            if body["expectedVersion"] != "" and body["entry"] is not None:
+                return queue_cas(method, path, body)
+            if body["entry"] is None:   # a delete (join replacing an entry, leave)
+                gone = eid in q.rows and q.rows[eid]["_sha"] == body["expectedVersion"]
+                if gone:
+                    del q.rows[eid]
+                return {"swapped": gone}
+            lose, q.lose = q.lose, ""
+            if lose == "request":   # the request never reached the line
+                raise RL.LockError("Connection was reset (fixture: request lost)")
+            if eid in q.rows:
+                return {"swapped": False}
+            q.rows[eid] = dict(deepcopy(body["entry"]), _sha="1", _ref=eid)
+            if lose == "answer":    # written, and the answer never came back
+                raise RL.LockError("Connection was reset (fixture: answer lost)")
+            return {"swapped": True, "version": "1"}
+
+        def remote(repo, branch, label):
+            q.reads += 1
+            if q.move_on and q.reads >= q.move_on:
+                q.head[branch] = "b" * 40
+            return q.head[branch]
+
+        def passed(*a, state="PASSED", **kw):
+            q.at(60)
+            q.write_ticket({"app": {"branch": "wt/a", "sha": q.head["wt/a"]}})
+            return state, "fixture"
+
+        q.passed = passed
+        q.pf = Mock(side_effect=passed)
+        stack.enter_context(patch.dict(os.environ, {RB.SHIP_REQUEST_DIR_ENV: str(q.root / "requests")}))
+        stack.enter_context(patch.object(RL, "_cf_request", cas))
+        stack.enter_context(patch.multiple(
+            RB, join=_REAL_JOIN, preflight=q.pf, _tools_lane_by_name=Mock(return_value=False), _remote_branch=remote, _check_change_kind=Mock(), _own_session=lambda: None,
+            _entry_change=lambda *a, **kw: {"kind": "fix", "from": "commits", "commit": "", "unknown": []},
+            _parts_on_main=lambda cwd, e, **kw: q.on_main, wait=Mock(return_value=("WAITING", "in line"))))
+
+        def req(**kw):
+            args = dict(holder="a", summary="fixture", app_branch="wt/a", wait_s=0, quiet=True, preflight_first=True)
+            args.update(kw)
+            try:
+                return RB.ship(q.site, **args)[0]
+            except RL.LockError as exc:
+                q.why = str(exc)
+                return "REFUSED" if isinstance(exc, RB.BatchError) else "LOST"
+
+        q.req = req
+        q.token = lambda: RB._LAST_SHIP_REQUEST[0]
+        q.receipt = lambda token=None: RB._read_json_file(q.root / "requests" / (token or q.token()) / RB.SHIP_REQUEST_RECEIPT)
+        q.only = lambda: next(iter(q.rows.values())) if len(q.rows) == 1 else {}
+        yield q
+
+
+def _check_request_authorized():
+    with _request_line() as q:
+        state = q.req()
+        row, token, rc = q.only(), q.token(), q.receipt()
+        stamps = [rc.get(k, "") for k in ("requestedAt", "preflightStartAt", "preflightEndAt", "joinPlannedAt", "joinedAt")]
+        log = [RB.json.loads(ln) for ln in (q.root / "batch.log").read_text(encoding="utf-8").splitlines()]
+        check(state == "WAITING" and row.get("app") == {"branch": "wt/a", "sha": "a" * 40} and row.get("state") == "waiting"
+              and (row.get("request") or {}).get("token") == token and RB._ticket_full(row.get("ticket"))
+              and q.pf.call_count == 1 and q.pf.call_args.kwargs["full"] is True and q.pf.call_args.kwargs["tools_lane"] is False,
+              f"preflight-first: one full preflight, then one entry for the authorized commits ({state}, {len(q.rows)} rows)")
+        check(rc.get("parts") == {"app": {"branch": "wt/a", "sha": "a" * 40}} and rc.get("stage") == "JOINED"
+              and rc.get("entryId") == row.get("id") and row["id"].endswith("-" + RB.hashlib.sha256(token.encode()).hexdigest()[:12])
+              and not (q.root / "requests" / token / RB.PREFLIGHT_CLAIM).exists(),
+              "the receipt binds the request to exact commits and its own entry id; its claim is given back")
+        check(all(stamps) and stamps == sorted(stamps) and stamps[0] == q.ship_at and stamps[2] > stamps[1]
+              and row["id"].startswith(RL._parse_iso(stamps[3]).strftime("%Y%m%dT%H%M%SZ"))
+              and any(r.get("event") == "preflight_first" and r.get("requestedAt") == stamps[0] and r.get("joinedAt") == stamps[4]
+                      and r.get("runner") == RB.RUNNER_HASH for r in log),
+              "request timing: asked, preflight start and end, join planned and joined, in order (UTC); the place in line "
+              "is the join's, not the request's")
+        # The same request again, and a new one for the same commits: nothing is checked or joined a second time.
+        before = deepcopy(q.rows)
+        again, fresh = q.req(request=token), q.req()
+        check(again == "WAITING" and fresh == "WAITING" and q.pf.call_count == 1 and q.rows == before
+              and q.receipt().get("adopted") is True and q.receipt().get("entryId") == row["id"],
+              "a retry of the request, and a second request for the same commits, wait for the entry that is there")
+
+    with _request_line() as q:   # plain commands are as before: ship never preflights, preflight never joins
+        q.passed()
+        state = q.req(preflight_first=False)
+        check(state == "WAITING" and not q.pf.called and "request" not in q.only() and not (q.root / "requests").exists(),
+              "without the flag ship only joins what has its ticket: no preflight, no request")
+    with _request_line() as q, patch.object(RL, "ensure_push_guard"), patch.object(RB, "_create_entry") as created:
+        q.pf.side_effect = None
+        q.pf.return_value = ("PASSED", "fixture")
+        code = quiet(RB.main, ["preflight", "--holder", "a", "--app-branch", "wt/a"])
+        check(code == 0 and q.pf.call_count == 1 and not created.called and not q.rows and not (q.root / "requests").exists(),
+              "standalone preflight stays check-only: it passes and nothing joins the line")
+        check(exits(RB.main, ["preflight", "--holder", "a", "--app-branch", "wt/a", "--preflight-first"]) == 2
+              and exits(RB.main, ["join", "--summary", "x", "--app-branch", "wt/a", "--preflight-first"]) == 2
+              and exits(RB.main, ["join", "--summary", "x", "--app-branch", "wt/a", "--request", "t"]) == 2,
+              "only ship takes --preflight-first and --request")
+    with _request_line() as q:
+        said = [q.req(force=True), q.req(no_ticket="owner said"), q.req(preflight_first=False, request="20261218T191500Z-" + "c" * 12)]
+        check(said == ["REFUSED"] * 3 and not q.pf.called and not q.rows and not (q.root / "requests").exists(),
+              "no shortcut: --force and --no-ticket are refused with the flag, --request without it")
+
+
+def _check_request_branch_moves():
+    for label, move_on in (("before its checks end", 2), ("inside the join", 3)):
+        with _request_line() as q:
+            if move_on == 2:   # the other commits even have a valid full ticket of their own
+                q.write_ticket({"app": {"branch": "wt/a", "sha": "b" * 40}})
+            q.move_on = move_on
+            state, token = q.req(), q.token()
+            rc = q.receipt()
+            check(state == "REFUSED" and "nothing was joined" in q.why and not q.rows and q.pf.call_count == 1 and q.reads == move_on
+                  and "entryId" not in rc and rc.get("parts", {}).get("app", {}).get("sha") == "a" * 40,
+                  f"a branch that moves {label} is refused, whatever ticket the new commits have (read {q.reads} times)")
+            check(q.req(request=token) == "REFUSED" and not q.rows and q.pf.call_count == 1 and q.receipt().get("stage") == "ENDED",
+                  f"...and the request is over: a replay of its token ({label}) does nothing")
+    with _request_line() as q:   # all of what was authorized, and nothing else
+        a, s = {"branch": "wt/a", "sha": "a" * 40}, {"branch": "wt/s", "sha": "c" * 40}
+        q.passed()
+        outs = []
+        for want in ({"app": a, "site": s}, {"site": s}, {"app": dict(a, branch="wt/other")}):
+            try:
+                _REAL_JOIN(q.site, holder="a", summary="fixture", app_branch="wt/a", quiet=True,
+                           _intent={"token": "t", "requestedAt": q.ship_at, "entryId": "20261218T191500Z-" + "d" * 12, "parts": want})
+                outs.append("joined")
+            except RB.BatchError as exc:
+                outs.append(str(exc)[:18])
+        check(outs == ["nothing was joined"] * 3 and not q.rows
+              and RB._intent_parts_moved({"app": a}, {"app": a}) == "" and RB._intent_parts_moved({"app": a}, {}) != "",
+              "the join itself refuses a subset, an extra branch or another branch name of what was authorized")
+
+
+def _check_request_failures():
+    for outcome in ("FAILED", "CLASH"):
+        with _request_line() as q:
+            q.pf.side_effect = lambda *a, **kw: (outcome, "fixture")
+            state, token = q.req(), q.token()
+            check(state == outcome and not q.rows and q.req(request=token) == outcome and q.pf.call_count == 1
+                  and q.receipt().get("ended", {}).get("state") == outcome,
+                  f"a preflight that ends {outcome} joins nothing, and its request is not run again")
+            q.pf.side_effect = q.passed
+            check(q.req() == "WAITING" and len(q.rows) == 1 and q.token() != token, f"...a new request after {outcome} is a new check")
+    with _request_line() as q:
+        q.pf.side_effect = lambda *a, **kw: ("BATTERY", "fixture")
+        state, token = q.req(), q.token()
+        q.pf.side_effect = q.passed
+        check(state == "WAITING" and not q.rows and q.req(request=token) == "WAITING" and len(q.rows) == 1 and q.pf.call_count == 2
+              and q.only()["request"]["token"] == token, "a battery stop ends nothing: the same request carries on, on AC")
+    with _request_line() as q:   # cut off right after its checks passed: the ticket is this request's, so no second run
+        def killed(*a, **kw):
+            q.passed()
+            raise RuntimeError("fixture: process cut off")
+
+        q.pf.side_effect = killed
+        try:
+            q.req()
+            state = "returned"
+        except RuntimeError:
+            state = "cut off"
+        token = q.token()
+        check(state == "cut off" and not q.rows and q.receipt().get("stage") == "PREFLIGHT"
+              and q.req(request=token) == "WAITING" and q.pf.call_count == 1 and q.only().get("request", {}).get("token") == token,
+              "a request cut off after its preflight passed joins on that ticket when it is run again")
+    with _request_line() as q:   # stale and foreign tokens
+        old = (RL._now() - dt.timedelta(hours=RB.SHIP_REQUEST_MAX_AGE_H, seconds=5)).strftime("%Y%m%dT%H%M%SZ-") + "e" * 12
+        unknown = (RL._now() - dt.timedelta(seconds=1)).strftime("%Y%m%dT%H%M%SZ-") + "e" * 12
+        said = [q.req(request=old), q.req(request=unknown), q.req(request="not-a-token")]
+        ok = q.req()
+        other = q.req(request=q.token(), solo=True)
+        check(said == ["REFUSED"] * 3 and ok == "WAITING" and other == "REFUSED" and q.pf.call_count == 1 and len(q.rows) == 1
+              and not q.only().get("solo"),
+              "stale replays: an old token, a fresh but unknown one, and a token used with another command do nothing")
+
+
+def _check_request_respects_line():
+    with _request_line() as q:   # removed (canceled) after it joined: never put back
+        q.req()
+        token = q.token()
+        q.rows.clear()
+        gone = q.req(request=token)
+        check(gone == "GONE" and not q.rows and q.pf.call_count == 1 and q.req(request=token) == "GONE",
+              "an entry removed after its request joined is not joined again by that request")
+    with _request_line() as q:   # ...and one that shipped and was cleared reads SHIPPED
+        q.req()
+        token = q.token()
+        q.rows.clear()
+        q.on_main = True
+        check(q.req(request=token) == "SHIPPED" and not q.rows, "an entry cleared after its release reads SHIPPED, not joined again")
+    for label, change in (("held", {"hold": {"until": "2026-12-18T23:00:00Z", "with": []}, "ticket": None}),
+                          ("left out", {"state": "left_out", "note": "gate failed", "gateFailed": True}),
+                          ("in line with other commits", {"app": {"branch": "wt/a", "sha": "f" * 40}}),
+                          ("another session's", {"holder": "someone-else"})):
+        with _request_line() as q:
+            eid = q.add("a")
+            q.rows[eid] = {k: v for k, v in {**q.rows[eid], **change}.items() if v is not None}
+            before = deepcopy(q.rows)
+            state = q.req()
+            check(state == ("WAITING" if label == "held" else "REFUSED") and q.rows == before and not q.pf.called,
+                  f"an entry of the branch that is {label} stays exactly as it is: nothing checked, replaced or revived ({state})")
+    with _request_line() as q:   # window, urgent, solo and priority are the join's own, as with a plain ship
+        state = q.req(windowed=True)
+        row = q.only()
+        check(state == "WINDOWED" and row.get("windowed") is True and row.get("windowAfter") and q.req(windowed=True, urgent=True) == "REFUSED",
+              "--windowed holds the joined change for the release window as a plain ship does")
+    with _request_line() as q:
+        state = q.req(priority=True)
+        row = q.only()
+        check(state == "WAITING" and RB._priority(row) and row.get("solo") is True and "windowed" not in row,
+              "--priority and --solo reach the entry through the usual join")
+
+
+def _check_request_concurrent():
+    with _request_line() as q:   # another process works on the same request on this PC
+        q.pf.side_effect = KeyboardInterrupt
+        try:
+            q.req()
+        except KeyboardInterrupt:
+            pass
+        token = q.token()
+        q.pf.reset_mock()
+        q.pf.side_effect = q.passed
+        claim = q.root / "requests" / token / RB.PREFLIGHT_CLAIM
+        RB._write_json_atomic(claim, {"pid": 424242, "host": socket.gethostname(), "at": RL._iso(RL._now())})
+        with patch.object(RB, "_pid_alive", lambda pid: True):
+            state = q.req(request=token)
+        check(state == "WAITING" and not q.pf.called and not q.rows and claim.exists(),
+              "a second process of the same request starts nothing while the first is alive")
+        state = q.req(request=token)   # that process is gone (the fixture's _pid_alive knows only this one): taken over
+        check(state == "WAITING" and q.pf.call_count == 1 and len(q.rows) == 1 and not claim.exists(),
+              "a request whose process died is carried on by the next run, once")
+    with _request_line() as q:   # the line wrote the entry and the answer was lost
+        q.lose = "answer"
+        state, token = q.req(), q.token()
+        check(state == "WAITING" and len(q.rows) == 1 and q.only()["request"]["token"] == token and q.receipt().get("stage") == "JOINED",
+              "an entry written with its answer lost is found under the request's own id, not written twice")
+    with _request_line() as q:   # the write never arrived: in doubt, so the request only reads the line from then on
+        q.lose = "request"
+        state, token = q.req(), q.token()
+        rc = q.receipt()
+        replay = q.req(request=token)
+        check(state == "LOST" and rc.get("stage") == "JOINING" and rc.get("entryId") and replay == "GONE" and not q.rows
+              and q.pf.call_count == 1, "a join cut off at its write is never repeated by a replay of the request")
+        check(q.req() == "WAITING" and len(q.rows) == 1 and q.pf.call_count == 2, "...a new request then joins once")
+    with _request_line() as q:   # two requests race to the line with the same id: the line creates it once
+        first = {}
+
+        def rival():
+            first.update(RB._create_entry(q.site, dict(racing)))
+
+        racing = {}
+        real_create = RB._create_entry
+
+        def create(cwd, entry):
+            if not racing:
+                racing.update(deepcopy(entry))
+                rival()
+            return real_create(cwd, entry)
+
+        with patch.object(RB, "_create_entry", create):
+            state = q.req()
+        check(state == "WAITING" and len(q.rows) == 1 and first.get("id") == q.only()["id"] == q.receipt().get("entryId"),
+              "two writers of one request meet at one entry (the line's own compare-and-swap on the request's id)")
+
+
+def _check_ticket_not_downgraded():
+    with _request_line() as q:
+        eid = q.add("a")   # in line with this PC's ticket; a re-check on another PC then gave it a later one
+        local = deepcopy(q.rows[eid]["ticket"])
+        later = dict(local, at=RL._iso(RL._now() + dt.timedelta(hours=2)), key="k" * 40)
+        q.rows[eid]["ticket"] = deepcopy(later)
+        _REAL_JOIN(q.site, holder="a", summary="fixture", app_branch="wt/a", quiet=True)
+        kept = q.rows[eid]["ticket"] == later
+        q.at(3 * 3600)
+        q.write_ticket(q.rows[eid])   # ...and a newer preflight here still replaces it
+        _REAL_JOIN(q.site, holder="a", summary="fixture", app_branch="wt/a", quiet=True)
+        newer = q.rows[eid]["ticket"]
+        check(kept and newer != later and newer["at"] > later["at"] and len(q.rows) == 1 and not q.pf.called,
+              "an unchanged join never puts an older ticket back over a later re-check's; a newer one still replaces it")
+        check(RB._ticket_newer(later, local) and not RB._ticket_newer(local, later) and not RB._ticket_newer(dict(later, waived="w"), local)
+              and not RB._ticket_newer(later, {"waived": "owner", "at": local["at"]}),
+              "only two real tickets are weighed by their time: the owner's --no-ticket word is not")
+
+
+def _check_request_boundaries():
+    with _request_line() as q, patch.object(RB, "_tools_lane", side_effect=AssertionError("unexpected tools push")):
+        q.req()
+        token = q.token()
+        q.rows.clear()
+        q.head["wt/a"] = "b" * 40
+        check(q.req(request=token, tools_lane=True) == "GONE" and q.pf.call_count == 1 and not q.rows,
+              "retry with a different tools branch cannot ship or revive a canceled request")
+        receipt = q.root / "requests" / token / RB.SHIP_REQUEST_RECEIPT
+        receipt.write_text("{", encoding="utf-8")
+        check(q.req(request=token) == "REFUSED" and q.pf.call_count == 1 and not q.rows,
+              "an unreadable receipt never authorizes a new shipment")
+    with _request_line() as q:
+        q.req()
+        token = q.token()
+        q.only()["app"]["sha"] = "f" * 40
+        check(q.req(request=token) == "REFUSED" and q.pf.call_count == 1,
+              "reconciliation rejects a different change under the same entry ID")
+    with _request_line() as q:
+        q.req()
+        check(q.req(windowed=True) == "REFUSED" and len(q.rows) == 1 and q.pf.call_count == 1,
+              "a windowed request cannot adopt a non-windowed entry")
+
+
 def check_pre_lock_refresh() -> None:
+    _check_request_boundaries()
+    _check_request_authorized()
+    _check_request_branch_moves()
+    _check_request_failures()
+    _check_request_respects_line()
+    _check_request_concurrent()
+    _check_ticket_not_downgraded()
     _check_refresh_ownership()
     _check_refresh_clocks()
     _check_refresh_contention()
