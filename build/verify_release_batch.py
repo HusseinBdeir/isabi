@@ -315,6 +315,8 @@ class _RefreshLine:
 
     def assemble(self, cwd, app, lock, holder, pool, ver, **kw):
         self.assembled = self.trees(pool[0])
+        for entry in pool:
+            self.rows[entry["id"]]["batch"] = entry["batch"] = {"lockId": lock["lockId"]}
         return dict(entries=pool, notes=[], shell=ver)
 
     def take(self):
@@ -579,7 +581,52 @@ def _check_priority_burst(slots, bypass):
               f"{label}: M3 ordinary leads via safe fallback without obsolete passes or a third recheck")
 
 
+def _check_refresh_ownership():
+    with _refresh_line() as q:
+        q.step()
+        q.at(1)
+
+        def complete(*a, **kw):
+            q.write_ticket(q.row)
+            return "PASSED", ""
+
+        check(q.refresh(complete) == "PASSED" and q.step() == "lead" and q.take()["entries"][0]["id"] == q.eid,
+              "completed recheck leads immediately without waiting out startup grace")
+
+    with _refresh_line() as q, patch.object(RB, "_give_up") as undo:
+        q.step()
+        q.at(1)
+        check(not q.take()["entries"] and undo.called and not RL.renew.called,
+              "a competing take cannot lead beside the pending launch")
+
+    for outcome in ("PASSED", "FAILED", "ERROR"):
+        with _refresh_line() as q:
+            q.step()
+            q.at(1)
+            old = q.row["ticket"]
+
+            def race(*a, **kw):
+                q.write_ticket(q.row)
+                q.row["ticketRun"] = dict(q.row["ticketRun"], pid=1234567, pc="successor")
+                return outcome, ""
+
+            check(q.refresh(race) != "PASSED" and q.row["ticket"] == old and q.row["ticketRun"]["pc"] == "successor",
+                  f"superseded run cannot write a {outcome} result over the new owner")
+
+    with _refresh_line() as q:
+        lock = {"lockId": "original"}
+        batch = q.assemble(q.site, q.app, lock, "test", [deepcopy(q.row)], "19.8.0")
+        q.row["batch"]["lockId"] = "successor"
+        try:
+            RB._take_pre_lock_checks(q.site, q.app, batch, lock, now=RL._now())
+        except RB.BatchError:
+            check(True, "lost batch ownership stops assembly")
+        else:
+            check(False, "lost batch ownership stops assembly")
+
+
 def check_pre_lock_refresh() -> None:
+    _check_refresh_ownership()
     _check_refresh_clocks()
     _check_refresh_contention()
     _check_refresh_at_lock()
