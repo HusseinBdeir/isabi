@@ -101,20 +101,30 @@ export const disclosureDigest = (releases, proposed) => digest(encode([releases,
 
 export function evaluateSyntheticDisclosure({ releases, proposed, finance, disclosure, access } = {}) {
   try {
-    if (access?.ok !== true || !access.allowedEntities?.includes('*') ||
+    if (access?.ok !== true || !access.tenantSlug || !Array.isArray(access.allowedEntities) || !access.allowedEntities.includes('*') ||
         !(access.mode === 'platform_owner' || (access.mode === 'client_seat' && /^(owner|admin)$/i.test(access.role)))) return [];
     const sha = disclosureDigest(releases, proposed);
-    const valid = (d, role) => d?.status === 'approved' && d.evidence === sha && d.reviewer &&
+    const valid = (d, role) => d?.status === 'approved' && d.evidence === sha &&
+      typeof d.reviewer === 'string' && d.reviewer.trim() === d.reviewer && d.reviewer.length > 0 &&
       d.grant?.active === true && d.grant.reviewer === d.reviewer && d.grant.role === role &&
       d.grant.tenant === access.tenantSlug;
     if (!valid(finance, 'finance') || !valid(disclosure, 'disclosure') || finance.reviewer === disclosure.reviewer) return [];
     if (!Array.isArray(releases) || !releases.every(Array.isArray) || !Array.isArray(proposed)) return [];
     const prior = releases.flat();
     const groups = prior.concat(proposed);
-    if (!groups.every(g => Array.isArray(g.key) && g.key[0] === access.tenantSlug && g.key[4] === 'pay' &&
+    if (!groups.every(g => Array.isArray(g.key) && g.key.length === 6 && g.key[0] === access.tenantSlug &&
+        g.key.slice(0, 4).every(s => typeof s === 'string' && s.trim()) &&
+        /^\d{4}-(0[1-9]|1[0-2])$/.test(g.key[3]) && g.key[4] === 'pay' && g.key[5] === null &&
         ['cost', 'workers', 'overtime', 'due'].includes(g.component) && Number.isSafeInteger(g.units) &&
-        Array.isArray(g.members) && g.members.every(id => typeof id === 'string' && id.trim()) &&
+        Array.isArray(g.members) && g.members.length && g.members.every(id => typeof id === 'string' && id.trim() && id.trim() === id) &&
         new Set(g.members).size === g.members.length && (g.component !== 'workers' || g.units === g.members.length))) return [];
+    for (const release of [...releases, proposed]) {
+      for (const workers of release.filter(g => g.component === 'workers')) {
+        const roster = new Set(workers.members);
+        if (release.some(g => JSON.stringify(g.key) === JSON.stringify(workers.key) &&
+          g.members.some(id => !roster.has(id)))) return [];
+      }
+    }
     // Conservative: a group must be disjoint from every other release, component and filter,
     // except an exact repeat. Small or overlapping components can never authorize their totals.
     return proposed.filter(g => g.members.length >= 5 && groups.every(other =>

@@ -5,12 +5,12 @@ const READ_ROLES = /^(owner|admin|executive|controller|viewer)$/i;
 const cmp = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 export async function loadClientOperating(env, tenantSlug, access, doc) {
-  if (!env?.OPERATING_ROOTS || !doc || access?.ok !== true || access.tenantSlug !== tenantSlug ||
-      !Array.isArray(access.allowedEntities) || !access.allowedEntities.length ||
-      !access.allowedEntities.every(s => typeof s === 'string' && s && s.trim() === s) ||
-      !(access.mode === 'platform_owner' || (access.mode === 'client_seat' &&
-        typeof access.role === 'string' && READ_ROLES.test(access.role)))) return [];
   try {
+    if (!env?.OPERATING_ROOTS || !doc || access?.ok !== true || access.tenantSlug !== tenantSlug ||
+        !Array.isArray(access.allowedEntities) || !access.allowedEntities.length ||
+        !access.allowedEntities.every(s => typeof s === 'string' && s && s.trim() === s) ||
+        !(access.mode === 'platform_owner' || (access.mode === 'client_seat' &&
+          typeof access.role === 'string' && READ_ROLES.test(access.role)))) return [];
     const allowed = new Set(access.allowedEntities);
     for (let attempt = 0; attempt < 2; attempt++) {
       try {

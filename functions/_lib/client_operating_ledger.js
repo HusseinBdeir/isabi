@@ -156,14 +156,15 @@ export async function applyEvent(log, e) {
     requireValid(body.actor === log.custodian);
     switch (e.kind) {
       case 'grant': {
-        requireValid(id(p.reviewer) && id(p.role) && Array.isArray(p.scope) && p.scope.every(r => validRule(tenant, r)));
+        requireValid(exact(p, own(p, 'expiresAt') ? ['reviewer', 'role', 'scope', 'expiresAt'] : ['reviewer', 'role', 'scope']) &&
+          id(p.reviewer) && id(p.role) && Array.isArray(p.scope) && p.scope.every(r => validRule(tenant, r)));
         log.grants.set(p.reviewer, { ...p, rev: e.rev, active: true });
         break;
       }
       case 'revoke': {
         const grant = [...log.grants.values()].find(g => g.rev === p.grantRev);
         requireValid(grant?.active);
-        grant.active = false;
+        log.grants.set(grant.reviewer, { ...grant, active: false });
         break;
       }
       case 'source': {
@@ -178,12 +179,12 @@ export async function applyEvent(log, e) {
       case 'withdraw': {
         const source = log.sources.get(json(p.key));
         requireValid(source?.active);
-        source.active = false;
+        log.sources.set(json(p.key), { ...source, active: false });
         break;
       }
       case 'decision': {
         const d = p.decision;
-        requireValid(object(d));
+        requireValid(object(d) && d.tenant_slug === tenant && validKey(tenant, keyOf(tenant, d)));
         const key = json(keyOf(d.tenant_slug, d));
         requireValid((log.decisions.get(key)?.rev ?? null) === p.priorRev);
         log.decisions.set(key, { decision: d, rev: e.rev, at: body.at });
@@ -197,7 +198,15 @@ export async function applyEvent(log, e) {
           id(p.author) && p.author !== log.custodian && sha(e.head) && p.hash === e.head && !log.publications.has(e.head) &&
           sha(p.seed) && sha(p.refs) && log.publications.size < 16);
         head = served = e.head;
-        log.publications.set(head, p);
+        // Snapshot the grants and decisions as they stood at publication. Transitions
+        // replace entries instead of mutating them. Withdrawal still applies at read time.
+        log.publications.set(head, {
+          ...p, at: body.at,
+          authority: {
+            tenant, seed: p.seed, custodian: log.custodian, rules: log.rules,
+            sources: new Map(log.sources), grants: new Map(log.grants), decisions: new Map(log.decisions)
+          }
+        });
         break;
       case 'rollback':
         requireValid(!log.held && (p.target === null || log.publications.has(p.target)));
@@ -226,7 +235,7 @@ export function referenceHash(v) {
   return digest(json(v.rows.map(r => [r.decision_rev, r.source_sha256])));
 }
 
-export async function latest(env, tenant) {
+async function latest(env, tenant) {
   const row = await env.DB.prepare(
     'SELECT e.rev,e.event_hash,e.head,e.served,t.sha256,t.r2_key,' +
     ' EXISTS(SELECT 1 FROM client_workbooks WHERE tenant_slug=?1) AS workbook' +
@@ -260,6 +269,7 @@ export async function verifyHistory(env, log, target, doc) {
     const { version, size } = await versionAt(env, log.tenant, hash, MAX_HISTORY - log.bytes);
     log.bytes += size;
     requireValid(version.supersedes === receipt.previous && await referenceHash(version) === receipt.refs);
+    requireValid(version.rows.every(r => authorized(receipt.authority, r, receipt.author, receipt.at)));
     if (hash === target) selected = version;
   }
   requireValid(target === null || selected);

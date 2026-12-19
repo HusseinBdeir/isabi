@@ -25,11 +25,13 @@ export function createOperatingOperator({ env, tenantSlug, author, custodian, ev
 
   async function append(log, kind, payload, head, served, recheck) {
     const before = log.state;
-    const proof = await evidence(kind, structuredClone(payload));
+    const proof = await evidence(kind, structuredClone(payload), { tenantSlug, custodian, before: { ...before } });
     const body = canonical({ actor: custodian, at: Date.now(), evidence: proof, payload });
     const event = { tenant_slug: tenantSlug, rev: before.rev + 1, prev_hash: before.eventHash, kind, head, served, body };
     event.event_hash = await eventHash(event);
     await applyEvent(log, event);
+    // Leave capacity for a terminal hold even at the pilot limits.
+    requireValid(kind === 'hold' || (event.rev < 255 && log.length <= 1024 * 1024 - 1024));
     if (recheck) recheck();
     // The receipt and both pointers are one immutable row. No follow-up writes on a lost race.
     let result;
@@ -49,7 +51,7 @@ export function createOperatingOperator({ env, tenantSlug, author, custodian, ev
 
   async function init(policy) {
     requireValid(!await env.BUCKET.get(`clients/${tenantSlug}/operating/current.json`));
-    return (await append(emptyLedger(tenantSlug), 'init', { policy, absent: true }, null, null)).eventHash;
+    return (await append(emptyLedger(tenantSlug), 'init', { policy: structuredClone(policy), absent: true }, null, null)).eventHash;
   }
 
   async function record(kind, payload, expected) {
