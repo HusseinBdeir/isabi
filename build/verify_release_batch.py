@@ -4,6 +4,7 @@ Offline: two bare repositories in a temp folder stand in for HusseinBdeir/isabi 
 session is a pair of clones side by side (<session>/isabi, <session>/isabi-app). Never touches the real remotes, the
 working tree of this checkout or Cloudflare.
 Run: python build/verify_release_batch.py      (exit 1 with every failed check named)
+     python build/verify_release_batch.py --pre-lock-refresh  (19.8.0 only, no git or workers)
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from unittest.mock import Mock, patch
 
 sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
@@ -196,7 +198,100 @@ def is_ancestor(repo: pathlib.Path, sha: str, ref: str = "HEAD") -> bool:
     return subprocess.run(["git", "merge-base", "--is-ancestor", sha, ref], cwd=str(repo), capture_output=True).returncode == 0
 
 
+def check_pre_lock_refresh() -> None:
+    """19.8.0, sanitized. Replay the same solo ticket with and without the site main advance."""
+    def utc(clock: str) -> str:
+        return f"2026-12-19T{clock}Z"
+
+    oldest, moved, issued, ship_at = map(utc, ("03:57:56", "04:18:23", "05:30:51", "19:15:00"))
+    old = {"site": "1" * 40, "app": "2" * 40}
+    new = dict(old, site="3" * 40)
+
+    def main_at(at: str) -> dict:
+        return old if at < moved else new
+
+    parts = {"app": {"branch": "wt/fixture", "sha": "4" * 40}}
+    key = "5" * 40
+    script = "build/release_batch.py"
+    base_shell = "19.7.0"  # synthetic, unchanged by the site-only edit
+
+    class Boundary(Exception):
+        """Stop ship at its first lock or refresh attempt."""
+
+    with tempfile.TemporaryDirectory(prefix="solo-refresh-") as tmp, contextlib.ExitStack() as stack:
+        root = pathlib.Path(tmp)
+        site, app = root / "isabi", root / "isabi-app"
+        stack.enter_context(patch.dict(os.environ, {
+            RB.TICKETS_ENV: "on", RB.PASSES_ENV: "on", RB.EXACT_FIRST_ENV: "on",
+            RB.TICKET_DIR_ENV: str(root / "tickets"), RB.PASS_DIR_ENV: str(root / "passes"),
+            RB.MAIN_CHECKOUT_ENV: str(root / "other"), RB.NO_KEEPALIVE_ENV: "1", RB.MICRO_LANE_MAX_BYPASS_ENV: "",
+        }))
+        # Preflight pinned main before the first pass. Finishing after the script edit does not rebase it.
+        RB._write_json_atomic(RB._ticket_path(parts), {
+            "v": RB.STORE_V, "app": parts["app"]["sha"], "main": main_at(oldest), "mainShell": base_shell,
+            "at": issued, "level": "full", "key": key, "gates": [],
+        })
+        RB._write_json_atomic(root / "passes" / f"{key}.json", {
+            "v": RB.STORE_V, "units": {"main:desktop": {"at": oldest}, "main:mobile": {"at": utc("05:25:00")}},
+        })
+        stack.enter_context(patch.multiple(
+            RL, _in=Mock(return_value=True), read_remote_lock=Mock(return_value=("", {})),
+            tools_only_plan=Mock(return_value=({"changes": [{"path": script}]}, "")),
+            acquire=Mock(side_effect=Boundary("lock"))))
+        stack.enter_context(patch.multiple(
+            RB, app_root=Mock(return_value=app), _require_clean=Mock(), _fetch_main=Mock(),
+            _blob=lambda repo, ref: SW.replace("19.6.100", base_shell).encode() if ref.endswith(":sw.js") else b"",
+            _EXACT_PLAN_MEMO={}, _LAST_SHIP_ENTRY_ID=[""], _LAST_SHIP_TOOLS_LANE=[False], _LAST_SHIP_TOOK=[False],
+            wait=Mock(return_value=("TURN", "")), _set_fields=Mock(return_value={}), _log_event=Mock(),
+            ticket_entry=Mock(side_effect=Boundary("refresh")), preflight=Mock(side_effect=Boundary("refresh"))))
+        stack.enter_context(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
+
+        for label, now, mains, reason in (
+            ("fresh / old main", issued, old, ""),
+            ("fresh / new main", issued, main_at(issued), script),
+            ("oldest expired / old main", utc("10:00:00"), old, "oldest pass"),
+            ("expired / old main", ship_at, old, "not kept"),
+            ("expired / new main", ship_at, main_at(ship_at), "not kept"),
+        ):
+            os.environ[NOW] = now
+            eid = RL._now().strftime("%Y%m%dT%H%M%SZ-aaaaaaaa")
+            ticket = RB._ticket_for_join(site, parts, [], "")
+            solo = dict(parts, id=eid, state="waiting", holder="owner", solo=True, ticket=ticket, queuedAt=now)
+            why = RB._exact_ready(site, app, solo, mains)
+            check(RB._ticket_full(ticket) and ticket["at"] == issued and ticket["main"] == old
+                  and (reason in why if reason else not why),
+                  f"19.8.0 {label}: full ticket accepted, exact readiness: {why or 'ready'}")
+            if now != ship_at and reason:
+                continue
+
+            # A driver in another checkout sees the same line without this worktree's JOINED_FILE.
+            spawn = Mock(return_value=(True, "fixture"))
+            with patch.multiple(RB, read_line=Mock(return_value=[solo]), _main_shas=Mock(return_value=mains),
+                                join=Mock(return_value=solo), _spawn_recheck=spawn, _local_json=Mock(return_value={})):
+                step = RB._exact_drive_step(site, app, [solo], holder="driver", say=lambda _: None)
+                if reason:
+                    check(step == "wait" and spawn.call_count == 1 and spawn.call_args.args[1] == eid,
+                          f"19.8.0 {label}: drive requests refresh and waits")
+                else:
+                    check(step == "lead" and not spawn.called, f"19.8.0 {label}: drive leads without refresh")
+                RB._local_json.side_effect = lambda cwd, name: {eid: solo} if name == RB.JOINED_FILE else {}
+                # Report the ownership shortcut without requiring a future runner to preserve it.
+                owned = RB._exact_drive_step(site, app, [solo], holder="owner", say=lambda _: None)
+                spawn.side_effect = Boundary("refresh")
+                try:
+                    action, _, _ = RB.ship(site, holder="owner", summary="fixture", app_branch=parts["app"]["branch"],
+                                           solo=True, version="19.8.0", wait_s=0, quiet=True)
+                except Boundary as exc:
+                    action = str(exc)
+                expected = "refresh" if reason else "lock"
+                check(action == expected, f"19.8.0 {label}: own solo ship expected {expected} first "
+                      f"(first: {action}, drive here: {owned})")
+
+
 def main() -> int:  # noqa: PLR0915
+    check_pre_lock_refresh()
+    if sys.argv[1:] == ["--pre-lock-refresh"]:
+        return int(any(not ok for ok, _ in RESULTS))
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-release-batch-"))
     saved = {k: os.environ.get(k) for k in ("ISABI_RELEASE_LOCK", NOW, LIVE, RB.NO_KEEPALIVE_ENV, RB.RELEASE_LOG_ENV,
                                             RB.LEVELS_ENV, *IDENT)}
