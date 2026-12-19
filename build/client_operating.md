@@ -2,7 +2,7 @@
 
 **HOLD · Wave 2 S implementation for synthetic verification · 19 December 2026**
 
-The supplied production R2 inventory reports zero operating objects across tenants. No private activation, import, live migration or release is authorized. This implementation is inactive by default. Any later pilot needs separate authorization for each of the two monthly waste values. Neither is approved today.
+The initial private inventory found no operating objects. Shipping this software does not authorize private activation, uploads or a live schema migration. This implementation is inactive by default. Any later pilot needs separate authorization for each of the two monthly waste values. Neither is approved today.
 
 ## Baseline and changes
 
@@ -28,7 +28,7 @@ The custodian, deployed code and privileged D1 administrators are trusted. Human
 
 Without a deployment-controlled tenant entry in `env.OPERATING_ROOTS` (JSON mapping slug to pinned genesis event hash), return `[]` before accessing operating storage. Missing tables, mismatched roots, unreadable trust state or unknown inventory also close the feed. No schema changes for inactive software. `build/deploy_cloudflare.py` reapplies `0001_schema.sql` even on `--pages-only`. `build/client_operating_schema.sql` is a test fixture only. It supplies the event table, uniqueness constraints and append-only triggers to in-memory SQLite. A production migration needs separate approval. No auto-create or auto-enroll.
 
-Before enabling any tenant, P must recheck inventory and permissions, reconcile any unexpected legacy history privately, verify the ledger and recovery copy, and obtain separate release and data authorization. Never infer approval from v1, auto-convert its strings or fall back to its pointer. Preserve any discovered objects and keep that tenant off pending reviewed reconstruction. Keep `current.json` absent, including through software rollback. Disable enrollment at the reader before downgrading and verify the older reader has no usable pointer. Retain the ledger and versions. A privileged database restore can erase a suffix undetectably from inside that database. Freeze reads and writes across restores and reconcile to the independently retained latest receipt before resuming.
+Before enabling any tenant, the release owner must recheck inventory and permissions, reconcile any unexpected legacy history privately, verify the ledger and recovery copy, and obtain separate release and data authorization. Never infer approval from v1, auto-convert its strings or fall back to its pointer. Preserve any discovered objects and keep that tenant off pending reviewed reconstruction. Keep `current.json` absent, including through software rollback. Disable enrollment at the reader before downgrading and verify the older reader has no usable pointer. Retain the ledger and versions. A privileged database restore can erase a suffix undetectably from inside that database. Freeze reads and writes across restores and reconcile to the independently retained latest receipt before resuming.
 
 ## Version and decision format
 
@@ -93,7 +93,7 @@ For synthetic disclosure tests only, require separate Finance and independent hu
 
 ## Shared synthetic interface and acceptance
 
-S supplies `isabi/build/client_operating_fixture.mjs`. T imports `createOperatingFixture` from that file using the existing paired-site path resolution in `isabi-app/build/client_imports/controls/test_publication.mjs`. Use a fresh in-memory SQLite D1 adapter with real constraints and a byte-preserving R2 double per case. Reuse the same validation, guarded SQL and reader as production. No mocked decision outcome or privileged argument to the edge export.
+The site supplies `isabi/build/client_operating_fixture.mjs`. The paired app test imports `createOperatingFixture` from that file using the existing paired-site path resolution in `isabi-app/build/client_imports/controls/test_publication.mjs`. Use a fresh in-memory SQLite D1 adapter with real constraints and a byte-preserving R2 double per case. Reuse the same validation, guarded SQL and reader as production. No mocked decision outcome or privileged argument to the edge export.
 
 | Async call | Contract |
 |---|---|
@@ -108,7 +108,7 @@ For disclosure cases only, the same build fixture exports `evaluateSyntheticDisc
 
 For a runnable single-row example see `build/verify_client_operating_portal.mjs`. In `build/verify_client_operating_edge.mjs` the two-month case supplies separate literal decisions and candidate units. It checks waste-only zero, rejection of broad September approvals and extra fields, corrected approval, and independent suppression after a source change. The fixture’s `f.env` can be used with the actual request handler. Never import build fixtures into deployed code.
 
-### Offline checks and handoff to P
+### Offline checks
 
 Run from the site root with Node 22.15 or compatible Node with built-in SQLite.
 
@@ -116,6 +116,6 @@ Run from the site root with Node 22.15 or compatible Node with built-in SQLite.
 - `node build/verify_client_operating_portal.mjs` uses signed synthetic sessions and real in-process API requests. Check 200/304, changed role with unchanged rows, reduced entity scope, rollback, workbook precedence and lookup failure, seed drift, withdrawal, revoked or mismatched seats and expired sessions.
 - `node build/verify_client_portal_edge.mjs` exercises the existing portal, including the inactive path with no operating table. No browser is needed for these suites.
 
-P owns the paired app publication test update. Retain the original visibility, replacement and safety checks. Require rejection of a reset after rollback, full closure on broken publication integrity and pay-positive assertions only via the simulation. The app’s `verify_margin_publication.py` invokes Python discovery and `test_publication.mjs`. Run T’s extra waste cases separately. Reconcile the baseline’s 14 Python and 9 JS checks with the larger rehearsal, and rerun all UI and margin checks with T and U.
+From the paired app root, run `python -B build/verify_margin_publication.py` for Python discovery, publication history, exact decisions, disclosure and waste cases. Use `node build/verify_waste_journey.mjs` for the isolated headless check. Rerun the operating, session and margin journeys when the reader or portal changes. Keep payroll-positive assertions in the simulation only.
 
 The SQLite tests exercise actual single-statement guards on a shared in-memory connection. They do not certify distributed D1 behavior, object retention, storage limits, permissions, signed human intake, backup recovery or live sessions. Verify those separately before activation. Cross-store consistency relies on immutable R2 versions and controlled seed replacement. Any verification failure withholds operating data.
