@@ -121,6 +121,8 @@ Commands
   python build/release_batch.py ship --holder "<session>" --summary "<what ships>" [--app-branch wt/x]
                                      [--site-branch wt/y] [--gate "isabi-app: node build/verify_x.mjs"]... [--wait 540]
                                      [--solo] [--change breaking|feat|fix] [--priority] [--no-lead]
+                                     [--preflight-first [--request <token>]]  (check, then ship, in one command; only on
+                                      this flag, for the exact commits read at its start: see "preflight first")
   python build/release_batch.py prioritize --id <entry> [--off] [--by "<who>"] [--json]
                                      (only on the owner's word: that change goes first in line, in a batch of its own;
                                       see "owner priority jump". Test: python build/verify_release_priority.py)
@@ -436,6 +438,17 @@ _mono = time.monotonic  # the clock for waits and budgets (the gate swaps it to 
 
 class BatchError(RL.LockError):
     """The line or the batch cannot be used as asked; the message says what to do."""
+
+
+def _runner_hash() -> str:
+    """This file by content, as the process loaded it. Never raises."""
+    try:
+        return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+RUNNER_HASH = _runner_hash()   # read once, at import: which release_batch.py a batch log line was written by
 
 
 def _reservation(cwd: Path):
@@ -1537,11 +1550,43 @@ def _validate_entry_log_anchors(summary: str, log_note: str, *, cwd: Path, app: 
     return cleaned
 
 
+def _ticket_newer(cur: object, new: object) -> bool:
+    """Is the ticket an entry carries (`cur`) a later check than the one a join brings (`new`)? Only between two real
+    tickets: the owner's --no-ticket word, given now or standing on the entry, is never weighed by its time."""
+    if not (isinstance(cur, dict) and isinstance(new, dict)) or cur.get("waived") or new.get("waived"):
+        return False
+    c_at, n_at = RL._parse_iso(str(cur.get("at") or "")), RL._parse_iso(str(new.get("at") or ""))
+    return c_at is not None and n_at is not None and c_at > n_at
+
+
+def _intent_parts_moved(want: dict, have: dict) -> str:
+    """'' when `have` (the branches as just read: {kind: {branch, sha}}) is exactly what a request was authorized for
+    (`want`): the same repositories, each the same branch at the same commit. Else what differs, for the refusal: a
+    branch that moved, one that is no longer part of it (it reached main, or is gone), or one that was not asked for."""
+    for kind, label in (("app", "isabi-app"), ("site", "isabi")):
+        w, h = want.get(kind) or {}, have.get(kind) or {}
+        if not w and not h:
+            continue
+        if not h:
+            return f"{label} {w.get('branch')} ({str(w.get('sha') or '')[:7]}) is no longer what this request would ship"
+        if not w:
+            return f"{label} {h.get('branch')} was not part of what this request was authorized for"
+        if str(w.get("branch") or "") != str(h.get("branch") or "") or str(w.get("sha") or "") != str(h.get("sha") or "") \
+                or not w.get("sha"):
+            return (f"{label} {w.get('branch')} was authorized at {str(w.get('sha') or '')[:7]} and is at "
+                    f"{str(h.get('sha') or '')[:7]} now")
+    return ""
+
+
 def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), quiet: bool = False, force: bool = False, solo: bool = False,
          no_ticket: str = "", log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False,
-         priority: bool = False) -> dict:
+         priority: bool = False, _intent: dict | None = None) -> dict:
     """Put a finished, pushed change in the line. Joining again with the same commits keeps its place.
+    `_intent` (ship --preflight-first only, see "preflight first"): the join of one request, bound to the exact commits
+    it was authorized for. The branches are read here once more and must be those commits, all of them and no others;
+    the ticket must be a full one of this request's own time, never a waiver; no entry of the branch is replaced; and
+    the entry is created under the request's own id, so a second try of the same request finds it instead of adding one.
     `solo`: this change ships in a batch of its own (a risky migration: see _solo_rule). `windowed`: holds non-urgent
     shell polish for the twice-daily Asia/Beirut windows (06:00/14:00) unless an urgent batch ships sooner. A change
     that joins again after a leader left it out for a failed gate is marked `suspect`: it ships in a normal batch,
@@ -1590,6 +1635,13 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 print(f"NOTE: {label} {branch} ({sha[:7]}) is already on main; not queued.")
             continue
         parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
+    if _intent is not None:
+        if force or str(no_ticket or "").strip():
+            raise BatchError("a --preflight-first request joins on its own checks: never with --force or --no-ticket.")
+        moved = _intent_parts_moved(_intent.get("parts") or {}, parts)
+        if moved:   # read inside the join itself: what joins is what was authorized, or nothing
+            raise BatchError(f"nothing was joined: {moved}. This request was for those exact commits; start a new one for "
+                             "what the branches hold now.")
     if not parts:
         raise BatchError("everything named is already on origin/main: nothing to release.")
     cleaned_note = _validate_entry_log_anchors(summary, log_note, cwd=cwd, app=app, parts=parts)
@@ -1601,6 +1653,12 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         ticket = _ticket_for_join(cwd, parts, cleaned_gates, no_ticket)   # raises when the change has none
     except BatchError as exc:
         no_ticket_err = exc   # raised below, unless this change already waits in line with the ticket it joined with
+    if _intent is not None and _tickets_on():
+        if no_ticket_err is not None:
+            raise no_ticket_err   # its own preflight just ran: an entry's older ticket is no stand-in for it
+        if not _request_ticket(ticket, _intent["token"], _intent.get("preflightStartAt")):
+            raise BatchError("nothing was joined: the ticket on record for these commits is not the full preflight this "
+                             "request ran. Check the original request and ticket.")
     lock_sha, lock, line = read_state(cwd)
     # A change that comes back after a failed gate (it is marked suspect below) counts only a ticket whose preflight ran
     # every release gate (owner 2026-12-10; see "entry tickets", rule 7). Set before the loop, so an entry of the branch
@@ -1631,6 +1689,16 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                              "--force only when the owner says so.")
         in_live_batch = bool(lock_sha) and (old.get("batch") or {}).get("lockId") == lock.get("lockId")
         unchanged = all((old.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
+        if _intent is not None and old.get("state") == "waiting" and unchanged:
+            # A competing join arrived during our checks. It owns the controls and may be on hold.
+            raise BatchError("This change joined during preflight. Resume the request to reconcile the existing entry.")
+        if _intent is not None and old.get("state") in ("waiting", "left_out"):
+            # A plain join replaces such an entry (other commits of the branch, or one a leader left out). A request
+            # that only asked to check and ship these commits never does: what is in line stays as it is.
+            raise BatchError(f"nothing was joined: {old['id']} ({parts[same[0]]['branch']}) is "
+                             f"{'left out' if old.get('state') == 'left_out' else 'in line with other commits'}, and a "
+                             "--preflight-first request never replaces an entry of its branch. Clear it first (leave --id), "
+                             "or ship the new commits with the usual preflight and ship.")
         void = old.get("ticketVoid") if isinstance(old.get("ticketVoid"), dict) else {}
         if ticket and not ticket.get("waived") and void and unchanged and old.get("state") == "waiting" and not old.get("ticket"):
             t_at, v_at = RL._parse_iso(str(ticket.get("at") or "")), RL._parse_iso(str(void.get("at") or ""))
@@ -1673,7 +1741,12 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                     change_skipped_live = bool(declared)
                 else:
                     changes["change"] = _change_record(kind_now)
-            if ticket and old.get("ticket") != ticket and not in_live_batch:
+            # Never back to an older ticket: the entry may carry one from a later check of these same commits (a
+            # re-check before the lock, run on another PC), and a join run again from here, with this PC's older ticket
+            # file, would undo it and cost the change that check a second time. Not when this join names other gates:
+            # then only the ticket on record here is known to cover them.
+            if (ticket and old.get("ticket") != ticket and not in_live_batch
+                    and not ("gates" not in changes and _ticket_newer(old.get("ticket"), ticket))):
                 changes["ticket"] = ticket  # an entry that waited without one (joined before the rule) keeps its place
                 if old.get("ticketVoid"):
                     changes["ticketVoid"] = None
@@ -1688,7 +1761,12 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 elif urgent and old.get("windowed"):
                     changes["windowed"] = None
                     changes["windowAfter"] = None
-            old = _set_fields(cwd, old["id"], changes, only_if=lambda e: e.get("state") == "waiting") or old
+            # Do not undo a hold, recheck result, or new batch stamp that raced this read.
+            expected = _recheck_snapshot(old)
+            updated = _set_fields(cwd, old["id"], changes, only_if=lambda e: _recheck_snapshot(e) == expected)
+            if updated is None:
+                raise BatchError("The queue entry changed during join. Check status before retrying.")
+            old = updated
             _remember(cwd, old)
             if not quiet:
                 print(f"Already in line: {old['id']} (place kept).")
@@ -1789,7 +1867,24 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         in_open, next_utc = beirut_release_window(now)
         entry["windowed"] = True
         entry["windowAfter"] = RL._iso(now if in_open else next_utc)
-    entry = _create_entry(cwd, entry)
+    if _intent is not None:
+        # The request's own id (planned and kept in its receipt before this write) and its token on the entry: the
+        # line creates an id once, so a write whose answer was lost, or a second process of the same request, meets
+        # the entry that is there instead of adding one.
+        entry["id"] = str(_intent["entryId"])
+        entry["request"] = {"token": str(_intent.get("token") or ""), "at": str(_intent.get("requestedAt") or "")}
+        _intent["writing"] = True   # from here on a failure may have written the line: the request only reads it again
+        try:
+            entry = _create_entry(cwd, entry)
+        except RL.LockError:
+            there = _find(read_line(cwd), entry["id"])
+            if not (there is not None and there.get("state") == "waiting"
+                    and (there.get("request") or {}).get("token") == entry["request"]["token"]
+                    and not _intent_parts_moved(parts, {k: there[k] for k in ("app", "site") if isinstance(there.get(k), dict)})):
+                raise
+            entry = there
+    else:
+        entry = _create_entry(cwd, entry)
     _remember(cwd, entry)
     if not quiet:
         print(f"In line: {entry['id']} ({_parts_text(entry)}).")
@@ -2003,11 +2098,13 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
         return t_at is not None and started_at is not None and t_at < started_at
 
     def free(x: dict) -> bool:
-        return same(x) and older_ticket(x) and not _ticket_run_live(_ticket_run(x))
+        return (same(x) and older_ticket(x) and not _ticket_run_live(_ticket_run(x))
+                and (x.get("batch") or {}).get("lockId") == (e.get("batch") or {}).get("lockId")
+                and x.get("gates") == e.get("gates") and x.get("recheck") == e.get("recheck"))
 
     def mine(x: dict) -> bool:
         r = _ticket_run(x)
-        return (same(x) and r is not None and not r.get("ended")
+        return (same(x) and x.get("gates") == e.get("gates") and r is not None and not r.get("ended")
                 and all(str(r.get(k)) == str(me[k]) for k in ("at", "pc", "pid")))
 
     def ended(state: str, why: str) -> dict:
@@ -2063,12 +2160,23 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
     change_rec = e.get("change") if isinstance(e.get("change"), dict) else {}
     declared = str(change_rec.get("kind") or "") if change_rec.get("from") == "declared" else ""
     need_full = e.get("suspect") is True and _rejoin_full_on()   # it came back after a failed gate: rule 7 of the tickets
+
+    def lease_held() -> bool:
+        """Is the run marked on the entry still this one? Asked by the preflight inside the host slot and before it
+        writes its ticket. A line that cannot be read just now does not end a check: the write on the entry below is
+        compared with the entry itself, and decides."""
+        try:
+            cur_e = _find(read_line(cwd), eid)
+        except RL.LockError:
+            return True
+        return cur_e is not None and mine(cur_e)
+
     try:
         try:
             state, msg = preflight(cwd, holder=by, summary=str(e.get("summary") or ""),
                                    app_branch=(parts.get("app") or {}).get("branch", ""),
                                    site_branch=(parts.get("site") or {}).get("branch", ""), gates=gates, change=declared,
-                                   priority=bool(_priority(e)), quiet=quiet, _queued=e,
+                                   priority=bool(_priority(e)), quiet=quiet, _queued=e, _lease=lease_held,
                                    # every release gate for a suspect or a re-check; else the preflight's own default
                                    # (Phase 6 rule 4), or the suites only, as before, with that default off
                                    full=True if (need_full or recheck) else (None if _preflight_full_default() else False))
@@ -2136,8 +2244,10 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
             if ticket is None:
                 state, msg = "ERROR", "entry tickets are off on this PC, so there is no ticket to put on the change."
             else:
+                # Only while the run marked on the entry is this one (it implies the same commits): a run whose mark
+                # another one replaced (it stopped beating, and a second check was started) puts no ticket on the change.
                 put = write({"ticket": ticket, "ticketVoid": None, "ticketRun": None},
-                            lambda x: same(x) and older_ticket(x))
+                            lambda x: mine(x) and older_ticket(x))
                 if put is not None:
                     say(f"TICKET: {eid} carries its entry ticket now: the line leads it like any change that has one.")
                     return "PASSED", f"{msg} The ticket is on {eid} in the line now."
@@ -2148,6 +2258,10 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
                 if cur is not None and same(cur) and _has_ticket(cur) and not older_ticket(cur):
                     write({"ticketRun": None}, mine)   # its session's own join put its ticket on meanwhile: that one stays
                     return "ALREADY", f"{msg} Its session's own ticket was put on {eid} meanwhile; that one stays."
+                if cur is not None and same(cur) and not mine(cur):
+                    return "MOVED", (f"{msg} But this check is no longer the one marked on {eid} (another run took its "
+                                     "place): nothing from this run is written on the change, and the ticket stays on this "
+                                     "PC for a join of these same commits.")
                 if cur is not None and same(cur):
                     state, msg = "ERROR", (f"the preflight passed, but its ticket could not be written on {eid} (the line kept "
                                            "changing, or could not be reached); the ticket file stays on this PC")
@@ -2173,7 +2287,7 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
             return bool(lock_now_sha) and stamp == str(lock_now.get("lockId") or "")
 
         def failed_on(x: dict) -> bool:
-            return (mine(x) or free(x) or (same(x) and _has_ticket(x))) and not in_live_batch(x) \
+            return mine(x) and not in_live_batch(x) \
                 and not (isinstance(x.get("ticket"), dict) and x["ticket"].get("waived"))
 
         put = write({"ticket": None, "ticketVoid": {"at": RL._iso(RL._now()), "by": by, "pc": me["pc"],
@@ -2181,7 +2295,7 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
         if put is None:
             write({"ticketRun": ended("FAILED", msg)}, mine)   # never left reading "Checking" with no reason
         return state, msg
-    write({"ticketRun": None} if state == "NOTHING" else {"ticketRun": ended(state, msg)}, lambda x: mine(x) or free(x))
+    write({"ticketRun": None} if state == "NOTHING" else {"ticketRun": ended(state, msg)}, mine)
     return state, msg
 
 
@@ -4229,6 +4343,14 @@ def _scoped_first_enabled(*, explicit: bool | None = None, default: bool = False
 #      the re-check cannot run, the change goes through the line as before (every check under the lock). A re-check
 #      that fails takes the ticket away, as a failed preflight does: that change waits for its session, nobody else.
 #   4. A preflight runs every release gate by default (PREFLIGHT_FULL_ENV), so its ticket can be ready.
+#   5. One rule for every way to the lock (owner 2026-12-19, v19.8.0: a --solo change shipped from its own worktree
+#      went under the lock 15 h after its checks, on a main that had gained a release script, and ran every check
+#      there). Rule 3 is also asked by a session's own ship at its turn, before its take, and a change joined from the
+#      worktree that leads, --solo or not, is read like any other. The re-check is marked on the entry exactly as it was
+#      read (_recheck_snapshot), so of two sessions that ask at once one starts it and the other waits; its ticket goes
+#      on the entry only while the run marked there is that run; take leads no change whose check is running
+#      (_recheck_in_flight) and reads a batch of one again under its lock (_take_pre_lock_checks). The count on the
+#      entry is never set back, so a main that keeps moving costs EXACT_RECHECK_MAX checks, then the line as before.
 # Rules 1, 3 and 4 decide nothing about what passed: lead still reads each step's pass under the exact trees it ships,
 # so a wrong guess about "ready" only means a longer lock. Rule 2 does: it writes passes under the batch's trees, so it
 # is only as good as the reach it reads, and refuses what that reach cannot see (above). Off: ISABI_EXACT_FIRST=off
@@ -4314,18 +4436,27 @@ def _exact_ready(cwd: Path, app: Path, e: dict, mains: dict[str, str], *, now: d
     """'' when this waiting change is ready (rule 1 above): a ticket of its own whose preflight ran every release gate
     ("full", or "scoped" for a scoped change), young enough that its passes outlive a batch, kept on this PC, and run on
     main as it is now or on a main that has since gained only checks and release tools (rule 2). Else why not."""
+    return _exact_ready_cat(cwd, app, e, mains, now=now)[1]
+
+
+def _exact_ready_cat(cwd: Path, app: Path, e: dict, mains: dict[str, str], *,
+                     now: dt.datetime | None = None) -> tuple[str, str]:
+    """_exact_ready with a fixed word for the batch log beside the sentence people read: ("ready", "") or (one of
+    no_ticket, coverage, passes_absent, passes_expired, passes_undated, age, main_moved; why not)."""
     t = e.get("ticket")
     if not isinstance(t, dict) or t.get("waived"):
-        return "it has no entry ticket of its own checks"
+        return "no_ticket", "it has no entry ticket of its own checks"
     if str(t.get("level") or "") not in ("full", "scoped"):
-        return "its ticket's preflight did not run every release gate"
+        return "coverage", "its ticket's preflight did not run every release gate"
     key = str(t.get("key") or "")
+    units_raw = _read_json_file(_store_dir(PASS_DIR_ENV, "isabi-release-passes") / f"{key}.json").get("units") if key else None
+    gates_raw = _read_json_file(_gate_passes_path(key)).get("gates") if key else None
     if not key or not (_load_passes(key) or _kept_gate_count(key)):
-        return "the passes of its preflight are not kept on this PC"
+        # The sentence is the same for passes that were never here and for ones that are all too old to reuse.
+        return ("passes_expired" if (units_raw or gates_raw) else "passes_absent",
+                "the passes of its preflight are not kept on this PC")
     # Its oldest pass, read as written (one already too old counts too), not the ticket's own time: a long preflight
     # wrote its first passes an hour or more before its ticket.
-    units_raw = _read_json_file(_store_dir(PASS_DIR_ENV, "isabi-release-passes") / f"{key}.json").get("units")
-    gates_raw = _read_json_file(_gate_passes_path(key)).get("gates")
     stamps = []
     # The suites and gates a batch would reuse; never a whole-step or quick-check key an older run left in the file.
     for v in [*(v for k, v in (units_raw.items() if isinstance(units_raw, dict) else ())
@@ -4333,19 +4464,69 @@ def _exact_ready(cwd: Path, app: Path, e: dict, mains: dict[str, str], *, now: d
               *((gates_raw or {}).values() if isinstance(gates_raw, dict) else ())]:
         at = RL._parse_iso(str((v or {}).get("at") or "")) if isinstance(v, dict) else None
         if at is None:
-            return "a pass of its preflight carries no time"
+            return "passes_undated", "a pass of its preflight carries no time"
         stamps.append(at if at.tzinfo is not None else at.replace(tzinfo=dt.timezone.utc))
     if not stamps:
-        return "the passes of its preflight are not kept on this PC"
+        return "passes_absent", "the passes of its preflight are not kept on this PC"
     age_h = ((now or RL._now()) - min(stamps)).total_seconds() / 3600
     if not (-(5 / 60) <= age_h <= PASS_MAX_AGE_H - EXACT_READY_MARGIN_H):
-        return f"the oldest pass of its preflight is {age_h:.1f} h old"
+        return "age", f"the oldest pass of its preflight is {age_h:.1f} h old"
     tm = t.get("main") if isinstance(t.get("main"), dict) else {}
     for kind in ("app", "site"):
         plan, why = _exact_moved_plan(cwd, app, kind, str(tm.get(kind) or ""), str(mains.get(kind) or ""))
         if plan is None:
-            return why
-    return ""
+            return "main_moved", why
+    return "ready", ""
+
+
+def _recheck_snapshot(e: dict) -> str:
+    """What a re-check before the lock is asked on, read off one entry: its commits, its gates, the ticket it has (the
+    main and shell number it ran on, what it covered), the last re-check mark and the last check run. A mark is written
+    only on the very entry it was decided on (_exact_drive_step), so two sessions that read the same line cannot both
+    count one re-check and start it twice. Heartbeats are ignored. The batch stamp must be unchanged."""
+    t = e.get("ticket") if isinstance(e.get("ticket"), dict) else {}
+    run = _ticket_run(e)
+    change = e.get("change") if isinstance(e.get("change"), dict) else {}
+    return json.dumps({
+        "state": e.get("state"),
+        "lock": (e.get("batch") or {}).get("lockId"),
+        "controls": [e.get(k) for k in ("solo", "priority", "hold", "windowed", "windowAfter")],
+        "heads": {k: [str((e.get(k) or {}).get("branch") or ""), str((e.get(k) or {}).get("sha") or "")] for k in ("app", "site")},
+        "gates": [str(g) for g in (e.get("gates") or []) if isinstance(g, str)],
+        "ticket": {k: t.get(k) for k in ("at", "key", "main", "mainShell", "level", "scopeHash", "waived")},
+        "kind": str(change.get("kind") or ""),
+        "recheck": e.get("recheck") if isinstance(e.get("recheck"), dict) else None,
+        "run": {k: run.get(k) for k in ("at", "pc", "pid", "ended", "state", "recheck")} if run else None,
+    }, sort_keys=True, default=str)
+
+
+def _recheck_in_flight(e: dict, now: dt.datetime | None = None) -> bool:
+    """Is a check of this waiting change running, or just asked for, by the rules _exact_drive_step waits on? A run
+    that is alive and younger than EXACT_RECHECK_WAIT_MAX_S, or a re-check marked within EXACT_RECHECK_START_GRACE_S
+    whose process has not shown on the entry yet. `take` leads no such change: its full preflight would run a second
+    time, under the lock, beside the one that is already running."""
+    cur = now if now is not None else RL._now()
+    cur = cur if cur.tzinfo is not None else cur.replace(tzinfo=dt.timezone.utc)
+
+    def age_s(iso: object) -> float | None:
+        at = RL._parse_iso(str(iso or ""))
+        if at is None:
+            return None
+        return (cur - (at if at.tzinfo is not None else at.replace(tzinfo=dt.timezone.utc))).total_seconds()
+
+    run = _ticket_run(e)
+    if _ticket_run_live(run):
+        run_age = age_s(run.get("at"))
+        return run_age is None or run_age <= EXACT_RECHECK_WAIT_MAX_S
+    rc = e.get("recheck") if isinstance(e.get("recheck"), dict) else {}
+    if not int(rc.get("n") or 0) or rc.get("failed"):
+        return False
+    started = age_s(rc.get("at"))
+    t = e.get("ticket") if isinstance(e.get("ticket"), dict) else {}
+    if str(t.get("at") or "") > str(rc.get("at") or ""):
+        return False   # that re-check has ended: its ticket is on the entry (a run that passed leaves no run mark)
+    return (started is not None and -60 <= started < EXACT_RECHECK_START_GRACE_S   # noqa: PLR2004
+            and not (run and str(run.get("at") or "") >= str(rc.get("at") or "")))
 
 
 def _select_exact_first(cwd: Path, app: Path, line: list[dict], fresh: list[dict], *, solo_ids: set[str] | frozenset[str],
@@ -4369,7 +4550,7 @@ def _select_exact_first(cwd: Path, app: Path, line: list[dict], fresh: list[dict
             return False
         if not (flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1" or not is_window_held(e, now=snap_now)):
             return False
-        return _exact_ready(cwd, app, e, mains, now=snap_now) == ""
+        return not _recheck_in_flight(e, now=snap_now) and _exact_ready(cwd, app, e, mains, now=snap_now) == ""
 
     ahead: list[dict] = []
     diff_cache: dict[str, tuple[bool, dict[str, frozenset[str]], frozenset[tuple[str, str]]]] = {}
@@ -4928,12 +5109,85 @@ def _main_checkout_refusal(cwd: Path) -> str:
             "the host's driver lead; a change in line keeps its place. Only on the owner's word: --in-main-checkout.")
 
 
+def _take_pre_lock_checks(cwd: Path, app: Path, batch: dict, lock: dict, *, now: dt.datetime) -> dict:
+    """With Phase 6 on, under the lock this take holds and for the batch it has just built: what was read before the
+    lock is read once more, on the line as it is now. The one lock is kept throughout; nothing here starts a check.
+      - A change of the batch whose check before the lock is running, or was just asked for (_recheck_in_flight: the
+        very rule drive and ship wait on), is not led beside that check: the batch goes back to the line whole
+        (`entries` [] and `preLockRace`; the caller frees the lock, lead answers BUSY and its caller looks again).
+      - A batch of one change that was not led ready first (a --solo change, the leader's own change, one behind a
+        barrier of rule 1): the entry must still be the one merged (this lock's stamp, the same commits), and its
+        readiness is read again at the time of the take (ticket, coverage, age of its passes, the mains). Ready: rule 2
+        copies what it may (_transfer_exact_passes proves the trees by hash, shell number included). Anything else:
+        as before, every check under the lock. lead still reads each pass under the trees it ships.
+      - `preLock` on the batch, for the batch log: fixed words and counts only.
+    If the line cannot be read, take's normal error path unwinds the unpublished batch."""
+    line = read_line(cwd)
+    ids = [e["id"] for e in batch["entries"]]
+    for merged in batch["entries"]:
+        current = _find(line, merged["id"])
+        if (not current or current.get("state") != "waiting" or not _has_ticket(current)
+                or (current.get("batch") or {}).get("lockId") != lock["lockId"]
+                or any(current.get(k) != merged.get(k) for k in ("app", "site"))):
+            raise BatchError("The queued change or its ownership changed during assembly. Retry from the current line.")
+        if any(current.get(k) != merged.get(k) for k in ("gates", "solo", "priority", "hold", "windowed",
+                                                        "windowAfter", "change")):
+            _log_event("recheck_race", batch, ids=[merged["id"]], cat="controls_changed", runner=RUNNER_HASH)
+            return dict(batch, entries=[], preLockRace=[merged["id"]],
+                        notes=[*batch["notes"], "Release controls changed during assembly. Read the line again."])
+    flying = [i for i in ids if _recheck_in_flight(_find(line, i) or {}, now=now)]
+    if flying:
+        _log_event("recheck_race", batch, ids=flying, cat="in_flight", runner=RUNNER_HASH)
+        return dict(batch, entries=[], preLockRace=flying,
+                    notes=[*batch["notes"], f"{', '.join(flying)}: a check before the lock is running for it (or was just "
+                                            "asked for), so it is not led beside that check; the batch goes back to the line"])
+    pre: dict = {"runner": RUNNER_HASH, "lockAt": str(lock.get("acquiredAt") or RL._iso(now))}
+    if len(ids) != 1:
+        pre["reuse"] = "multi"
+        return dict(batch, preLock=pre)
+    one = batch["entries"][0]
+    cur = _find(line, one["id"])
+    rc = (cur or one).get("recheck") if isinstance((cur or one).get("recheck"), dict) else {}
+    n = int(rc.get("n") or 0)
+    notes: list[str] = []
+    more: dict = {}
+    if batch.get("exactFirst"):   # led ready first: read under this lock already (_select_exact_first)
+        reuse = "transferred" if isinstance(batch.get("passesFrom"), dict) else "trees" if batch.get("passesSkipped") else "exact"
+    elif batch.get("microLane"):
+        reuse = "micro_lane"
+    else:
+        reuse, _why = _exact_ready_cat(cwd, app, cur, _main_shas(cwd, app), now=now)
+        if reuse == "ready":
+            tr = _transfer_exact_passes(cwd, app, cur)
+            if tr.get("skipped"):
+                reuse = "trees"   # the sentence stays in the batch's notes; the batch log gets the word only
+                notes.append(f"no pass of its preflight reused: {str(tr['skipped'])[:200]}")
+            elif tr:
+                reuse = "transferred"
+                more["passesFrom"] = tr
+                notes.append(
+                    f"main gained only checks or release tools since this change's preflight ({len(tr.get('moved') or [])} "
+                    f"file(s)): {tr.get('units', 0)} step and {tr.get('gates', 0)} gate pass(es) it kept are reused, "
+                    f"{tr.get('rerunCount', 0)} check(s) those files reach run again")
+            else:
+                reuse = "exact"
+                notes.append("its full preflight ran on the code this batch ships: the lock runs only what has not passed "
+                             "on these trees")
+    hit = reuse in ("exact", "transferred")
+    pre.update(reuse=reuse, n=n, discarded=n if not hit else max(0, n - 1))
+    if n and rc.get("at"):
+        pre["requestedAt"] = str(rc.get("at"))
+    return dict(batch, **more, preLock=pre, notes=[*batch["notes"], *notes])
+
+
 def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int = RL.DEFAULT_TTL_MIN,
          quiet: bool = False, max_changes: int | None = None, flush_window: bool = False,
-         scoped_first: bool | None = None) -> dict:
+         scoped_first: bool | None = None, pre_lock: bool = False) -> dict:
     """Lead a batch: take the release lock and merge the first changes waiting in the line, at most batch_cap() of
     them (see _pick_batch); the rest stay in line for the next batch. Raises RL.LockError (not a BatchError) when
-    another session holds the lock."""
+    another session holds the lock.
+    `pre_lock` (a ship's own take; drive's lead has it through the handoff): what was read before the lock is read
+    again under it (_take_pre_lock_checks). It never changes which changes this take picks."""
     holder = holder.strip()
     if not holder:
         raise BatchError("--holder is needed (who is releasing)")
@@ -5115,6 +5369,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
             batch["left_out"] = [x for x in exact_left if x["id"] not in seen_left] + list(batch.get("left_out") or ())
         if flush_window:
             batch["flushWindow"] = True
+        if batch["entries"] and _exact_first_enabled(explicit=True if pre_lock else None, default=False):
+            batch = _take_pre_lock_checks(cwd, app, batch, lock, now=RL._now())
     except BaseException:
         _give_up(cwd, lock["lockId"])
         raise
@@ -5959,11 +6215,311 @@ def abort_by_hand(cwd: Path = ISABI_ROOT) -> None:
     _write_local_json(cwd, MOVED_BACK_FILE, None)
 
 
+# ------------------------------------------------------------------------------------------------------ preflight first
+#
+# Owner 2026-12-19. `ship --preflight-first` is one command for "check this change, and ship it if it passes": the
+# session's own ship runs the change's full preflight (the existing one, nothing new) and then its usual join. Only on
+# that flag. A plain `preflight` still only checks and writes a ticket; nothing here watches for tickets, and there is
+# no job that joins a change later on its own.
+#   - What was asked for is exact commits. The request reads each branch on the remote before it starts and keeps the
+#     commits in its receipt; it reads them again after the preflight, and join reads them a third time itself
+#     (_intent): another commit, a branch that reached main meanwhile, or one more branch is a refusal, whatever
+#     ticket those other commits may have. Never with --force or --no-ticket.
+#   - One receipt per request, on this PC (SHIP_REQUEST_DIR_ENV/<token>/receipt.json), worked on by one process at a
+#     time (the claim a preflight folder uses). The token is printed (REQUEST:) and given again with --request to carry
+#     the same request on after a cut-off command; a second process of it waits, a token over SHIP_REQUEST_MAX_AGE_H
+#     old, or one without a readable local receipt, is refused.
+#   - The entry is created under the request's own id, planned and written in the receipt before the line is touched,
+#     and carries the token. Once that id is planned the request never creates again: a later run only reads the line
+#     (the entry is there: carry on waiting for it, whatever its state; if absent, require evidence of live delivery
+#     before reporting SHIPPED). So an entry that was removed, left out or held is never put back or changed by a retry.
+#   - What is in line already stays as it is: the same commits waiting with a ticket (or being checked or
+#     released) are waited for as they are, with no second preflight and no change to them; another session's entry,
+#     other commits of the branch, or a left-out entry is a refusal, where a plain join would replace it.
+#   - Use plain ship for release tools and checks. A retry must never enter the separate tools push path.
+SHIP_REQUEST_DIR_ENV = "ISABI_SHIP_REQUEST_DIR"   # where requests keep their receipts (default ~/.theo/isabi-ship-requests)
+SHIP_REQUEST_RECEIPT = "receipt.json"
+SHIP_REQUEST_MAX_AGE_H = 24      # a request is carried on with its token this long (a ticket's own age at a join)
+SHIP_REQUEST_KEEP_DAYS = 3       # receipts older than this are cleared when a new request starts
+_SHIP_REQUEST_RE = re.compile(r"^(\d{8}T\d{6}Z)-([0-9a-f]{8,32})$")
+_LAST_SHIP_REQUEST: list[str] = [""]   # the token of the last ship --preflight-first (the command prints it)
+
+
+def _ship_request_parts(cwd: Path, app: Path, app_branch: str, site_branch: str) -> dict[str, dict]:
+    """The commits the named branches hold on the remote now, as join reads them: {kind: {branch, sha}}, without a
+    branch whose commit is on main already."""
+    parts: dict[str, dict] = {}
+    for kind, branch, repo in (("app", app_branch, app), ("site", site_branch, cwd)):
+        if not branch:
+            continue
+        sha = _remote_branch(repo, branch, "isabi-app" if kind == "app" else "isabi")
+        _fetch_main(repo)
+        if not RL._in(repo, sha, f"{RL.REMOTE}/main"):
+            parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
+    return parts
+
+
+def _request_ticket(ticket: dict | None, token: str, began: str | None) -> bool:
+    """A standalone ticket can finish during an authorized request. Only its own full run counts."""
+    if (not ticket or ticket.get("waived") or ticket.get("level") != "full"
+            or not token or ticket.get("shipRequest") != token):
+        return False
+    try:
+        stamps = [RL._parse_iso(str(value or "")) for value in (began, ticket.get("startedAt"), ticket.get("at"))]
+        return all(stamps) and stamps[0] <= stamps[1] <= stamps[2]
+    except (TypeError, ValueError):
+        return False
+
+
+def _ship_request_in_line(cwd: Path, parts: dict, holder: str) -> dict | None:
+    """What the line already holds for these branches, before a request spends a preflight or joins. The entry to wait
+    for as it is (the same commits, waiting with a ticket, being checked or being released), or None (nothing of
+    the branch waits).
+    Raises for what a plain join would replace or take over: a request never does."""
+    lock_sha, lock, line = read_state(cwd)
+    joined_here = _local_json(cwd, JOINED_FILE)
+    for old in line:
+        same = [k for k in parts if (old.get(k) or {}).get("branch") == parts[k]["branch"]]
+        if not same or old.get("state") not in ("waiting", "left_out"):
+            continue
+        name = f"{old['id']} ({parts[same[0]]['branch']})"
+        if old["id"] not in joined_here and old.get("holder") != holder:
+            raise BatchError(f"{name} belongs to {old.get('holder', '?')}: only that session joins it again or clears it. "
+                             "Nothing was checked or joined.")
+        unchanged = all((old.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
+        if old.get("state") == "waiting" and unchanged:
+            in_live = bool(lock_sha) and (old.get("batch") or {}).get("lockId") == lock.get("lockId")
+            if old.get("ticket") or in_live or _ticket_run_live(_ticket_run(old)):
+                return old
+            # Do not turn a pre-existing entry into a new shipment if it is withdrawn during preflight.
+            raise BatchError(f"{name} is already waiting without a ticket. Check it with ticket --id {old['id']}.")
+        raise BatchError(f"{name} is {'left out' if old.get('state') == 'left_out' else 'in line with other commits'}, and a "
+                         "--preflight-first request never replaces or revives an entry of its branch. Nothing was checked "
+                         "or joined. Clear it first (leave --id), or use the usual preflight and ship.")
+    return None
+
+
+def _ship_request_prune(store: Path) -> None:
+    """Receipts older than SHIP_REQUEST_KEEP_DAYS go. Best effort."""
+    try:
+        cutoff = time.time() - SHIP_REQUEST_KEEP_DAYS * 86400
+        for d in list(store.iterdir())[:400]:
+            if d.is_dir() and _SHIP_REQUEST_RE.match(d.name) and d.stat().st_mtime < cutoff \
+                    and not (d / PREFLIGHT_CLAIM).exists():
+                receipt = d / SHIP_REQUEST_RECEIPT
+                if not d.is_symlink() and d.resolve().parent == store.resolve() and _read_json_file(receipt).get("token") == d.name:
+                    receipt.unlink()
+                    d.rmdir()
+    except OSError:
+        pass
+
+
+def _ship_preflight_first(cwd: Path, app: Path, *, holder: str, summary: str, app_branch: str, site_branch: str,
+                          gates: tuple[str, ...] | list[str], solo: bool, log_note: str, change: str, windowed: bool,
+                          urgent: bool, priority: bool, request: str, quiet: bool) -> tuple[str, str, dict | None]:
+    """One request of `ship --preflight-first` (see above). ("ENTRY", "", entry): the change is in line, ship carries on
+    as after its join. Else (state, message, None): WAITING (another process works on this request, or the PC is on
+    battery), FAILED / CLASH (its preflight; nothing was joined), SHIPPED / GONE (an earlier run of this request joined
+    it, and the entry has left the line). Raises BatchError for a refusal: nothing was joined."""
+    now = RL._now()
+    token = "".join(str(request or "").split())
+    given = bool(token)
+    if not given:
+        token = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:12]}"
+    m = _SHIP_REQUEST_RE.match(token)
+    try:
+        made = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc) if m else None
+    except ValueError:
+        made = None
+    if made is None:
+        raise BatchError("--request takes the token a --preflight-first ship printed (REQUEST: <UTC time>-<hex>).")
+    age_s = ((now if now.tzinfo is not None else now.replace(tzinfo=dt.timezone.utc)) - made).total_seconds()
+    if not -300 <= age_s <= SHIP_REQUEST_MAX_AGE_H * 3600:   # noqa: PLR2004
+        how_old = "dated in the future" if age_s < 0 else f"over {SHIP_REQUEST_MAX_AGE_H} hours old"
+        raise BatchError(f"request {token} is not carried on: its token is {how_old}. See status for what is in line, "
+                         "and start a new request (the same command without --request).")
+    store = _store_dir(SHIP_REQUEST_DIR_ENV, "isabi-ship-requests")
+    req_dir = store / token
+    if given and not _read_json_file(req_dir / SHIP_REQUEST_RECEIPT):
+        raise BatchError(f"request {token} has no readable receipt on this PC. Check the original checkout and queue.")
+    _LAST_SHIP_REQUEST[0] = token
+    if not given:
+        _ship_request_prune(store)
+    req_dir.mkdir(parents=True, exist_ok=True)
+    claim = req_dir / PREFLIGHT_CLAIM
+    try:
+        _preflight_claim(req_dir, request=True)   # one process per request on this PC; a claim left by a process that is gone is taken over
+    except BatchError:
+        _host, other_pid = _claim_owner(_read_json_file(claim))
+        return "WAITING", (f"request {token} is being worked on here already (process {other_pid or '?'}): nothing is "
+                           f"started twice. Run the same command with --request {token} again to see how it ended."), None
+    try:
+        return _ship_request_run(cwd, app, token, req_dir / SHIP_REQUEST_RECEIPT, holder=holder, summary=summary,
+                                 app_branch=app_branch, site_branch=site_branch, gates=gates, solo=solo, log_note=log_note,
+                                 change=change, windowed=windowed, urgent=urgent, priority=priority, quiet=quiet)
+    finally:
+        with contextlib.suppress(OSError):
+            if _claim_owner(_read_json_file(claim)) == (socket.gethostname(), os.getpid()):
+                claim.unlink()
+
+
+def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder: str, summary: str, app_branch: str,
+                      site_branch: str, gates: tuple[str, ...] | list[str], solo: bool, log_note: str, change: str,
+                      windowed: bool, urgent: bool, priority: bool, quiet: bool) -> tuple[str, str, dict | None]:
+    """The steps of one request, under its claim. The receipt is written before each step that the next run must know
+    of, so a run cut off anywhere is carried on, or ended, from what the receipt and the line say."""
+    def say(text: str) -> None:
+        if not quiet:
+            print(text, flush=True)
+
+    def iso() -> str:
+        return RL._iso(RL._now())
+
+    rc = _read_json_file(receipt)
+    if not rc and receipt.exists():
+        raise BatchError("Unreadable shipment receipt. Check the original request and queue.")
+
+    def keep(**more) -> None:
+        nonlocal rc
+        rc = {k: v for k, v in {**rc, **more}.items() if v is not None}
+        _write_json_atomic(receipt, rc)
+
+    def ended(state: str, why: str) -> None:
+        keep(stage="ENDED", ended={"state": state, "at": iso(), "why": why})
+        _log_event("preflight_first", {"lockId": "", "holder": holder, "version": ""}, request=token, cat=why,
+                   stage=state, requestedAt=rc.get("requestedAt"), preflightStartAt=rc.get("preflightStartAt"),
+                   preflightEndAt=rc.get("preflightEndAt"), runner=RUNNER_HASH)
+
+    again = "Start a new request if it should still ship (the same command without --request)."
+    intent = hashlib.sha256(json.dumps(
+        [holder.strip(), app_branch.removeprefix("origin/").removeprefix("refs/heads/"),
+         site_branch.removeprefix("origin/").removeprefix("refs/heads/"), sorted(str(g) for g in gates), bool(solo),
+         bool(priority), bool(windowed), bool(urgent), str(change or "").strip().lower()]).encode()).hexdigest()[:16]
+    if rc and (rc.get("v") != 1 or rc.get("token") != token or not isinstance(rc.get("parts"), dict)):
+        raise BatchError(f"the receipt of request {token} cannot be read ({receipt}): nothing is done from it. {again}")
+    if rc and rc.get("intent") != intent:
+        raise BatchError(f"request {token} was made with another command (holder, branches, gates or flags differ): a "
+                         "token only carries on the request it was printed for.")
+
+    # 1. A request that reached its join only reads the line from then on: nothing is created a second time.
+    if rc.get("entryId"):
+        there = next((e for e in read_line(cwd) if e["id"] == rc["entryId"]), None)
+        if there is not None:
+            if (_intent_parts_moved(rc["parts"], there)
+                    or (not rc.get("adopted") and (there.get("request") or {}).get("token") != token)):
+                raise BatchError("The recorded queue entry no longer matches this shipment request.")
+            if there.get("state") == "waiting" and not rc.get("joinedAt"):
+                keep(stage="JOINED", joinedAt=iso())
+            say(f"REQUEST: {token} joined {there['id']} already ({there.get('state')}): nothing is joined again.")
+            return "ENTRY", "", there
+        if _parts_on_main(cwd, rc["parts"]):
+            # An interrupted publication may have advanced main before verification.
+            _, lock = RL.read_remote_lock(cwd)
+            live, _ = _live_evidence(cwd, rc["parts"], (lock or {}).get("deployed") or [])
+            if not live:
+                return "WAITING", f"Request {token} is on main. Live delivery is unconfirmed. Nothing was requeued.", None
+            if not rc.get("ended"):
+                ended("SHIPPED", "verified_after_removal")
+            return "SHIPPED", f"Request {token} is on main and live. Nothing was requeued.", None
+        if not rc.get("ended"):
+            ended("GONE", "entry_absent")
+        return "GONE", (f"request {token}: its entry {rc['entryId']} is not in the line "
+                        f"({'removed or cleared since it joined' if rc.get('joinedAt') else 'its join was cut off, and nothing of it is there'}), "
+                        f"and a request never joins a second time. {again}"), None
+
+    # 2. A request that ended is not done again.
+    if isinstance(rc.get("ended"), dict):
+        end_state, end_at = str(rc["ended"].get("state") or ""), str(rc["ended"].get("at") or "?")
+        text = f"request {token} ended at {end_at} ({rc['ended'].get('why') or end_state}): nothing is done again for it. {again}"
+        if end_state in ("FAILED", "CLASH"):
+            return end_state, text, None
+        raise BatchError(text)
+
+    # 3. Authorization: the exact commits the branches hold on the remote, and the line as it is.
+    parts_now = _ship_request_parts(cwd, app, app_branch, site_branch)
+    if not rc:
+        if not parts_now:
+            raise BatchError("everything named is already on origin/main: nothing to release.")
+        if _tools_lane_by_name(cwd, parts_now):
+            raise BatchError("For a tools-only change use plain ship. The tools lane checks it before pushing.")
+        waits = _ship_request_in_line(cwd, parts_now, holder)
+        keep(v=1, token=token, intent=intent, requestedAt=iso(), parts=parts_now, stage="AUTHORIZED")
+        say(f"REQUEST: {token} (" + "; ".join(f"{'isabi-app' if k == 'app' else 'isabi'} {p['branch']} at {p['sha'][:7]}"
+                                              for k, p in parts_now.items())
+            + f"). If this command is cut off, run it again with --request {token}: the same request carries on.")
+    else:
+        moved = _intent_parts_moved(rc["parts"], parts_now)
+        if moved:
+            ended("REFUSED", "branch_moved")
+            raise BatchError(f"nothing was joined: {moved}. Request {token} was for those exact commits. {again}")
+        waits = _ship_request_in_line(cwd, rc["parts"], holder)
+    want = rc["parts"]
+    if waits is not None:
+        if (_intent_parts_moved(want, waits)
+                or set(_validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))) - set(waits.get("gates") or [])
+                or (solo and not waits.get("solo")) or (priority and not _priority(waits))
+                or (windowed and not waits.get("windowed"))):
+            raise BatchError("A queued change has different controls or checks. Resolve that entry first.")
+        keep(stage="JOINED", entryId=waits["id"], adopted=True, joinedAt=iso())
+        say(f"REQUEST: {token}: {waits['id']} is in line with these commits already: it is waited for as it is (no second "
+            "preflight, nothing changed on it).")
+        return "ENTRY", "", waits
+
+    # 4. Its own full preflight (the existing one), unless this request's ticket is on record: a run cut off after it.
+    # Only a ticket written since this request's own preflight was started (the receipt says when): a request that has
+    # not started one yet always runs it, however fresh a ticket of these commits already is.
+    t_have = _read_json_file(_ticket_path(want))
+    if not (t_have.get("v") == STORE_V and _request_ticket(t_have, token, rc.get("preflightStartAt"))
+            and all(str(t_have.get(k) or "") == str((want.get(k) or {}).get("sha") or "") for k in ("app", "site"))):
+        keep(stage="PREFLIGHT", preflightStartAt=iso(), preflightEndAt=None)
+        state, msg = preflight(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch,
+                               gates=gates, full=True, quiet=quiet, log_note=log_note, change=change, priority=priority,
+                               tools_lane=False, _request_token=token)
+        keep(preflightEndAt=iso(), preflight=state)
+        if state == "BATTERY":
+            return "WAITING", f"{msg} Nothing was joined. On AC, run the same command with --request {token}.", None
+        if state == "NOTHING":
+            ended("REFUSED", "on_main")
+            raise BatchError("everything named is already on origin/main: nothing to release.")
+        if state != "PASSED":
+            ended(state if state in ("FAILED", "CLASH") else "FAILED", "preflight")
+            return (state if state in ("FAILED", "CLASH") else "FAILED"), f"{msg} Nothing was joined: request {token} ends here.", None
+    keep(stage="TICKET")
+
+    # 5. Authorization again, on the branches as they are after the checks (join reads them once more itself).
+    moved = _intent_parts_moved(want, _ship_request_parts(cwd, app, app_branch, site_branch))
+    if moved:
+        ended("REFUSED", "branch_moved")
+        raise BatchError(f"nothing was joined: {moved}. The checks ran on the commits request {token} was for, and the "
+                         f"branch is not at them any more. {again}")
+
+    # 6. The join, under the request's own id, planned in the receipt before the line is written.
+    plan = {"token": token, "requestedAt": str(rc.get("requestedAt") or ""), "parts": want,
+            "preflightStartAt": rc["preflightStartAt"],
+            "entryId": f"{RL._now().strftime('%Y%m%dT%H%M%SZ')}-{hashlib.sha256(token.encode()).hexdigest()[:12]}"}
+    keep(stage="JOINING", entryId=plan["entryId"], joinPlannedAt=iso())
+    try:
+        entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates,
+                     quiet=quiet, solo=solo, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
+                     priority=priority, _intent=plan)
+    except RL.LockError:
+        if not plan.get("writing"):   # refused before the line was written: the plan is taken back, nothing is in doubt
+            keep(stage="TICKET", entryId=None, joinPlannedAt=None)
+        raise
+    keep(stage="JOINED", entryId=entry["id"], joinedAt=iso(),
+         adopted=True if (entry.get("request") or {}).get("token") != token else None)
+    _log_event("preflight_first", {"lockId": "", "holder": holder, "version": ""}, ids=[entry["id"]], request=token,
+               stage="JOINED", requestedAt=rc.get("requestedAt"), preflightStartAt=rc.get("preflightStartAt"),
+               preflightEndAt=rc.get("preflightEndAt"), joinedAt=rc.get("joinedAt"), runner=RUNNER_HASH)
+    return "ENTRY", "", entry
+
+
 def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), version: str = "", wait_s: int = DEFAULT_WAIT_S, poll_s: int | None = None,
          quiet: bool = False, force: bool = False, max_changes: int | None = None,
          solo: bool = False, log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False,
-         priority: bool = False, tools_lane: bool = False) -> tuple[str, str, dict | None]:
+         priority: bool = False, tools_lane: bool = False, preflight_first: bool = False,
+         request: str = "") -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
     steps; the ship command starts lead for them, this function never does: see "ship leads what it takes"),
@@ -5977,6 +6533,13 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
         raise BatchError("--windowed and --urgent cannot be combined")
     if windowed and priority:
         raise BatchError("--windowed and --priority cannot be combined")
+    if request and not preflight_first:
+        raise BatchError("--request carries on a --preflight-first request: give both.")
+    if preflight_first and not _tickets_on():
+        raise BatchError("--preflight-first requires entry tickets.")
+    if preflight_first and (force or str(no_ticket or "").strip()):
+        raise BatchError("--preflight-first ships a change on its own checks: it cannot be combined with --force or "
+                         "--no-ticket.")
     batch_cap(max_changes)  # a bad limit stops here, before the change joins the line
     _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))
     app = app_root(cwd)
@@ -5985,20 +6548,31 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
     _LAST_SHIP_ENTRY_ID[0] = ""
     _LAST_SHIP_TOOLS_LANE[0] = False
     _LAST_SHIP_TOOK[0] = False
+    _LAST_SHIP_REQUEST[0] = ""
     own = _own_batch(cwd, *RL.read_remote_lock(cwd))
     if own:
         return own[0], own[1], (_local_json(cwd, BATCH_FILE) or None) if own[0] == "LEADER" else None
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
-    if tools_lane:
+    # A retry must reconcile its original receipt even if the branch now names tools only.
+    if tools_lane and not preflight_first:
         lane = _tools_lane(cwd, holder=holder, app_branch=app_branch, site_branch=site_branch, gates=gates, push=True,
                            wait_s=wait_s, poll_s=poll_s, quiet=quiet)
         if lane is not None:   # release tools and checks only: never in the line
             _LAST_SHIP_TOOLS_LANE[0] = True
             return ("WAITING" if lane[0] in ("BATTERY", "HELD") else lane[0]), lane[1], None
-    entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, quiet=quiet,
-                 force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
-                 priority=priority)
+    if preflight_first:
+        # Only here, on the flag: its full preflight first, then the join of exactly what was checked ("preflight first").
+        pf_state, pf_msg, pf_entry = _ship_preflight_first(
+            cwd, app, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, solo=solo,
+            log_note=log_note, change=change, windowed=windowed, urgent=urgent, priority=priority, request=request, quiet=quiet)
+        if pf_entry is None:
+            return pf_state, pf_msg, None
+        entry = pf_entry
+    else:
+        entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates,
+                     quiet=quiet, force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change,
+                     windowed=windowed, urgent=urgent, priority=priority)
     _LAST_SHIP_ENTRY_ID[0] = entry["id"]
     if windowed and not urgent and is_window_held(entry) and not _hold_pick(cwd, app, _waiting(read_line(cwd)), fetch=False):
         return ("WINDOWED", f"queued for the next Asia/Beirut release window ({entry.get('windowAfter')}) or next urgent batch.", None)
@@ -6019,8 +6593,27 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
             return "WAITING", (f"{msg} This PC runs on battery, so it takes no batch (browser suites time out on battery): "
                                "your change keeps its place; the host's driver or another PC leads, or run the same "
                                "command again on AC."), None
+        if _exact_first_enabled(default=True):
+            # Checked before the lock, as drive does (_exact_drive_step, one rule for both): when the one change this
+            # take would lead is not ready on main as it is now, its full preflight runs again first, in the
+            # background, and no lock is taken meanwhile. On unless ISABI_EXACT_FIRST=off.
+            try:
+                turn_line = _waiting(read_line(cwd))
+            except RL.LockError as exc:
+                if not _is_net_error(str(exc)):
+                    raise
+                turn_line = []
+            if turn_line and _exact_drive_step(cwd, app, turn_line, holder=holder,
+                                               say=(lambda _t: None) if quiet else (lambda t: print(t, flush=True)),
+                                               max_changes=max_changes, via="ship") == "wait":
+                if _mono() >= deadline:
+                    return "WAITING", (f"{entry['id']} waits for a check before the lock: the change this turn would lead "
+                                       "is being checked again on main as it is now, in the background on a PC of the "
+                                       "line, and no release lock is held meanwhile. Your change keeps its place."), None
+                _sleep(max(0, _resolve_poll_s(cwd, poll_s)))
+                continue
         try:
-            batch = take(cwd, holder=holder, version=version, quiet=quiet, max_changes=max_changes)
+            batch = take(cwd, holder=holder, version=version, quiet=quiet, max_changes=max_changes, pre_lock=True)
         except BatchError:
             raise
         except RL.LockError as exc:  # another waiter took the lock first, or an expired lock cannot be taken yet
@@ -6648,8 +7241,12 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
         raise refuse(f"its preflight used scoped fast-track, which is disabled ({RS.FAST_TRACK_ENV}=off)")
     out_ticket = {"at": str(t.get("at") or ""), "key": str(t.get("key") or ""), "mainShell": then_shell,
                   "main": {k: str(main.get(k) or "") for k in ("app", "site")}, "level": str(t.get("level") or "")}
+    if t.get("shipRequest"):
+        out_ticket["shipRequest"] = str(t["shipRequest"])
     if t.get("scopeHash"):
         out_ticket["scopeHash"] = str(t["scopeHash"])
+    if isinstance(t.get("startedAt"), str) and RL._parse_iso(t["startedAt"]) is not None:
+        out_ticket["startedAt"] = t["startedAt"]   # when its preflight was started (`at` is when it ended)
     if isinstance(t.get("preflightSecs"), (int, float)) and not isinstance(t.get("preflightSecs"), bool):
         out_ticket["preflightSecs"] = round(float(t["preflightSecs"]), 1)
     if isinstance(t.get("browserQueuedSecs"), (int, float)) and not isinstance(t.get("browserQueuedSecs"), bool):
@@ -6676,7 +7273,7 @@ def _claim_owner(doc: dict) -> tuple[str, int]:
         return str(doc.get("host") or ""), 0
 
 
-def _preflight_claim(root: Path) -> None:
+def _preflight_claim(root: Path, *, request: bool = False) -> None:
     """One preflight per set of commits on this PC. The claim file is made only if it is not there; one left by a
     process that is gone is cleared and the claim made again. Raises BatchError when another preflight of the same
     commits is running here."""
@@ -6688,11 +7285,12 @@ def _preflight_claim(root: Path) -> None:
         except FileExistsError:
             other = _read_json_file(claim)
             host, pid = _claim_owner(other)
-            if (host, pid) == me:
+            if (host, pid) == me and not request:
                 return
             since = RL._parse_iso(str(other.get("at") or ""))
             too_old = since is not None and (RL._now() - since).total_seconds() > PREFLIGHT_CLAIM_MAX_H * 3600
-            if host == me[0] and pid and _pid_alive(pid) and not too_old:
+            # The request owns a single join time (the FIFO position). Never take it from a live process.
+            if host == me[0] and pid and _pid_alive(pid) and (request or not too_old):
                 raise BatchError(f"a preflight of these same commits is already running here (process {pid}, since "
                                  f"{other.get('at', '?')}): let it finish; its result and ticket are the same. (Its claim "
                                  f"is {claim}: delete that file if no preflight is running.)") from None
@@ -7305,11 +7903,28 @@ def _check_preflight_inputs(cwd: Path, app: Path, parts: dict, main: dict, ver: 
         raise _RebuildPreflight("The release version changed during preflight.")
 
 
+def _check_preflight_change(cwd: Path, app: Path, parts: dict) -> None:
+    """The change's own branches, read on the remote now: each must still be at the commit being checked. For a
+    preflight whose reservation only watches (shadow): it reads its inputs inside the host slot too, and a change that
+    moved, or cannot be read, ends it there with no ticket (the passes it kept stay, by trees)."""
+    for kind, repo in (("site", cwd), ("app", app)):
+        part = parts.get(kind)
+        if not part:
+            continue
+        ref = f"refs/heads/{part['branch']}"
+        tips = {r: s for s, r in (ln.split() for ln in _out(["ls-remote", RL.REMOTE, ref], repo, timeout=150).splitlines()
+                                  if len(ln.split()) == 2)}   # noqa: PLR2004
+        if tips.get(ref) != part["sha"]:
+            raise BatchError("The change moved during preflight. Retry with the current branches.")
+
+
 def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_branch: str = "", site_branch: str = "",
               gates: tuple[str, ...] | list[str] = (), full: bool | None = None, retries: int = 1, keep: bool = False,
               quiet: bool = False, log_note: str = "", change: str = "", priority: bool = False,
-              tools_lane: bool = False, _queued: dict | None = None) -> tuple[str, str]:
-    """The entry ticket of one change (see "entry tickets" above). `priority`: the owner put this change first in line
+              tools_lane: bool = False, _queued: dict | None = None, _lease=None, _request_token: str = "") -> tuple[str, str]:
+    """The entry ticket of one change (see "entry tickets" above). `_lease` (ticket_entry: is the check run marked on
+    the entry in line still this one?): asked inside the host slot and before the ticket is written; a run that lost
+    its mark to another one writes no ticket. `priority`: the owner put this change first in line
     ("owner priority jump"), so this preflight goes ahead of other sessions' for the host slot and the browser seats;
     read from the line by itself when the change already waits there with the mark. `tools_lane` (the preflight
     command asks for it): a change of release tools and checks only runs the checks of "the tools lane" instead, with
@@ -7324,6 +7939,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             print(text, flush=True)
 
     holder = holder.strip() or "preflight"
+    pf_started_at = RL._iso(RL._now())   # on the ticket beside its end (`at`): when this preflight was started
     if not app_branch and not site_branch:
         raise BatchError("name what to check: --app-branch (isabi-app) and/or --site-branch (isabi)")
     # Phase 6 (owner 2026-12-12): every release gate by default for a change that is not scoped, so its ticket is ready
@@ -7411,10 +8027,21 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     if enforce and first:
         reservation = RR.Reservation("shadow")
         say("[preflight] owner priority: isolated tests can run alongside an ordinary reservation")
-    if enforce and _queued and RR.submission_id(_queued) != RR.submission_id(parts):
+    if _queued and any((_queued.get(k) or {}).get("sha") != (parts.get(k) or {}).get("sha") for k in ("app", "site")):
         raise BatchError("The queued change moved before preflight. Retry with the current branches.")
     root.mkdir(parents=True, exist_ok=True)
     _preflight_claim(root)
+
+    def watched_inputs() -> None:
+        """Not enforced: the same inputs are still read at the two moments that decide a ticket, inside the host slot
+        (attempt) and right before it is written (validate). Fail closed: a change that moved, or a run that lost its
+        mark on the entry in line, writes nothing. A main that moved is left to the rules as they are (the slot's own
+        look at it below, and the check before the lock)."""
+        if reservation:   # shadow: enforcement reads all of it at every step (_check_preflight_inputs)
+            _check_preflight_change(cwd, app, parts)
+        if _lease is not None and not _lease():
+            raise BatchError("This check is no longer the one marked on the change in line (another run took its "
+                             "place, or the change left the line). Discarding the result.")
 
     def run(slot_held: bool = False):
         """The preflight's steps, as a generator. It merges main plus this change and runs the seconds-fast static
@@ -7494,13 +8121,15 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             units.insert(max((n + 1 for n, u in enumerate(units) if u["step"] == "static"), default=0), bf_unit)
         tkey, trees = _trees_key(wt_site, wt_app)
 
-        def validate() -> None:
+        def validate(final: bool = False) -> None:
             if enforce:
                 _check_preflight_inputs(cwd, app, parts, main, ver, version_level)
                 if not tkey or _trees_key(wt_site, wt_app)[0] != tkey:
                     raise BatchError("The preflight trees changed. Discarding the result.")
                 if reservation.enforced:
                     reservation.check()
+            elif final:
+                watched_inputs()
 
         if reservation:
             reservation.version = shell
@@ -7810,10 +8439,12 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                   "preflightSecs": round(max(0.0, _mono() - pf_t0), 1),
                   "browserQueuedSecs": pf_browser_queued,
                   **({"gateQueuedSecs": dict(sorted(pf_gate_queued.items(), key=lambda kv: (-kv[1], kv[0])))} if pf_gate_queued else {}),
-                  "gates": cleaned_gates, "at": RL._iso(RL._now()), "by": holder, "pc": socket.gethostname()}
+                  **({"shipRequest": _request_token} if _request_token else {}),
+                  "gates": cleaned_gates, "startedAt": pf_started_at, "at": RL._iso(RL._now()), "by": holder,
+                  "pc": socket.gethostname()}
         if reservation and not in_slot:   # even an all-static ticket needs a current fence
             reservation.claim(DEFAULT_PREFLIGHT_SLOT_WAIT_S)
-        validate()
+        validate(final=True)
         if reservation and reservation.enforced:
             # Do not expose a ticket even briefly if READY loses the race to adoption.
             reservation.finish("READY", "Preflight passed")
@@ -7853,6 +8484,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             with _acquire_host_preflight_slot(root.parent, slug=slug, branch=name, holder=holder, say=say, priority=first):
                 for repo in (cwd, app):
                     _fetch_main(repo)
+                if not enforce:
+                    watched_inputs()
                 now_main = _main_shas(cwd, app)
                 if any(now_main[k] != str(merged_on.get(k) or "") for k in ("app", "site")):
                     if reservation:
@@ -7916,7 +8549,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         steps.close()
         if not keep:
             _preflight_cleanup(cwd, app, root)
-    if state == "FAILED":
+    if state == "FAILED" and _lease is None:
+        # A queued run voids its entry with its own ownership check in ticket_entry.
         msg += _void_entry_tickets(cwd, parts, by=holder, why=msg)
     return state, msg
 
@@ -10785,6 +11419,11 @@ def _log_event(event: str, batch: dict, **more) -> None:
     """One line in the batch log for what did not ship: a failed step, a retry, changes set aside, a change left out,
     a check that fails on main. A line for a batch that went live has no `event` key. Best effort."""
     # `of` / `inBatch`, not `version` / `changes`: a count of what shipped never has to tell these lines apart.
+    if event in {"preflight_first", "recheck", "recheck_resume", "recheck_race"}:
+        # Timings need only opaque queue IDs, category codes, counters and UTC stamps.
+        _log_batch({"at": RL._iso(RL._now()), "event": event,
+                    **{k: v for k, v in more.items() if v is not None and k not in ("request", "note")}})
+        return
     _log_batch({"at": RL._iso(RL._now()), "event": event, "of": batch.get("shell") or "", "lockId": batch.get("lockId"),
                 "holder": batch.get("holder"), "pc": socket.gethostname(), "inBatch": len(batch.get("entries") or []),
                 **{k: v for k, v in more.items() if v is not None and v != "" and v != [] and v != {}}})
@@ -11006,6 +11645,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 return end("BUSY", str(exc).splitlines()[0])
             raise
         if not batch["entries"]:
+            if batch.get("preLockRace"):
+                # Let drive read the controls and running checks again on its usual clock.
+                return end("BUSY", "A check is in progress or release controls changed. The lock is free. Retry from the line.",
+                           left_out=batch.get("left_out") or [])
             return end("NOTHING", "no change to release; the release lock is free.", left_out=batch.get("left_out") or [])
     batch, lock = _leading(cwd)
     if _trees_off(batch):
@@ -11847,13 +12490,28 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         tk = e.get("ticket") if isinstance(e.get("ticket"), dict) else {}
         pf_secs = round(float(tk["preflightSecs"]), 1) if isinstance(tk.get("preflightSecs"), (int, float)) and not isinstance(tk.get("preflightSecs"), bool) else None
         pf_bq = round(float(tk["browserQueuedSecs"]), 1) if isinstance(tk.get("browserQueuedSecs"), (int, float)) and not isinstance(tk.get("browserQueuedSecs"), bool) else None
-        entry_rows.append({
+        row = {
             "id": e["id"],
             "holder": str(e.get("holder") or ""),
             "queueSecs": q_secs,
             "preflightSecs": pf_secs,
             "browserQueuedSecs": pf_bq,
-        })
+        }
+        # The same clock readings as moments (UTC), each only when the entry carries it: joined, its preflight's start
+        # and end (the ticket's own), and the batch's take.
+        for row_key, stamp_raw in (("queuedAt", e.get("queuedAt")), ("preflightStartAt", tk.get("startedAt")),
+                                   ("preflightEndAt", tk.get("at")), ("takenAt", eb.get("takenAt"))):
+            if isinstance(stamp_raw, str) and RL._parse_iso(stamp_raw) is not None:
+                row[row_key] = stamp_raw
+        row["priority"] = bool(_priority(e))
+        row["solo"] = bool(e.get("solo"))
+        for field, raw in (("requestedAt", (e.get("request") or {}).get("at")),
+                           ("heldAt", (e.get("hold") or {}).get("at")),
+                           ("holdUntil", (e.get("hold") or {}).get("until")),
+                           ("windowAfter", e.get("windowAfter"))):
+            if isinstance(raw, str) and RL._parse_iso(raw) is not None:
+                row[field] = raw
+        entry_rows.append(row)
 
     merged_flaky = list(dict.fromkeys([*(st.get("stepFlakyGates") or []), *(st.get("flakyGates") or [])]))[:20]
 
@@ -11880,6 +12538,13 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 if isinstance(e.get("recheck"), dict) and (e.get("recheck") or {}).get("n")}
     if rechecks:
         rec["rechecks"] = rechecks
+    rec["runner"] = RUNNER_HASH   # the release_batch.py this lead loaded, by content
+    if isinstance(batch.get("preLock"), dict):
+        # What the take read under the lock: fixed words (`reuse`: exact, transferred, or why not), counts and moments.
+        pl = batch["preLock"]
+        rec["preLock"] = {k: pl[k] for k in ("reuse", "n", "discarded", "requestedAt", "lockAt", "runner")
+                          if isinstance(pl.get(k), (str, int)) and not isinstance(pl.get(k), bool) and pl.get(k) != ""}
+        rec["preLock"]["verifiedAt"] = RL._iso(done_now)
     if batch.get("level"):
         rec["level"] = SV.LEVEL_OF.get(str(batch["level"]), str(batch["level"]))   # patch / minor / major
         rec["levelWhy"] = str(batch.get("levelWhy") or "")[:400]
@@ -12656,11 +13321,20 @@ def _spawn_recheck(cwd: Path, entry_id: str, *, by: str) -> tuple[bool, str]:
         return False, f"it could not be started ({exc})"
 
 
-def _exact_drive_step(cwd: Path, app: Path, waiting: list[dict], *, holder: str, say, flush_window: bool = False) -> str:
-    """Rule 3 of "checked before the lock": what drive does before it leads. "lead": lead now (a change is ready, or
-    the first change cannot be checked again here, or has been EXACT_RECHECK_MAX times: it goes through the line as
-    before). "wait": the first change is being checked again on main as it is now (started here now, or running
-    already, here or on another PC); nothing is led for it until that ends. Never raises: "lead" when unsure."""
+_REFRESH_HELD: dict[str, str] = {}   # entry id -> since when (UTC) this process holds off for its check before the lock
+
+
+def _exact_drive_step(cwd: Path, app: Path, waiting: list[dict], *, holder: str, say, flush_window: bool = False,
+                      max_changes: int | None = None, via: str = "drive") -> str:
+    """Rule 3 of "checked before the lock": what drive does before it leads, and what a session's own ship does at its
+    turn, before its take (`via` "ship"). "lead": lead now (a change is ready, or the first change cannot be checked
+    again here, or has been EXACT_RECHECK_MAX times: it goes through the line as before). "wait": the change this take
+    would lead is being checked again on main as it is now (started here now, or running already, here or on another
+    PC); nothing is led for it until that ends. Never raises: "lead" when unsure.
+    A change joined from this worktree is read like any other (owner 2026-12-19: a --solo change shipped from its own
+    worktree went under the lock 15 h after its checks, and every check ran again there). With such a change in line
+    the take here leads what _solo_rule and _pick_batch give it, so that is what is read: one change is checked like the
+    first in line; several are a batch no preflight has checked, led as before."""
     try:
         now = RL._now()
         fresh = _hold_pick(cwd, app, waiting, flush_window=flush_window, now=now)
@@ -12671,23 +13345,56 @@ def _exact_drive_step(cwd: Path, app: Path, waiting: list[dict], *, holder: str,
         own_ids = set(_local_json(cwd, JOINED_FILE))
         _groups, solo_ids = _solo_group_ids(cwd, app, fresh)
         mains = _main_shas(cwd, app)
-        if _select_exact_first(cwd, app, read_line(cwd), fresh, solo_ids=solo_ids, own_ids=own_ids,
-                               flush_window=flush_window, now=now) is not None:
-            return "lead"
-        head = next((e for e in fresh if not _held(e, now=now)
-                     and (flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1" or not is_window_held(e, now=now))),
-                    None)
-        if head is None or head["id"] in own_ids:
+        line_now = read_line(cwd)
+
+        def window_free(e: dict) -> bool:
+            return flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1" or not is_window_held(e, now=now)
+
+        if any(e["id"] in own_ids for e in fresh):
+            pool, solo, _notes = _solo_rule(cwd, app, fresh, own_ids)
+            picked = list(pool) if solo else _pick_batch(cwd, app, pool, batch_cap(max_changes, len(fresh)))[0]
+            if any(_recheck_in_flight(_find(line_now, e["id"]) or {}, now=now) for e in picked):
+                say(f"[{via}] a selected change is being checked. Waiting outside the lock.")
+                return "wait"
+            if len(picked) != 1 or _held(picked[0], now=now) or not window_free(picked[0]):
+                return "lead"
+            head = picked[0]
+        else:
+            if _select_exact_first(cwd, app, line_now, fresh, solo_ids=solo_ids, own_ids=own_ids,
+                                   flush_window=flush_window, now=now) is not None:
+                return "lead"
+            head = next((e for e in fresh if not _held(e, now=now) and window_free(e)), None)
+            if head is None:
+                return "lead"
+        head = _find(line_now, head["id"]) or {}   # as the line has it now: a mark is written on this very reading
+        if head.get("state") != "waiting":
             return "lead"
         t = head.get("ticket")
         if not isinstance(t, dict) or t.get("waived"):
             return "lead"   # the owner's --no-ticket word: there is no preflight to run again
-        why = _exact_ready(cwd, app, head, mains, now=now)
-        if not why:
-            return "lead"   # ready, yet not picked (a session's own change in line, a solo rule): the line decides
+        cat, why = _exact_ready_cat(cwd, app, head, mains, now=now)
         run = _ticket_run(head)
         rc = head.get("recheck") if isinstance(head.get("recheck"), dict) else {}
         n = int(rc.get("n") or 0)
+        log_as = {"lockId": "", "holder": holder, "version": ""}
+
+        def hold() -> str:
+            _REFRESH_HELD.setdefault(head["id"], RL._iso(now))
+            return "wait"
+
+        def go(how: str) -> str:
+            """Lead. When this process held off for this change, the batch log says from when to when, and how it ended
+            (a fixed word, never a message)."""
+            held_at = _REFRESH_HELD.pop(head["id"], "")
+            if held_at:
+                _log_event("recheck_resume", log_as, ids=[head["id"]], heldAt=held_at, resumedAt=RL._iso(now), cat=how,
+                           n=n, via=via, runner=RUNNER_HASH)
+            return "lead"
+
+        if not why:
+            if _recheck_in_flight(head, now=now):
+                return hold()
+            return go("ready")   # ready, yet not picked (a session's own change in line, a solo rule): the line decides
 
         def age_s(iso: str) -> float | None:
             at = RL._parse_iso(str(iso or ""))
@@ -12702,45 +13409,55 @@ def _exact_drive_step(cwd: Path, app: Path, waiting: list[dict], *, holder: str,
             if run_age is not None and run_age > EXACT_RECHECK_WAIT_MAX_S:
                 # A check that queued for the host slot behind other preflights can run on for hours: the line does
                 # not wait for it past this; the change goes through as before, and the check's ticket still counts.
-                say(f"[drive] {head['id']} has been checked for {run_age / 60:.0f} min, {_ticket_run_text(run)}: the line "
+                say(f"[{via}] {head['id']} has been checked for {run_age / 60:.0f} min, {_ticket_run_text(run)}: the line "
                     "leads as before instead of waiting longer")
-                return "lead"
-            say(f"[drive] {head['id']} is being checked on main as it is now, {_ticket_run_text(run)}: nothing is led "
+                return go("wait_cap")
+            say(f"[{via}] {head['id']} is being checked on main as it is now, {_ticket_run_text(run)}: nothing is led "
                 "for it until that ends")
-            return "wait"
+            return hold()
         started_age = age_s(str(rc.get("at") or "")) if n else None
         if started_age is not None and -60 <= started_age < EXACT_RECHECK_START_GRACE_S and not (  # noqa: PLR2004
                 run and str(run.get("at") or "") >= str(rc.get("at") or "")):
             # Started here moments ago, and its process has not marked the entry yet (Python, the line, a fetch).
-            say(f"[drive] {head['id']}: its check before the lock was started {started_age:.0f} s ago and is starting up")
-            return "wait"
+            say(f"[{via}] {head['id']}: its check before the lock was started {started_age:.0f} s ago and is starting up")
+            return hold()
         if n >= EXACT_RECHECK_MAX:
-            return "lead"
+            # Counted per entry and never set back: a main that keeps moving (three releases put first, one after the
+            # other) costs this change EXACT_RECHECK_MAX checks, then it is led as before, every check under the lock.
+            return go("recheck_cap")
         if n and run and run.get("recheck") and run.get("ended") and str(run.get("at") or "") >= str(rc.get("at") or "") \
                 and str(run.get("state") or "") in ("REFUSED", "ERROR", "CLASH"):
-            return "lead"   # the last re-check could not run here (its branch moved, a clash, a fault): as before
+            return go("recheck_stopped")   # the last re-check could not run here (its branch moved, a clash, a fault)
         mark = {"n": n + 1, "at": RL._iso(now), "by": holder[:80], "pc": socket.gethostname(),
-                "main": {k: str(mains.get(k) or "") for k in ("app", "site")}, "why": why[:200]}
-        cur = _set_fields(cwd, head["id"], {"recheck": mark},
-                          only_if=lambda x: x.get("state") == "waiting" and not _ticket_run_live(_ticket_run(x))
-                          and all((x.get(k) or {}).get("sha") == (head.get(k) or {}).get("sha") for k in ("app", "site")))
+                "main": {k: str(mains.get(k) or "") for k in ("app", "site")}, "why": why[:200], "cat": cat, "via": via}
+        # Written only on the entry exactly as it was read above (_recheck_snapshot): the mark and run it had, its
+        # commits, gates and ticket. _set_fields reads the entry again at each try, so a mark another session wrote in
+        # between (the same re-check, counted from the same reading) makes this one give way instead of counting it
+        # again and starting a second process within EXACT_RECHECK_START_GRACE_S.
+        snap = _recheck_snapshot(head)
+        cur = _set_fields(cwd, head["id"], {"recheck": mark}, only_if=lambda x: _recheck_snapshot(x) == snap)
         if cur is None:
-            again = _find(read_line(cwd), head["id"]) or {}
-            if _ticket_run_live(_ticket_run(again)):   # a check of it started meanwhile (here or elsewhere): wait for it
-                return "wait"
-            return "lead"
+            again = _find(read_line(cwd), head["id"])
+            if again is None or again.get("state") != "waiting":
+                return go("gone")
+            # It is not as it was read: another session marked or started its check, its ticket or commits changed, or
+            # the line kept moving. Nothing is started from here; the next look reads it as it is then.
+            say(f"[{via}] {head['id']} changed while its check before the lock was being asked for (another session "
+                "asked first, or its entry moved): nothing is started here; looking again")
+            return hold()
         ok, where = _spawn_recheck(cwd, head["id"], by=holder)
         if not ok:
             with contextlib.suppress(RL.LockError, OSError):
                 _set_fields(cwd, head["id"], {"recheck": dict(mark, n=EXACT_RECHECK_MAX, failed=where[:200])},
                             only_if=lambda x: (x.get("recheck") or {}).get("at") == mark["at"])
-            say(f"[drive] {head['id']} could not be checked again before the lock ({where}): it goes through the line as before")
-            return "lead"
-        _log_event("recheck", {"lockId": "", "holder": holder, "version": ""}, ids=[head["id"]],
-                   note=f"{n + 1} of {EXACT_RECHECK_MAX}: {why}"[:400])
-        say(f"[drive] {head['id']} is checked again on main as it is now, before the lock ({n + 1} of {EXACT_RECHECK_MAX}: "
+            say(f"[{via}] {head['id']} could not be checked again before the lock ({where}): it goes through the line as before")
+            return go("spawn_failed")
+        # `discarded`: checks of this change asked for before this one, none of which left it ready.
+        _log_event("recheck", log_as, ids=[head["id"]], note=f"{n + 1} of {EXACT_RECHECK_MAX}: {cat}", cat=cat, n=n + 1,
+                   discarded=n, requestedAt=mark["at"], via=via, runner=RUNNER_HASH)
+        say(f"[{via}] {head['id']} is checked again on main as it is now, before the lock ({n + 1} of {EXACT_RECHECK_MAX}: "
             f"{why}); log {where}")
-        return "wait"
+        return hold()
     except (RL.LockError, BatchError, OSError, ValueError, TypeError):
         return "lead"
 
@@ -12899,7 +13616,8 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                 if red:
                     return "FAILED", f"{red} {len(waiting)} waiting; {tally()}."
                 if _exact_first_enabled(explicit=exact_first, default=True) and \
-                        _exact_drive_step(cwd, app, waiting, holder=holder, say=say, flush_window=flush_window) == "wait":
+                        _exact_drive_step(cwd, app, waiting, holder=holder, say=say, flush_window=flush_window,
+                                          max_changes=max_changes) == "wait":
                     # Phase 6 rule 3: the first change is checked again on main as it is now, outside the lock. Waited
                     # out on drive's own clock; the check runs on by itself, and the next drive leads it once ready.
                     wait_from = _mono() if wait_from is None else wait_from
@@ -14189,6 +14907,16 @@ def main(argv: list[str] | None = None) -> int:
                          f"lead on the batch itself, in the background, and says where it logs; {SHIP_LEAD_ENV}=off the same)")
     sh.add_argument("--no-keepalive", action="store_true",
                     help="legacy no-op (waiting entries stay eligible up to 7 days without heartbeats)")
+    sh.add_argument("--preflight-first", action="store_true",
+                    help="check, then ship, in this one command: run this change's full preflight here first and, only if "
+                         "it passes, join the line with exactly the commits that were checked (the branches are read "
+                         "before, after, and by the join itself; a branch that moved is refused, nothing in line is "
+                         "replaced). It prints REQUEST: <token>. Not with --force or --no-ticket. Without this flag "
+                         "nothing changes. Use plain ship for the guarded tools lane.")
+    sh.add_argument("--request", default="", metavar="TOKEN",
+                    help="with --preflight-first: the token an earlier run of this same command printed, to carry that "
+                         f"request on after it was cut off instead of starting a second one (kept {SHIP_REQUEST_MAX_AGE_H} "
+                         "h, on the PC that started it)")
     j = sub.add_parser("join", help="join the line without waiting (host driver ships; stays eligible up to 7 days)")
     _add_ship_args(j)
     j.add_argument("--no-keepalive", action="store_true",
@@ -14350,7 +15078,8 @@ def main(argv: list[str] | None = None) -> int:
                                           wait_s=args.wait, force=args.force, max_changes=args.max_changes, solo=args.solo,
                                           no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
                                           windowed=args.windowed, urgent=args.urgent, priority=args.priority,
-                                          tools_lane=not args.no_tools_lane)
+                                          tools_lane=not args.no_tools_lane, preflight_first=args.preflight_first,
+                                          request=args.request)
             finally:
                 _SHIP_WILL_LEAD[0] = False
             if state == "LEADER" and not _LAST_SHIP_TOOLS_LANE[0]:
@@ -14374,14 +15103,17 @@ def main(argv: list[str] | None = None) -> int:
                     eid = _LAST_SHIP_ENTRY_ID[0] or _joined_entry_id_for_ship(cwd, args.holder.strip(), args.app_branch, args.site_branch)
                     if eid and _spawn_keepalive(cwd, eid):
                         print(f"Background heartbeat active for {eid} (stays fresh past 3 h).")
-                if "wait --id" not in msg:  # offline: the message names the wait command instead
+                if args.preflight_first and _LAST_SHIP_REQUEST[0]:
+                    print(f"To resume this shipment, use the same command with --request {_LAST_SHIP_REQUEST[0]}.")
+                elif "wait --id" not in msg:  # offline: the message names the wait command instead
                     print("Run the same ship command again to keep waiting (a place in line is kept).")
             elif state == "WINDOWED":
                 print("Waiting cleanly for the Asia/Beirut window (lead --flush-window or ship --urgent releases sooner).")
             elif state == "TURN":
                 print(f'Lead the batch now, in the background or with a long timeout (it can take minutes):\n'
                       f'  python build/release_batch.py take --holder "{args.holder}"')
-            return 3 if state in ("LEFT_OUT", "GONE", "HALF_FORMED") else 0
+            # FAILED / CLASH: only from --preflight-first (its preflight; nothing was joined).
+            return 3 if state in ("LEFT_OUT", "GONE", "HALF_FORMED", "FAILED", "CLASH") else 0
         elif args.cmd == "join":
             # A change of release tools and checks only has no line to join: it is checked and pushed here, once,
             # without waiting (ship waits for a release that does not carry it).
