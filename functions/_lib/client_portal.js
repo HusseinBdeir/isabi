@@ -646,7 +646,7 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
             'SELECT id, tenant_slug, user_id, expires_at FROM client_sessions WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1'
           ).bind(sid, tenantSlug).first();
           const expMs = sessRow ? Date.parse(String(sessRow.expires_at || '')) : NaN;
-          const sessActive = Boolean(sessRow && Number.isFinite(expMs) && expMs > Date.now());
+          const sessActive = Boolean(sessRow && sessRow.user_id === sub && Number.isFinite(expMs) && expMs > Date.now());
           if (!sessActive) {
             const expErr = { ok: false, status: 401, error: sessRow ? 'Client session expired.' : 'Client session expired or signed out.' };
             if (tokInfo.fromHeader || !canFallbackToOwner) {
@@ -1575,6 +1575,7 @@ async function loadTenantBaselineSeed(env, tenantSlug) {
       .bind(tenantSlug).first().catch(() => null);
   }
   let rawText = null;
+  let registeredSeed = false;
   const candidateKeys = [];
   if (tenantRow && tenantRow.r2_key) candidateKeys.push(String(tenantRow.r2_key));
   const defaultKey = `clients/${tenantSlug}/seed.json`;
@@ -1586,7 +1587,10 @@ async function loadTenantBaselineSeed(env, tenantSlug) {
         const obj = await env.BUCKET.get(k);
         if (obj) {
           rawText = await obj.text();
-          if (rawText) break;
+          if (rawText) {
+            registeredSeed = k === tenantRow?.r2_key;
+            break;
+          }
         }
       } catch (_) {}
     }
@@ -1614,8 +1618,9 @@ async function loadTenantBaselineSeed(env, tenantSlug) {
   ) {
     return null;
   }
-  const sha = (tenantRow && tenantRow.sha256) ? String(tenantRow.sha256) : await sha256Hex(rawText);
-  return { doc: parsed, sha };
+  const registeredSha = String(tenantRow?.sha256 || '');
+  const sha = (env?.OPERATING_ROOTS || !registeredSha) ? await sha256Hex(rawText) : registeredSha;
+  return { doc: parsed, sha, operatingEligible: registeredSeed && sha === registeredSha };
 }
 
 async function loadTenantSnapshotRaw(env, tenantSlug) {
@@ -1623,12 +1628,14 @@ async function loadTenantSnapshotRaw(env, tenantSlug) {
   if (!base) return null;
 
   let wbRow = null;
+  let operatingEligible = base.operatingEligible;
   if (env && env.DB) {
     wbRow = await env.DB.prepare(
       'SELECT file_name, r2_snapshot_key, r2_xlsx_key, snapshot_json, sha256, row_counts_json, as_of, uploaded_by, uploaded_at FROM client_workbooks WHERE tenant_slug = ?1 LIMIT 1'
-    ).bind(tenantSlug).first().catch(() => null);
+    ).bind(tenantSlug).first().catch(() => { operatingEligible = false; return null; });
   }
   if (wbRow) {
+    operatingEligible = false;
     let wbText = null;
     if (env && env.BUCKET && wbRow.r2_snapshot_key) {
       try {
@@ -1687,6 +1694,7 @@ async function loadTenantSnapshotRaw(env, tenantSlug) {
   return {
     doc: base.doc,
     sha: base.sha,
+    operatingEligible,
     baseDoc: base.doc,
     baseSha: base.sha,
     workbookMeta: {
@@ -1989,6 +1997,8 @@ function withoutActionPlan(doc) {
   delete out.actionPlan;
   delete out.reviewFiles;
   delete out.reviewDate;
+  // Only the scoped, independently verified snapshot field may supply operating data.
+  delete out.operatingRows;
   return out;
 }
 
@@ -2474,7 +2484,8 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
   }
   const [operatingRows, presets, pinOverrides, aggregatorStatements, aggregatorMappings, advisoryNotes, actions] = await Promise.all([
-    loaded.workbookMeta?.active ? Promise.resolve([]) : loadClientOperating(env, tenantSlug, access, loaded.doc).catch(() => []),
+    !loaded.operatingEligible || loaded.workbookMeta?.active
+      ? Promise.resolve([]) : loadClientOperating(env, tenantSlug, access, loaded.doc).catch(() => []),
     listTenantPresets(env, tenantSlug, access.allowedEntities),
     listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities),
     listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
@@ -2486,7 +2497,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   // neither, never an empty letter or the seed alone) instead of failing the whole portal
   const actionsUnavailable = actions === null || advisoryNotes === null;
   // Stamped from exactly what this caller is sent, so a draft the client cannot read never moves its ETag
-  const advStamp = (await sha256Hex(JSON.stringify([advisoryNotes, actions, operatingRows]))).slice(0, 16);
+  const advStamp = await sha256Hex(JSON.stringify([advisoryNotes, actions, operatingRows]));
   const presetsStamp = presets.length ? presets.map(p => `${p.id}:${p.updatedAt}`).join(',') : '0';
   const pinVals = Object.values(pinOverrides);
   const pinsStamp = pinVals.length
@@ -2499,8 +2510,10 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     ? aggregatorMappings.map(m => `${m.entityKey}:${m.mappingKey}:${m.updatedAt}`).join(',')
     : '0';
   const reviewDate = canDownloadReviews(access) ? (reviewEntry(loaded.baseDoc, 'report')?.date || '') : '';
-  const scopeSig = `${access.role || ''}|${(Array.isArray(access.allowedEntities) ? access.allowedEntities : []).join(',')}|${reviewDate}`;
-  const etag = `"cs1-${loaded.sha.slice(0, 16)}-${(await sha256Hex(`${presetsStamp}|${pinsStamp}|${aggStamp}|${mapStamp}|${advStamp}|${scopeSig}`)).slice(0, 10)}"`;
+  const workbook = scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities);
+  const stamp = [tenantSlug, access.sessionId, publicAccessInfo(access), reviewDate, workbook,
+    loaded.sha, presetsStamp, pinsStamp, aggStamp, mapStamp, advStamp];
+  const etag = `"cs2-${await sha256Hex(JSON.stringify(stamp))}"`;
   const inm = String(request.headers.get('If-None-Match') || '').trim();
   if (inm && inm === etag) {
     return new Response(null, {
@@ -2529,7 +2542,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     advisoryNotes,
     actions,
     actionsUnavailable,
-    workbook: scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities),
+    workbook,
     etag
   }, 200, {
     ETag: etag,
@@ -2595,7 +2608,7 @@ async function handleClientSnapshotDetailGet(request, env, tenantSlug, access) {
       .bind(tenantSlug).first().catch(() => null);
     workbookActive = Boolean(wbRow);
   }
-  const scopeSig = `${access.role || ''}|${(Array.isArray(access.allowedEntities) ? access.allowedEntities : []).join(',')}|${workbookActive ? 1 : 0}`;
+  const scopeSig = JSON.stringify([tenantSlug, access.sessionId, publicAccessInfo(access), workbookActive]);
   const scopeTag = (await sha256Hex(scopeSig)).slice(0, 10);
   const notModified = (etag) => new Response(null, {
     status: 304,

@@ -1,119 +1,122 @@
-# Client operating aggregates: private read contract
+# Client operating aggregates and publication control
 
-Module `functions/_lib/client_operating.js`. Test `node build/verify_client_operating_edge.mjs` (synthetic fixtures only).
+**HOLD · Operating data withheld pending authorization · 19 December 2026**
 
-The module only reads, never writes and never throws. It returns `[]` unless every rule below holds. It needs no D1 table or migration.
+The initial private inventory found no operating objects. Shipping this software does not authorize private activation, uploads or a live schema migration. This implementation is inactive by default. Any later pilot needs separate authorization for each of the two monthly waste values. Neither is approved today.
 
-## Interface for the parent
+## Baseline and changes
 
-```js
-import { loadClientOperating } from './client_operating.js';
-const operatingRows = await loadClientOperating(env, tenantSlug, access, loaded.doc);
-```
+- Site `0f442e8`, app `9c8aef6`. `wrangler.toml` binds private R2 `BUCKET` (`isabi-vault`) and D1 `DB` (`isabi-ledger`). `migrations/0001_schema.sql` includes tenant seeds, sessions, users and workbooks. There is no operating decision, reviewer grant or publication ledger. The app importer’s local SQLite approvals govern only its rehearsal.
+- At 19.10.0 the reader trusted reference strings and a mutable `clients/<tenant>/operating/current.json` pointer. Only payroll checked ancestry, using at most six cached ancestors. The new reader ignores that pointer and all v1 approvals. It exports only `loadClientOperating(env, tenantSlug, access, doc)` from `functions/_lib/client_operating.js`. Its shared read and validation logic lives in `functions/_lib/client_operating_ledger.js`.
+- `functions/_lib/client_portal.js` verifies access, passes the **unscoped** snapshot, suppresses operating rows for active workbooks and includes visible rows, tenant, session, public access and workbook state in the snapshot ETag. The reader has no write route. Other portal features write D1 and R2. The emergency deploy workflow describes a credential with Pages, R2 and D1 edit rights. These bindings and credentials provide no separation for a candidate author. Actual production grants still need verification.
 
-- `access` is the object returned by `extractAndVerifyClientAccess`, unchanged.
-- `doc` must be the **unscoped** tenant snapshot (`loaded.doc`), not `scopeClientSnapshotForAccess(...)`. Site checks run against every company in the version. A scoped doc fails them, so the caller gets `[]`.
-- The result is already scoped to the caller, so put it in the snapshot body as `operatingRows`. Add a hash of `JSON.stringify(operatingRows)` to the ETag input. Rows are sorted deterministically, so the hash only changes when the caller's visible data changes.
-- The module has one export and no write endpoint.
+## Authority boundary
 
-## Storage: private `env.BUCKET` (`isabi-vault`)
+Use the existing D1 database as the trusted record, with **one append-only table** and one private operator tool outside the deployed site. Keep the edge read-only for operating data. No HTTP mutation, generic table access, client upload, runtime DDL or approval supplied via request, bucket or candidate. Keep the table outside `d1_store.js` write allowlists, seed sync and exports.
 
-| Object | Key | Mutable |
-|---|---|---|
-| Current pointer | `clients/<tenant>/operating/current.json` | Yes. It is the only mutable object. |
-| Approved version | `clients/<tenant>/operating/versions/<sha256>.json` | Never. It is content-addressed. |
+| Principal | Permitted action |
+|---|---|
+| Candidate author | Prepare untrusted bytes offline. No production storage, reviewer, deployment or operator credentials. |
+| Owner | Authorize enrollment and individual, scoped reviewer grants and withdrawals through the custodian. |
+| Finance | A named Finance approver with a current explicit grant for this tenant and scope decides one exact row at a time. A portal Controller, Admin, Owner or platform owner role alone grants no approval rights. |
+| Independent custodian | Authenticate the author and reviewer from separate controlled channels, verify the owner mandate and signed Finance record against the frozen sources, then record the evidence digest and opaque principal IDs privately. Stage, validate and commit through the tool. Never derive a decision from submitted rows. |
+| Reader | Recheck recorded authority and decisions at each read. Only project authorized aggregates into `operatingRows`. |
 
-`<sha256>` is the lowercase hex SHA-256 of the exact stored bytes. The server re-hashes every read and rejects any mismatch. The tenant segment comes from the verified route slug, never from the pointer, so one tenant can never read another tenant's prefix.
+The custodian, deployed code and privileged D1 administrators are trusted. Human signature and identity verification at intake is an explicit operator control. D1 records the attestation. It cannot establish a real signature from an ID. Require distinct author, approver and custodian principals and independent credentials. Bind the intake author to the exact package digest in the private publication receipt. If the writer can edit D1, change the deployment, impersonate a reviewer or replace retained objects, stay closed until those rights are separated. Do not issue a general cloud token to Finance or a candidate author.
 
-### Pointer: exactly these keys, at most 1 KiB
+### Inactive installation and recovery
+
+Without a deployment-controlled tenant entry in `env.OPERATING_ROOTS` (JSON mapping slug to pinned genesis event hash), return `[]` before accessing operating storage. Missing tables, mismatched roots, unreadable trust state or unknown inventory also close the feed. No schema changes for inactive software. `build/deploy_cloudflare.py` reapplies `0001_schema.sql` even on `--pages-only`. `build/client_operating_schema.sql` is a test fixture only. It supplies the event table, uniqueness constraints and append-only triggers to in-memory SQLite. A production migration needs separate approval. No auto-create or auto-enroll.
+
+Before enabling any tenant, the release owner must recheck inventory and permissions, reconcile any unexpected legacy history privately, verify the ledger and recovery copy, and obtain separate release and data authorization. Never infer approval from v1, auto-convert its strings or fall back to its pointer. Preserve any discovered objects and keep that tenant off pending reviewed reconstruction. Keep `current.json` absent, including through software rollback. Disable enrollment at the reader before downgrading and verify the older reader has no usable pointer. Retain the ledger and versions. A privileged database restore can erase a suffix undetectably from inside that database. Freeze reads and writes across restores and reconcile to the independently retained latest receipt before resuming.
+
+## Version and decision format
+
+Encode version bytes as compact UTF-8 `JSON.stringify` output with unique keys and no BOM, trailing newline or extensions. The parser requires an exact round trip. Hash exact version bytes with SHA-256 (lowercase hex). Retain the 4 MiB and 20,000-row ceilings. Resolve the key from the verified route tenant and hash only. A v2 package is a full replacement. Its only keys are `schema` (`isabi.client_operating.version/2`), `tenant_slug`, `companies` (nonempty list of unique snapshot entity keys covering every row), `supersedes` (latest publication hash or first null) and `rows`. No approval flags. Each row has exactly the following fields, plus `platform` only for channels.
+
+Synthetic August candidate row and **separate** trusted decision body, shown with a fictional manifest digest. `decision_rev` is the tenant ledger revision of that decision.
 
 ```json
-{"schema":"isabi.client_operating.pointer/1","tenant_slug":"<tenant>","version":"<64 lowercase hex>"}
+{"entity_key":"co","site":"s1","month":"2030-08","feed":"stock","currency":"KWD","units":{"waste":0},"source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","decision_rev":4}
 ```
-
-### Version: UTF-8 JSON, at most 4 MiB and 20,000 rows, exactly these keys
-
-| Key | Rule |
-|---|---|
-| `schema` | `"isabi.client_operating.version/1"` |
-| `tenant_slug` | Equals the route tenant. |
-| `companies` | A non-empty list of unique entity keys. Each must be a `doc.entities[].key`. This is the approved company scope. |
-| `state` | `"approved"`. Every other state is refused. |
-| `finance_signoff` | The explicit finance sign-off reference. `^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$`. It is never returned. |
-| `disclosure_review` | The independent disclosure review reference, in the same format. It is required when any `pay` row exists. Otherwise it is `null`. It is never returned. |
-| `supersedes` | The hash of the version that was most recently live, **including a rolled-back one**. Use `null` only for the first version. |
-| `rows` | An array of row objects. |
-
-### Row: these keys only
-
-| Key | Rule |
-|---|---|
-| `entity_key` | Listed in `companies`. |
-| `currency` | Three uppercase letters matching the company default currency. Amounts must be in this native currency. |
-| `site` | Equals a `doc.stores[].site_id` whose `entity_key` is this row's `entity_key`. Shared or unallocated buckets cannot be published unless the snapshot lists them as a store of that company. |
-| `month` | `YYYY-MM`, service month. |
-| `feed` | `stock`, `pay` or `channels`. |
-| `platform` | Required on `channels` and forbidden elsewhere. `^[a-z][a-z0-9_]{0,31}$`. |
-| `metrics` | An object containing only the feed's metric names. Each value is a finite JSON number or `null`. `null` means "not available" and is omitted from the response. |
-
-| Feed | Metric names |
-|---|---|
-| `stock` | `food`, `packaging`, `waste` |
-| `pay` | `cost`, `workers`, `due`, `overtime`, `overtime_workers` (input only) |
-| `channels` | `fees`, `sales`, `orders`, `net`, `promotions`, `bank`, `base` |
-
-`(entity_key, site, month, feed, platform)` must be unique, so a summary never sits beside its components. Never put names, staff details, file names, sheets, row numbers, parser versions, reviewer identities, raw review content, exceptions or reasons in a version. Any unknown key at any level refuses the whole version.
-
-## Response
-
-The response is a plain array sorted by `entity_key, site, month, feed, platform`. Each row looks like this:
 
 ```json
-{"entity_key":"…","site":"…","month":"2026-09","feed":"channels","currency":"KWD","metrics":{"sales":400,"orders":37},"platform":"aggregator_a"}
+{"tenant_slug":"sample","entity_key":"co","site":"s1","month":"2030-08","feed":"stock","currency":"KWD","units":{"waste":0},"source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reviewer":"fin1","grant_rev":1,"status":"approved"}
 ```
 
-Only finite metrics are included. Rows with no remaining metric are dropped. `platform` appears on channels rows only.
+The following synthetic September decision is too broad for a waste-only policy. Reject it even for a candidate containing only `{"waste":12345}`.
 
-## Access
+```json
+{"tenant_slug":"sample","entity_key":"co","site":"s1","month":"2030-09","feed":"stock","currency":"KWD","units":{"food":50000,"waste":12345},"source_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","reviewer":"fin1","grant_rev":1,"status":"approved"}
+```
 
-| Caller | `stock`, `channels` | `pay` |
-|---|---|---|
-| `platform_owner` | Allowed entities | Yes, with `*` scope |
-| `client_seat` Owner or Admin with `*` scope | All companies | Yes |
-| `client_seat` Owner or Admin with listed entities | Listed entities | No |
-| `client_seat` Executive, Controller or Viewer | Allowed entities | No |
-| Any other role or mode, `ok !== true`, a different `access.tenantSlug`, or empty `allowedEntities` | Nothing | Nothing |
+1. The logical key is `[tenant_slug, entity_key, site, month, feed, platform-or-null]`. Use exact, unpadded identifiers (1–64 characters, no wildcard), a unique store-to-company mapping in the isolated client snapshot, service month `YYYY-MM`, company default currency and channel platform `^[a-z][a-z0-9_]{0,31}$`. Reject duplicate logical rows even with different revisions or currencies. Policy in the trusted enrollment enumerates permitted keys, currencies and **exact** metric sets. No tenant-specific rules in shared JS.
+2. `units` is a nonempty map of canonical safe integer tokens in minor units. `orders` uses whole counts. Use the approved scale pinned to the policy, 0, 2 or 3 (synthetic KWD 3, SAR 2, counts 0). Convert source decimals exactly, reject excess precision, unsafe ranges, exponent notation, strings, nulls, duplicate keys and lossy output. No tolerance, FX or rounding. Zero survives. Missing stays missing. Stock allows `food, packaging, waste` and channels `fees, sales, orders, net, promotions, bank, base` only under matching policy. Counts are nonnegative integers. Reconciliation tolerances never authorize publication.
+3. The custodian freezes one manifest per key and revision from independently verified inputs. Hash the canonical UTF-8 JSON array `[key, sourceRevision, sortedInputDigests, mappingDigest, importerDigest, definitionDigest, bookedSeedDigest]` (compact JSON, fixed field order, nonempty unique SHA-256 inputs). Record it in a source event. Archive originals privately. Require increasing source revisions per key and pin the source and decision in the immutable version bytes. A source change, even with identical values, requires a new revision and digest, immediately superseding that key’s previous source. Never repoint a source ID. An unverified or withdrawn source blocks its row. Changes outside the frozen archive require the custodian to record withdrawal or restage. The edge cannot observe private files.
+4. Resolve the unique latest decision for the key, requiring the exact pinned revision, `approved` status and current source. Verify reviewer identity, active Finance grant at issue and now, exact grant revision, scope, separation of duties and evidence receipt. Resolve grants from owner-authorized ledger events. Deny expired grants or decisions (`expiresAt` is optional UTC epoch milliseconds) and reject conflicting decisions unless the new one explicitly supersedes the prior decision revision. A hold, revocation, replacement, changed grant or ambiguity denies the row. A re-grant never revives an old decision. Match key, currency, source and complete metric names and values against the decision, and names against policy, in both directions. Never merge decisions or strip extras. Reject even matching broad submissions under narrow policy.
+5. **Promotion is all or nothing.** Any failed row rejects the entire candidate without a head change. **Read each decision independently.** A missing or invalid September decision, extra food or packaging in either submission or approval, or changed September source removes all September metrics for that key. Valid August remains. With exact September waste approval, `12345` yields `12.345`. Never use a predecessor to fill gaps. Structural failures (malformed envelope, unexpected fields, duplicate keys, tenant/site isolation failure, invalid types), broken history or inability to establish a consistent ledger return `[]` for the package. Distinguish a missing approval for one key from a failed ledger read.
 
-## Pay disclosure controls
+## Transaction and history
 
-1. A version with pay rows and no `disclosure_review` is refused entirely.
-2. A pay row is served only when `workers` is an integer of at least 5. Smaller or missing groups are dropped.
-3. **Version differencing.** The server follows `supersedes` for up to 6 ancestors. Each ancestor must exist, match its hash, belong to this tenant and be approved. A pay row is dropped when any ancestor has the same key with an integer `workers` of at least 5 and the change is 1 to 4 workers. If more than six ancestors exist or the chain cannot be verified, every pay row is dropped. Stock and channels are still served.
-4. Rollback re-serves an earlier version whose values were already published, so it discloses nothing new. The version published after a rollback must name the rolled-back version in `supersedes`, so the server compares against everything that was live.
-5. `overtime` and `due` are group totals, and require disclosure review. The server strips the input-only contributor count and omits overtime unless that count is an integer from 5 through the group size. Before approval, the disclosure review must set `overtime` to `null` when fewer than 5 workers share it.
+The `client_operating_events` columns are tenant slug, integer revision, previous event hash, kind, latest publication (`head`), selected version (`served`), private body and event hash. Primary key `(tenant_slug, rev)`, unique `(tenant_slug, event_hash)` and unique published hash per tenant for publish events. Require immutable inserts, reject updates and deletes. Hash the compact UTF-8 JSON encoding of `[tenant_slug,rev,prev_hash,kind,head,served,body]` with recursively sorted object keys. Include authenticated actor, evidence digest and time in the body alongside the event payload. Keep originals, signatures, personal details and file paths out of the ledger, bucket, logs and responses.
 
-## Publish and roll back (operator, private workstation only)
+- A separately authorized `init` at revision 0 pins policy and records verified absence, with null previous hash, head and served. Exactly one genesis. Missing history never creates one. The first `publish` explicitly records `first:true` and null predecessor only against this empty publication history. Every subsequent publication records `first:false` and the exact prior head.
+- Grants, withdrawals, sources, decisions and tenant holds append revisions without moving either version. A publish atomically records an approved receipt with the predecessor, author, package hash and validated decision references and sets both head and served to the new hash. Rollback appends a revision changing only served to a verified published member or null for absence. Require current eligibility of every target row before restoring. A superseded source or withdrawn approval requires a new reviewed publication or a return to absence. No arbitrary R2 target, automatic fallback or history truncation.
+- After publishing A and B, restore A. State is `head=B, served=A`. C must cite B. Restoring absence still leaves B as head. A transaction prepared before either restore is stale even if the same hash is served again.
 
-1. Build the version from the finance-approved aggregates only. Never upload raw reviews, previews, exceptions or source files.
-2. Hash the exact bytes, `Get-FileHash -Algorithm SHA256 <file>`, and lowercase the result.
-3. `npx wrangler r2 object put "isabi-vault/clients/<tenant>/operating/versions/<sha>.json" --file <file> --content-type application/json --remote`
-4. Download the object again, re-hash it and confirm the hash matches.
-5. Write the pointer **last**. To roll back, rewrite the pointer to an earlier hash. Never delete a version that the pointer or a `supersedes` chain still references.
+The custodian stages immutable bytes once at `clients/<tenant>/operating/versions/<sha256>.json` and reads them back. Rehash and revalidate the exact candidate, trusted baseline, decisions and full history at commit, even after a successful dry run. No cross-store transaction is assumed. Only the ledger can publish. An interrupted or losing upload is inert. Restrict overwrites and deletes, and reverify on reads.
 
-## What returns `[]`
+### Private validation and commit
 
-- Any of these is missing or invalid: the tenant slug, `access`, `doc`, `env.BUCKET`, the pointer or the version.
-- A read throws, a size cap is exceeded, or the UTF-8 or JSON is invalid.
-- The tenant differs in the pointer, version, doc or access.
-- A company is missing from `doc.entities`, or a row is outside `companies`.
-- A site is unknown or belongs to another company.
-- The state is not approved, or `finance_signoff` is missing.
-- The checksum does not match.
-- There is an unknown key, a non-finite or non-number metric, a bad month, feed or platform, or a duplicate key.
-- Pay rows exist without a `disclosure_review`.
+`build/client_operating_operator.mjs` exports `createOperatingOperator({env,tenantSlug,author,custodian,evidence})`. It is a library, with no credential loader, network client, public write binding or automatic migration. Supply a trusted primary D1 adapter, R2 binding and pinned roots. The caller must authenticate the custodian and the package author separately. The async callback `evidence(kind,payload,{tenantSlug,custodian,before})` must verify the independently signed mandate, source record, decision or action, including the exact package hash on promotion. It must reject on uncertainty and return a lowercase SHA-256 receipt digest on success. Only the offline fixture synthesizes receipts. The production custody adapter has not been provisioned.
 
-## Limits
+- `init(policy)` returns the genesis hash for independent pinning. The custodian must verify absence across the full inventory separately. The tool checks absence of the old pointer and a prior ledger. Never reinitialize after a restore.
+- `record(kind,payload,expected)` appends a grant, revoke, source, withdraw, decision or terminal hold. Payloads are respectively the grant object, `{grantRev}`, `{manifest}`, `{key}`, `{decision,priorRev}` and `{}`. The first decision uses null prior revision. These are intake records. An overbroad or unauthorized decision is ineligible even if recorded.
+- `stage(Uint8Array)` performs a conditional create and readback. Save `state()` before validation, pass that same expected state to `check` and `promote`, and inspect the result. A check is advisory. The guarded mutation replays history and validates again. An empty replacement or rollback to null removes visibility while keeping ancestry. A rollback to a hash requires a verified, currently eligible version.
+- Each mutation uses one conditional insert. After initialization the insert selects the current tenant row only if its revision, event hash and head equal the expected values and its revision is still the tenant maximum. Publication and rollback also require matching registered seed hash and R2 key and no workbook row. Receipt, head and served selection commit in that single row. The exact SQL is in the operator library.
 
-- Differencing covers 6 ancestors. Longer chains suppress payroll. Month-to-month changes within one version and filter combinations rely on the independent disclosure review. Every site row has at least 5 workers, so totals over several sites also have at least 5.
-- Ancestor worker counts are cached per isolate by tenant and hash. This is safe because versions are immutable. The pointer and the current version are read on every call.
-- No operator-side validator CLI exists yet. A candidate version can be checked privately by calling `loadClientOperating` with a local in-memory bucket.
+Require exactly one inserted row. Apply the same latest-revision, event-hash and head guard to **all** post-init mutations, including rollback and revocation. A withdrawal must remain possible with missing R2 or an active workbook. Keep enrollment policy fixed for the pilot. A stale attempt must reload, revalidate and obtain a fresh expected state. Never silently rebase. On uncertain commit, look up the event hash and reconcile before retrying. No separate pointer write, process lock or multi-statement sequence that can commit a receipt after a zero-row guard.
+
+### Read algorithm
+
+1. Use a fresh primary-consistent D1 view per request. Verify pinned genesis, contiguous revisions, event hashes, permitted transitions and receipt bindings through the latest event. Reconstruct every publication from genesis, requiring approved publication receipts, exact predecessor links and a served member or explicit absence. Re-fetch and hash **every** published object, including those after the rollback target. Recompute the decision and source reference digest. Recheck each version against the authority, seed digest and decision revisions recorded at publication time, then evaluate the selected version against current authority. A tenant hold or a missing, held, changed, foreign, cyclic, skipped, reset or unverifiable publication closes all operating feeds. A later row withdrawal preserves the original publication receipt and blocks that row wherever served. Apply the same checks before promotion and rollback.
+2. Verification covers up to 16 publications and 8 MiB of aggregate version bytes, 256 events and 1 MiB of aggregate event bodies. Overflow fails closed. The operator reserves the last event and 1 KiB for a terminal hold. Stop early for capacity review. Unpin the tenant to shut down immediately if storage fails. No suffix truncation or isolate cache.
+3. Compare the actual baseline content digest with the registered seed and source binding. The portal hashes the loaded text when roots are configured. The reader and operator independently fetch raw `clients/<tenant>/seed.json` bytes (32 MiB limit), check `client_tenants.r2_key` and `sha256`, and parse the isolated client baseline. The reader requires the same unscoped document the portal loaded. Require confirmed absence of a workbook overlay. A lookup error closes operating data. Re-evaluate served rows against current decisions and verified access. Re-read the latest revision, hash, seed and workbook state from the primary after object reads. On drift restart once from fresh state, then fail closed. This last successful check defines the read snapshot.
+4. Preserve the single reader export and return a fresh sorted array or `[]` without throwing or writing. Require `ok === true`, route/access/document tenant equality, `accountType:"client"`, `isolatedFromOwnerApp:true` and a nonempty entity grant. Permit platform owner or client seat Owner, Admin, Executive, Controller or Viewer only within allowed entities (`*` for all). Sort by entity, site, month, feed and platform. Return only `{entity_key,site,month,feed,currency,metrics,platform?}`, with numeric metrics. No decision, source, history, identity or diagnostic fields. Leave booked P&L, prime cost, detail and workbook data unchanged.
+5. Revalidate session, current role, scope and operating visibility **before** testing `If-None-Match`. Hash the visible response and effective access including tenant, user, mode, role, entity set and capabilities. Keep `private, no-store`. Return fresh 200 with reduced or empty rows on loss of visibility, 401/403 for denied access. Only identical authorized representations qualify for 304. The snapshot uses a `cs2` ETag. Detail keeps `cd1` with an identity and access hash.
+6. Refresh open portal views every 60 seconds and recheck on tab return, history restoration and reconnect. Withhold unverifiable views and discard replies from a previous page or sign-in. Clear the drawer, report previews and other sensitive content on loss of access. Before each portal print or export, require a fresh server check for the same identity, access and displayed figures. If the figures changed, review the redrawn report and start the action again. Use the portal controls for printing.
+
+## Payroll is closed
+
+Reject production candidates containing `pay`. No operating response can supply payroll for any role, including through rollback or conditional revalidation. The portal also removes embedded `operatingRows` from seed, workbook and detail documents. This leaves booked labour lines untouched. No runtime flag, grant, environment switch, query parameter, alternate export or fixture object can enable it. Keep any enabled simulation entirely under `build/`, outside the deployed import graph.
+
+For synthetic disclosure tests only, require separate Finance and independent human disclosure decisions bound to the exact evidence and release scope. Keep contributor sets private. Examine all prior releases, months, revisions, filters, totals and components including due and overtime. Test unchanged headcount with membership swaps, changes of one to four, small groups, unsafe differences and a safe disjoint control. Require at least five contributors per released group and component. Suppress any totals or combinations permitting subtraction, and suppress on missing evidence. Sufficient headcount alone never clears a release. The simulator conservatively excludes any group intersecting another group unless the two inputs are exact repeats. Its conclusions depend on exhaustive synthetic group inputs and cannot establish actual disclosure safety. Keep the previous full-scope Owner/Admin or platform-owner restriction in this simulation.
+
+## Shared synthetic interface and acceptance
+
+The site supplies `isabi/build/client_operating_fixture.mjs`. The paired app test imports `createOperatingFixture` from that file using the existing paired-site path resolution in `isabi-app/build/client_imports/controls/test_publication.mjs`. Use a fresh in-memory SQLite D1 adapter with real constraints and a byte-preserving R2 double per case. Reuse the same validation, guarded SQL and reader as production. No mocked decision outcome or privileged argument to the edge export.
+
+| Async call | Contract |
+|---|---|
+| `createOperatingFixture({tenantSlug,doc,policy,author,custodian})` | Creates pinned genesis, synthetic baseline and isolated stores. `f.seedHash` is the SHA-256 of the encoded synthetic baseline for manifest construction. `policy` is an array of `{key,currency,scale,names}` using the logical key tuple. No default grants, decisions or versions. |
+| `f.grant({reviewer,role,scope})`, `f.source(manifest)`, `f.decide(body)` | Separate trusted setup. Return grant revision, manifest digest and decision revision respectively. Use `role:"finance"` and explicit policy entries for scope. Supply the manifest array and literal decision fields independently of candidate bytes. Pass `f.decide(body, priorRev)` for explicit replacement, including `held` or `revoked`. The fixture may seed an overbroad decision for rejection tests. `f.revoke(grantRev)` withdraws a grant. `f.withdraw(key)` retires a source and `f.hold()` freezes the tenant. |
+| `f.state()`, `f.stage(version)` | Return `{rev,eventHash,head,served}` and the exact byte hash respectively. Stage stores bytes only. Pass a full v2 object or raw `Uint8Array` for malformed inputs. |
+| `f.check(hash,expected)` | Non-mutating private validator. Returns `{ok,code,eligible}` with eligible logical keys for testing the shared row filter on a rejected package. No partial publish. |
+| `f.promote(hash,expected)`, `f.rollback(hashOrNull,expected)` | Require the complete prior state. Return `{ok,code,state}`. Codes `ok`, `stale`, `history`, `schema`, `decision`, `pay` or `unavailable`. On rejection inspect unchanged state, allowing a concurrent winner. |
+| `f.read(access)`, `f.env` | Call the real reader with the fixture’s bindings, tenant, access and unscoped doc. Use bindings directly in portal integration. Test-only `f.corrupt({store,key,bytes})` replaces or removes (null) a version (`"r2"`, hash) or an event (`"d1"`, revision) outside normal writes. `f.close()` closes SQLite. |
+
+For disclosure cases only, the same build fixture exports `evaluateSyntheticDisclosure({releases,proposed,finance,disclosure,access})`. Each release is a list of `{key,component,units,members}` groups with stable fictional member IDs. Include every filterable union and component, including overtime. Supply independent decision records with distinct grants for the proposed groups and their evidence digest. Return only allowed `{key,component}` pairs. For example, exchanging one member in a group of six fails despite unchanged counts. Separately approved disjoint groups of six with no unsafe combinations can pass. This helper cannot produce a portal response. Use `{reviewer,status:'approved',evidence:disclosureDigest(releases,proposed),grant:{reviewer,active:true,role,tenant}}` with different reviewers and roles `finance` and `disclosure`. The helper cannot detect omissions from the supplied history.
+
+For a runnable single-row example see `build/verify_client_operating_portal.mjs`. In `build/verify_client_operating_edge.mjs` the two-month case supplies separate literal decisions and candidate units. It checks waste-only zero, rejection of broad September approvals and extra fields, corrected approval, and independent suppression after a source change. The fixture’s `f.env` can be used with the actual request handler. Never import build fixtures into deployed code.
+
+### Offline checks
+
+Run from the site root with Node 22.15 or compatible Node with built-in SQLite.
+
+- `node build/verify_client_operating_edge.mjs` covers the original reader safety cases with enrolled positive controls, v1 refusal, scoped access, exact amounts and authority, changed source and revoked decisions, warm history corruption through rollback, an insert barrier racing two promotions, rollback and withdrawal races, and isolated disclosure tests.
+- `node build/verify_client_operating_portal.mjs` uses signed synthetic sessions and real in-process API requests. Check 200/304, changed role with unchanged rows, reduced entity scope, rollback, workbook precedence and lookup failure, seed drift, withdrawal, revoked or mismatched seats and expired sessions.
+- `node build/verify_client_portal_edge.mjs` exercises the existing portal, including the inactive path with no operating table. No browser is needed for these suites.
+
+From the paired app root, run `python -B build/verify_margin_publication.py` for Python discovery, publication history, exact decisions, disclosure and waste cases. Use `node build/verify_waste_journey.mjs` for the isolated headless check. Run `node build/verify_client_session.mjs` and the operating and margin journeys when the reader or portal changes. Keep payroll-positive assertions in the simulation only.
+
+The SQLite tests exercise actual single-statement guards on a shared in-memory connection. They do not certify distributed D1 behavior, object retention, storage limits, permissions, signed human intake, backup recovery or live sessions. Verify those separately before activation. Cross-store consistency relies on immutable R2 versions and controlled seed replacement. Any verification failure withholds operating data.
