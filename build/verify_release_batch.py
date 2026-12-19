@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from copy import deepcopy
 from unittest.mock import Mock, patch
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -28,7 +29,8 @@ sys.path.insert(0, str(BUILD))
 
 from _wsl_fast import maybe_reexec_in_wsl  # noqa: E402
 
-maybe_reexec_in_wsl(__file__, __name__)
+if sys.argv[1:] != ["--pre-lock-refresh"]:
+    maybe_reexec_in_wsl(__file__, __name__)
 
 import release_batch as RB  # noqa: E402
 import release_lock as RL  # noqa: E402
@@ -198,94 +200,393 @@ def is_ancestor(repo: pathlib.Path, sha: str, ref: str = "HEAD") -> bool:
     return subprocess.run(["git", "merge-base", "--is-ancestor", sha, ref], cwd=str(repo), capture_output=True).returncode == 0
 
 
-def check_pre_lock_refresh() -> None:
-    """19.8.0, sanitized. Replay the same solo ticket with and without the site main advance."""
-    def utc(clock: str) -> str:
-        return f"2026-12-19T{clock}Z"
+def _utc(clock: str) -> str:
+    return f"2026-12-18T{clock}Z"
 
-    oldest, moved, issued, ship_at = map(utc, ("03:57:56", "04:18:23", "05:30:51", "19:15:00"))
-    old = {"site": "1" * 40, "app": "2" * 40}
-    new = dict(old, site="3" * 40)
 
-    def main_at(at: str) -> dict:
-        return old if at < moved else new
+class _RefreshLine:
+    """In-memory versioned queue. Keep the runner's CAS retries, selection, ticket and pass readers real."""
 
-    parts = {"app": {"branch": "wt/fixture", "sha": "4" * 40}}
-    key = "5" * 40
+    oldest, moved, issued, ship_at = map(_utc, ("03:57:56", "04:18:23", "05:30:51", "19:15:00"))
     script = "build/release_batch.py"
-    base_shell = "19.7.0"  # synthetic, unchanged by the site-only edit
 
-    class Boundary(Exception):
-        """Stop ship at its first lock or refresh attempt."""
-
-    with tempfile.TemporaryDirectory(prefix="solo-refresh-") as tmp, contextlib.ExitStack() as stack:
-        root = pathlib.Path(tmp)
-        site, app = root / "isabi", root / "isabi-app"
+    def __init__(self, root: pathlib.Path, stack: contextlib.ExitStack, slots: int, now: str):
+        self.root = root
+        self.site, self.app = root / "isabi", root / "isabi-app"
+        self.rows = {}
+        self.base = 0
+        self.spawn = Mock(return_value=(True, "fixture"))
+        self.before_cas = None
         stack.enter_context(patch.dict(os.environ, {
-            RB.TICKETS_ENV: "on", RB.PASSES_ENV: "on", RB.EXACT_FIRST_ENV: "on",
+            NOW: now, RB.TICKETS_ENV: "on", RB.PASSES_ENV: "on", RB.EXACT_FIRST_ENV: "on",
             RB.TICKET_DIR_ENV: str(root / "tickets"), RB.PASS_DIR_ENV: str(root / "passes"),
-            RB.MAIN_CHECKOUT_ENV: str(root / "other"), RB.NO_KEEPALIVE_ENV: "1", RB.MICRO_LANE_MAX_BYPASS_ENV: "",
-        }))
-        # Preflight pinned main before the first pass. Finishing after the script edit does not rebase it.
-        RB._write_json_atomic(RB._ticket_path(parts), {
-            "v": RB.STORE_V, "app": parts["app"]["sha"], "main": main_at(oldest), "mainShell": base_shell,
-            "at": issued, "level": "full", "key": key, "gates": [],
-        })
-        RB._write_json_atomic(root / "passes" / f"{key}.json", {
-            "v": RB.STORE_V, "units": {"main:desktop": {"at": oldest}, "main:mobile": {"at": utc("05:25:00")}},
-        })
+            RB.PREFLIGHT_DIR_ENV: str(root / "preflight"), RB.BATCH_LOG_ENV: str(root / "batch.log"),
+            RB.GSA.SET_ASIDE_PATH_ENV: str(root / "aside.json"), RB.RELEASE_LOG_ENV: "off",
+            RB.MAIN_CHECKOUT_ENV: str(root / "other"), RB.NO_KEEPALIVE_ENV: "1", RB.BATTERY_HOLD_ENV: "off",
+            RB.PREFLIGHT_MAX_ENV: str(slots), RB.LEADER_SYNC_THROTTLE_ENV: "off",
+        }, clear=True))
+        stack.enter_context(patch("subprocess.Popen", side_effect=AssertionError("unexpected subprocess")))
+        stack.enter_context(patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")))
+        stack.enter_context(patch("threading.Thread"))  # no ticket or slot heartbeat workers
+        stack.enter_context(patch.object(RB.BL, "is_quiet_host_active", return_value=False))
         stack.enter_context(patch.multiple(
-            RL, _in=Mock(return_value=True), read_remote_lock=Mock(return_value=("", {})),
-            tools_only_plan=Mock(return_value=({"changes": [{"path": script}]}, "")),
-            acquire=Mock(side_effect=Boundary("lock"))))
+            RL, git_dir=lambda cwd: root, _release_backend=lambda cwd: "cloudflare", _cf_request=self.cas,
+            _in=lambda repo, sha, ref: sha in {self.main(i)["site"] for i in range(4)} | {self.main()["app"]},
+            read_remote_lock=lambda cwd: ("", {}), renew=Mock(), acquire=Mock(return_value={"lockId": "a" * 32}),
+            tools_only_plan=lambda *a: ({"changes": [{"path": self.script}]}, "")))
         stack.enter_context(patch.multiple(
-            RB, app_root=Mock(return_value=app), _require_clean=Mock(), _fetch_main=Mock(),
-            _blob=lambda repo, ref: SW.replace("19.6.100", base_shell).encode() if ref.endswith(":sw.js") else b"",
+            RB, app_root=lambda cwd: self.app, _require_clean=Mock(), _fetch_main=Mock(), _fetch_branches=Mock(),
+            _main_shas=lambda *a: self.main(), _head_of_main=lambda repo: self.main()["app" if repo == self.app else "site"],
+            _unreleased=lambda repo, sha, base: frozenset([sha]), _pid_alive=lambda pid: pid == os.getpid(),
+            _blob=lambda repo, ref: SW.encode() if ref.endswith(":sw.js") else b"", _pass_env_clean=lambda app: True,
             _EXACT_PLAN_MEMO={}, _LAST_SHIP_ENTRY_ID=[""], _LAST_SHIP_TOOLS_LANE=[False], _LAST_SHIP_TOOK=[False],
-            wait=Mock(return_value=("TURN", "")), _set_fields=Mock(return_value={}), _log_event=Mock(),
-            ticket_entry=Mock(side_effect=Boundary("refresh")), preflight=Mock(side_effect=Boundary("refresh"))))
-        stack.enter_context(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
+            _remote_branch=lambda repo, branch, label: self.row["app"]["sha"], _out=self.remote,
+            read_line=self.line, read_state=lambda cwd: ("", {}, self.line()), _spawn_recheck=self.spawn,
+            join=lambda *a, **kw: deepcopy(self.row), wait=Mock(return_value=("TURN", "")),
+            _version_plan=lambda *a: {"asked": "19.8.0"}, _carry_info=Mock(return_value=None),
+            _assemble=self.assemble, _trees_key=lambda *a: self.assembled,
+            batch_version=lambda *a, **kw: "19.8.0", preflight=Mock(side_effect=AssertionError("unexpected preflight"))))
+        self.eid = self.add("a", stale=True)
 
-        for label, now, mains, reason in (
-            ("fresh / old main", issued, old, ""),
-            ("fresh / new main", issued, main_at(issued), script),
-            ("oldest expired / old main", utc("10:00:00"), old, "oldest pass"),
-            ("expired / old main", ship_at, old, "not kept"),
-            ("expired / new main", ship_at, main_at(ship_at), "not kept"),
-        ):
-            os.environ[NOW] = now
-            eid = RL._now().strftime("%Y%m%dT%H%M%SZ-aaaaaaaa")
-            ticket = RB._ticket_for_join(site, parts, [], "")
-            solo = dict(parts, id=eid, state="waiting", holder="owner", solo=True, ticket=ticket, queuedAt=now)
-            why = RB._exact_ready(site, app, solo, mains)
-            check(RB._ticket_full(ticket) and ticket["at"] == issued and ticket["main"] == old
-                  and (reason in why if reason else not why),
-                  f"19.8.0 {label}: full ticket accepted, exact readiness: {why or 'ready'}")
-            if now != ship_at and reason:
+    def main(self, n=None):
+        return {"site": str(1 + (self.base if n is None else n)) * 40, "app": "5" * 40}
+
+    def at(self, seconds):
+        os.environ[NOW] = RL._iso(RL._parse_iso(self.ship_at) + dt.timedelta(seconds=seconds))
+
+    @property
+    def row(self):
+        return self.rows[self.eid]
+
+    def line(self, cwd=None):
+        return deepcopy(sorted(self.rows.values(), key=RB._line_key))
+
+    def cas(self, method, path, body):
+        assert (method, path) == ("POST", "/queue/cas")
+        if self.before_cas:
+            hook, self.before_cas = self.before_cas, None
+            hook()
+        row = self.rows[body["entryId"]]
+        if row["_sha"] != body["expectedVersion"]:
+            return {"swapped": False}
+        version = str(int(row["_sha"]) + 1)
+        self.rows[row["id"]] = dict(deepcopy(body["entry"]), _sha=version, _ref=row["_ref"])
+        return {"swapped": True, "version": version}
+
+    def remote(self, args, repo, **kw):
+        assert args[0] == "ls-remote"
+        tip = self.main()["app" if repo == self.app else "site"]
+        return "\n".join(f"{tip if ref.endswith('/main') else self.row['app']['sha']}\t{ref}" for ref in args[2:])
+
+    def add(self, tag, *, stale=False, priority=False):
+        eid = RL._now().strftime("%Y%m%dT%H%M%SZ-") + tag * 8
+        row = dict(id=eid, state="waiting", holder=tag, queuedAt=os.environ[NOW], _sha="1", _ref=eid,
+                   app={"branch": f"wt/{tag}", "sha": tag * 40}, solo=priority)
+        if priority:
+            row["priority"] = RB._priority_mark("owner", solo_before=False)
+        self.write_ticket(row, stale=stale)
+        row["ticket"] = RB._ticket_for_join(self.site, row, [], "")
+        self.rows[eid] = row
+        return eid
+
+    def trees(self, row):
+        # Different site mains always change the assembled tree, even with the same app commit.
+        return self.main()["site"][:20] + row["app"]["sha"][:20], dict(self.main(), app=row["app"]["sha"])
+
+    def write_ticket(self, row, *, stale=False):
+        key, trees = self.trees(row)
+        now = os.environ[NOW]
+        RB._write_json_atomic(RB._ticket_path(row), {
+            "v": RB.STORE_V, "app": row["app"]["sha"], "main": self.main(), "mainShell": "19.6.100",
+            "at": self.issued if stale else now, "level": "full", "key": key, "gates": [],
+        })
+        RB._write_json_atomic(self.root / "passes" / f"{key}.json", {
+            "v": RB.STORE_V, "trees": trees, "units": {"main:desktop": {"at": self.oldest if stale else now},
+                                                       "main:mobile": {"at": _utc("05:25:00") if stale else now}},
+        })
+
+    def step(self, holder="driver"):
+        return RB._exact_drive_step(self.site, self.app, RB._waiting(self.line()), holder=holder, say=lambda _: None)
+
+    def ship(self):
+        RB._remember(self.site, self.row)
+        return RB.ship(self.site, holder=self.row["holder"], summary="fixture", app_branch=self.row["app"]["branch"],
+                       solo=self.row["solo"], version="19.8.0", wait_s=0, quiet=True)
+
+    def assemble(self, cwd, app, lock, holder, pool, ver, **kw):
+        self.assembled = self.trees(pool[0])
+        return dict(entries=pool, notes=[], shell=ver)
+
+    def take(self):
+        batch = RB.take(self.site, holder="driver", quiet=True)
+        RB._write_local_json(self.site, RB.BATCH_FILE, None)
+        return batch
+
+    def refresh(self, run):
+        with patch.object(RB, "preflight", side_effect=run) as pf:
+            result = RB.ticket_entry(self.site, self.eid, by="driver", quiet=True, recheck=True)
+            check(pf.call_count == 1 and pf.call_args.kwargs["full"] is True, "recheck requests one full preflight")
+            return result[0]
+
+    def rejects_old_passes(self, candidate=None):
+        candidate = candidate or self.row
+        key, trees = self.trees(self.row)
+        with patch.object(RB, "_trees_key", return_value=(key, trees)):
+            transfer = RB._transfer_exact_passes(self.site, self.app, candidate)
+        return (self.script in RB._exact_ready(self.site, self.app, candidate, self.main())
+                and self.script in transfer.get("skipped", "") and not RB._load_passes(key)
+                and not RB._kept_gate_count(key))
+
+
+@contextlib.contextmanager
+def _refresh_line(slots=1, *, now=_RefreshLine.ship_at):
+    with tempfile.TemporaryDirectory(prefix="solo-refresh-") as tmp, contextlib.ExitStack() as stack:
+        yield _RefreshLine(pathlib.Path(tmp), stack, slots, now)
+
+
+def _check_refresh_clocks():
+    # The ticket was signed after main moved but retains the base from the first pass.
+    f = _RefreshLine
+    for label, now, moved, reason in (
+        ("fresh / old", f.issued, False, ""),
+        ("fresh / new", f.issued, True, f.script),
+        ("5h30 margin", _utc("09:27:56"), False, ""),
+        ("one second inside margin", _utc("09:27:57"), False, "oldest pass"),
+        ("6h", _utc("09:57:56"), False, "oldest pass"),
+        ("6h + 1s", _utc("09:57:57"), False, "oldest pass"),
+        ("expired / old", f.ship_at, False, "not kept"),
+        ("expired / new", f.ship_at, True, "not kept"),
+    ):
+        with _refresh_line(now=now) as q:
+            q.row["solo"] = True
+            q.base = int(moved and now >= f.moved)
+            ticket = RB._ticket_for_join(q.site, q.row, [], "")
+            why = RB._exact_ready(q.site, q.app, q.row, q.main())
+            check(f.oldest < f.moved < f.issued and RB._ticket_full(ticket) and ticket["at"] == f.issued
+                  and ticket["main"] == q.main(0) and (reason in why if reason else not why),
+                  f"19.8.0 {label}: valid full ticket, exact readiness: {why or 'ready'}")
+            if label.startswith("6h"):
+                check(("main:desktop" in RB._load_passes(ticket["key"])) == (label == "6h"),
+                      f"{label}: individual pass TTL is inclusive, independent of readiness margin")
+            if now not in (f.ship_at, f.issued):
+                check(q.step() == ("wait" if reason else "lead") and q.spawn.call_count == int(bool(reason)),
+                      f"{label}: drive respects the readiness margin")
                 continue
+            status, _, batch = q.ship()
+            check((status == "WAITING" and not batch and not RL.acquire.called and q.spawn.call_count == 1
+                   and q.spawn.call_args.args[1] == q.eid) if reason else
+                  (status == "LEADER" and RL.acquire.called and not q.spawn.called),
+                  f"19.8.0 {label}: owned solo ship expects {'refresh before lock' if reason else 'lock'} "
+                  f"(got {status}, spawns={q.spawn.call_count}, locks={RL.acquire.call_count})")
+        with _refresh_line(now=now) as q:
+            q.row["solo"] = True
+            q.base = int(moved)
+            step = q.step()
+            check(step == ("wait" if reason else "lead") and q.spawn.call_count == int(bool(reason)),
+                  f"19.8.0 {label}: independent drive {'refreshes' if reason else 'leads'}")
 
-            # A driver in another checkout sees the same line without this worktree's JOINED_FILE.
-            spawn = Mock(return_value=(True, "fixture"))
-            with patch.multiple(RB, read_line=Mock(return_value=[solo]), _main_shas=Mock(return_value=mains),
-                                join=Mock(return_value=solo), _spawn_recheck=spawn, _local_json=Mock(return_value={})):
-                step = RB._exact_drive_step(site, app, [solo], holder="driver", say=lambda _: None)
-                if reason:
-                    check(step == "wait" and spawn.call_count == 1 and spawn.call_args.args[1] == eid,
-                          f"19.8.0 {label}: drive requests refresh and waits")
-                else:
-                    check(step == "lead" and not spawn.called, f"19.8.0 {label}: drive leads without refresh")
-                RB._local_json.side_effect = lambda cwd, name: {eid: solo} if name == RB.JOINED_FILE else {}
-                # Report the ownership shortcut without requiring a future runner to preserve it.
-                owned = RB._exact_drive_step(site, app, [solo], holder="owner", say=lambda _: None)
-                spawn.side_effect = Boundary("refresh")
-                try:
-                    action, _, _ = RB.ship(site, holder="owner", summary="fixture", app_branch=parts["app"]["branch"],
-                                           solo=True, version="19.8.0", wait_s=0, quiet=True)
-                except Boundary as exc:
-                    action = str(exc)
-                expected = "refresh" if reason else "lock"
-                check(action == expected, f"19.8.0 {label}: own solo ship expected {expected} first "
-                      f"(first: {action}, drive here: {owned})")
+
+def _check_refresh_contention():
+    with _refresh_line() as q:
+        # Pause one writer between read and CAS. Its rival wins, but no ticketRun exists yet.
+        winner = []
+        q.before_cas = lambda: winner.append(q.step("rival"))
+        loser = q.step()
+        check(winner == ["wait"] and loser == "wait" and not q.row.get("ticketRun")
+              and q.spawn.call_count == 1 and q.row["recheck"]["n"] == 1 and q.row["recheck"]["by"] == "rival",
+              f"two writers before ticketRun: losing CAS waits without a second spawn ({loser}, {q.spawn.call_count})")
+
+    with _refresh_line() as q:
+        check(q.step() == "wait", "stale ordinary starts refresh")
+        q.at(10)
+        ready = q.add("b")
+        # Fake only the disjoint git histories. The real exact selector decides whether b can pass a.
+        with patch.object(RL, "_in", return_value=False), patch.object(RB, "_out", return_value="base"), \
+                patch.object(RB.RS, "_git_raw_changes", side_effect=lambda repo, mb, sha: (
+                    True, [("M", sha + ".js", b"a", b"b")], "")):
+            step, batch = q.step(), q.take()
+        check(step == "lead" and batch.get("exactFirst") and batch.get("bypassedIds") == [q.eid]
+              and [e["id"] for e in batch["entries"]] == [ready] and q.spawn.call_count == 1,
+              "independent exact-ready entry progresses while an ordinary recheck starts")
+
+    with _refresh_line() as q:
+        q.row.update(solo=True, scopedBypassCount=RB.MICRO_LANE_MAX_BYPASS)
+        q.at(15)
+        first = q.add("b", priority=True)
+        status, _, batch = q.ship()
+        check(status == "LEADER" and [e["id"] for e in batch["entries"]] == [first] and not q.spawn.called,
+              "explicit priority precedes owned solo even at the scoped bypass limit")
+
+
+def _check_refresh_at_lock():
+    with _refresh_line() as q:
+        def rebuild(*args, **kwargs):
+            pinned = q.main()
+            q.at(20)
+            q.base = 1
+            try:
+                RB._check_preflight_inputs(q.site, q.app, q.row, pinned, "19.8.0", "fix")
+            except RB._RebuildPreflight:
+                # Stand in for the rebuilt suites. Runner.test_rebuild_when_main_changes_mid_stage
+                # in verify_release_reservation exercises the preflight loop itself.
+                q.write_ticket(q.row)
+                return "PASSED", ""
+            return "ERROR", "changed main went undetected"
+
+        def acquire(*args, **kwargs):
+            q.base = 2
+            return {"lockId": "a" * 32}
+
+        check(q.step() == "wait" and q.spawn.call_count == 1, "M0 refresh starts before lock")
+        state = q.refresh(rebuild)
+        check(state == "PASSED" and q.row["ticket"]["main"] == q.main(1)
+              and not RB._exact_ready(q.site, q.app, q.row, q.main()) and q.step() == "lead",
+              "rebuilt M1 ticket is ready and can lead")
+        RL.acquire.side_effect = acquire
+        batch = q.take()
+        check(q.base == 2 and not batch.get("exactFirst") and not batch.get("passesFrom")
+              and q.assembled == q.trees(q.row) and q.rejects_old_passes(),
+              "main advances again at lock acquisition and M1 passes cannot transfer to M2")
+
+
+def _check_refresh_failures():
+    # Supplement verify_release_reservation.Runner.test_late_result_does_not_create_pass_ticket_or_void
+    # and test_publication_after_lock_and_before_verified_completion at the ticket/queue boundary.
+    with patch.object(sys, "path", sys.path.copy()):
+        from verify_release_reservation import Room
+
+    with _refresh_line() as q:
+        room = Room()
+        lease = RB.RR.Reservation("enforce")
+
+        def lose_lease(*args, **kwargs):
+            lease.received(q.row, [q.eid])
+            lease.claim(0)
+            room.fence += 1
+            lease.check()
+            return "PASSED", ""
+
+        old = q.row["ticket"]
+        with patch.object(RL, "_cf_request", side_effect=lambda method, path, body, **kw:
+                          room(method, path, body, **kw) if path == RB.RR.CAS else q.cas(method, path, body)), \
+                patch.object(RB.RR, "_observe"):
+            state = q.refresh(lose_lease)
+            lease.close()
+        check(lease.lost_preflight and state == "ERROR" and q.row["ticket"] == old
+              and not RB._load_passes(old["key"]) and not q.row.get("ticketVoid"),
+              "lost lease produces no new pass, ticket or gate failure")
+
+    with _refresh_line() as q:
+        state = q.refresh(lambda *a, **kw: ("FAILED", "main:desktop failed"))
+        check(state == "FAILED" and not RB._has_ticket(q.row) and not q.row.get("ticketRun")
+              and "main:desktop" in q.row["ticketVoid"]["why"] and not RB._hold_pick(q.site, q.app, q.line()),
+              "failed recheck voids the stale ticket and cannot lead")
+
+    with _refresh_line() as q:
+        old = q.row["ticket"]
+
+        def interrupt(*args, **kwargs):
+            q.write_ticket(q.row)
+            q.before_cas = Mock(side_effect=OSError("interrupted ticket publication"))
+            return "PASSED", ""
+
+        state = q.refresh(interrupt)
+        check(state == "ERROR" and q.row["ticket"] == old and q.row["ticketRun"]["state"] == "ERROR"
+              and RB._ticket_for_join(q.site, q.row, [], "")["at"] != old["at"],
+              "interrupted queue publication leaves the new ticket local and ends the run")
+
+    with _refresh_line() as q:
+        room = Room()
+        room.lock = "d" * 32
+        lease = RB.RR.Reservation("enforce")
+        with patch.object(RL, "_cf_request", side_effect=room):
+            lease.adopt(dict(entries=[q.row], lockId=room.lock))
+            try:
+                lease.publish()
+                raise KeyboardInterrupt
+            except KeyboardInterrupt:
+                lease.close()
+        check(room.publishing and room.ops == ["adopt", "publish", "renew"] and room.phases[-1] == "RECONCILING",
+              "interruption after publish stays fenced for reconciliation without completion or retry")
+
+
+def _check_priority_burst(slots, bypass):
+    """Helium: M1 races refresh one. M2 and M3 both land before refresh two reaches the queue."""
+    with _refresh_line(slots) as q:
+        label = f"Helium {slots} slot(s), bypass={bypass}"
+        q.row["scopedBypassCount"] = bypass
+
+        def slot(name, priority=False):
+            return RB._acquire_host_preflight_slot(q.root, slug=name, branch=name, holder=name,
+                                                   say=lambda _: None, priority=priority)
+
+        def publish(tag, start):
+            q.at(start + 15)
+            first = q.add(tag, priority=True)
+            step = q.step()
+            batch = q.take()
+            check(step == "lead" and batch.get("solo") and [e["id"] for e in batch["entries"]] == [first]
+                  and not batch.get("bypassedIds") and q.row["scopedBypassCount"] == bypass,
+                  f"{label}: priority {tag} leads at +{start + 15}s without a scoped bypass")
+            q.at(start + 20)
+            del q.rows[first]
+            q.base += 1
+
+        def during_refresh(*args, **kwargs):
+            q.at(start + 1)
+            check(RB._ticket_run_live(RB._ticket_run(q.row)) and q.step() == "wait"
+                  and q.spawn.call_count == index + 1, f"{label}: live refresh {index + 1} waits without respawn")
+            # The heavy stage yields its slot before the final ticket write. With two slots a priority
+            # preflight can overlap it. With one slot the first poll releases the finished heavy stage.
+            with contextlib.ExitStack() as heavy:
+                heavy.enter_context(slot("ordinary"))
+
+                def yield_slot(_):
+                    if poll.call_count > 1:
+                        raise AssertionError("priority stalled")
+                    heavy.close()
+
+                with patch.object(RB.time, "sleep", side_effect=yield_slot) as poll:
+                    with slot(tag, priority=True):
+                        check(poll.call_count == 2 - slots, f"{label}: priority slot admission on M{q.base}")
+            # Worst-case race: preflight finished, but ticket_entry hasn't put the ticket on the queue.
+            q.write_ticket(q.row)
+            publish(tag, start)
+            if index == 1:
+                local = RB._ticket_for_join(q.site, q.row, [], "")
+                check(q.rejects_old_passes(dict(q.row, ticket=local)), f"{label}: M1 passes rejected on M2")
+                publish("d", start + 25)
+            return "PASSED", ""
+
+        # Let the process startup grace expire between completed rechecks without sleeping.
+        interval = RB.EXACT_RECHECK_START_GRACE_S + 30
+        for index, tag in enumerate(("b", "c")):
+            start = index * interval
+            q.at(start)
+            pinned = q.main()
+            check(q.step() == "wait" and q.spawn.call_count == index + 1 and RL.acquire.call_count == index,
+                  f"{label}: refresh {index + 1} starts without locking")
+            state = q.refresh(during_refresh)
+            check(state == "PASSED" and q.row["ticket"]["main"] == pinned and q.rejects_old_passes(),
+                  f"{label}: M{index} ticket cannot supply passes on M{q.base}")
+
+        q.at(2 * interval)
+        step = q.step()
+        batch = q.take()
+        check(q.base == 3 and q.spawn.call_count == 2 and q.row["recheck"]["n"] == 2
+              and step == "lead" and [e["id"] for e in batch["entries"]] == [q.eid]
+              and not batch.get("exactFirst") and not batch.get("passesFrom") and q.rejects_old_passes(),
+              f"{label}: M3 ordinary leads via safe fallback without obsolete passes or a third recheck")
+
+
+def check_pre_lock_refresh() -> None:
+    _check_refresh_clocks()
+    _check_refresh_contention()
+    _check_refresh_at_lock()
+    _check_refresh_failures()
+    for slots in (1, 2):
+        for bypass in (0, RB.MICRO_LANE_MAX_BYPASS):
+            _check_priority_burst(slots, bypass)
 
 
 def main() -> int:  # noqa: PLR0915
