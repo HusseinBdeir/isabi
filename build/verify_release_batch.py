@@ -293,12 +293,13 @@ class _RefreshLine:
         # Different site mains always change the assembled tree, even with the same app commit.
         return self.main()["site"][:20] + row["app"]["sha"][:20], dict(self.main(), app=row["app"]["sha"])
 
-    def write_ticket(self, row, *, stale=False):
+    def write_ticket(self, row, *, stale=False, request=""):
         key, trees = self.trees(row)
         now = os.environ[NOW]
         RB._write_json_atomic(RB._ticket_path(row), {
             "v": RB.STORE_V, "app": row["app"]["sha"], "main": self.main(), "mainShell": "19.6.100",
             "at": self.issued if stale else now, "level": "full", "key": key, "gates": [],
+            **({"shipRequest": request, "startedAt": now} if request else {}),
         })
         RB._write_json_atomic(self.root / "passes" / f"{key}.json", {
             "v": RB.STORE_V, "trees": trees, "units": {"main:desktop": {"at": self.oldest if stale else now},
@@ -585,6 +586,22 @@ def _check_refresh_ownership():
     with _refresh_line() as q:
         q.step()
         q.at(1)
+        second = q.add("b")
+        RB._remember(q.site, q.rows[second])
+        with patch.object(RB, "batch_cap", return_value=2):
+            check(q.step() == "wait" and q.spawn.call_count == 1 and not RL.acquire.called,
+                  "a local multi-entry batch waits outside the lock while a selected member refreshes")
+    with _refresh_line() as q:
+        lock = {"lockId": "original"}
+        batch = q.assemble(q.site, q.app, lock, "test", [deepcopy(q.row)], "19.8.0")
+        q.row["priority"] = RB._priority_mark("owner", solo_before=False)
+        again = RB._take_pre_lock_checks(q.site, q.app, batch, lock, now=RL._now())
+        check(not again["entries"] and again["preLockRace"] == [q.eid] and RB._priority(q.row),
+              "a priority change during assembly sends the batch back with the owner's mark intact")
+
+    with _refresh_line() as q:
+        q.step()
+        q.at(1)
 
         def complete(*a, **kw):
             q.write_ticket(q.row)
@@ -664,7 +681,7 @@ def _request_line():
 
         def passed(*a, state="PASSED", **kw):
             q.at(60)
-            q.write_ticket({"app": {"branch": "wt/a", "sha": q.head["wt/a"]}})
+            q.write_ticket({"app": {"branch": "wt/a", "sha": q.head["wt/a"]}}, request=kw.get("_request_token", ""))
             return state, "fixture"
 
         q.passed = passed
@@ -787,7 +804,7 @@ def _check_request_failures():
               and q.only()["request"]["token"] == token, "a battery stop ends nothing: the same request carries on, on AC")
     with _request_line() as q:   # cut off right after its checks passed: the ticket is this request's, so no second run
         def killed(*a, **kw):
-            q.passed()
+            q.passed(**kw)
             raise RuntimeError("fixture: process cut off")
 
         q.pf.side_effect = killed
@@ -812,6 +829,11 @@ def _check_request_failures():
 
 
 def _check_request_respects_line():
+    with _request_line() as q:
+        eid = q.add("a")
+        del q.rows[eid]["ticket"]
+        check(q.req() == "REFUSED" and not q.pf.called and "ticket" not in q.only(),
+              "existing unticketed entry is never replaced or implicitly retried")
     with _request_line() as q:   # removed (canceled) after it joined: never put back
         q.req()
         token = q.token()
@@ -824,7 +846,10 @@ def _check_request_respects_line():
         token = q.token()
         q.rows.clear()
         q.on_main = True
-        check(q.req(request=token) == "SHIPPED" and not q.rows, "an entry cleared after its release reads SHIPPED, not joined again")
+        with patch.object(RB, "_live_evidence", side_effect=[(False, "19.8.0"), (True, "19.8.0")]):
+            check(q.req(request=token) == "WAITING" and not q.rows,
+                  "main without live evidence never counts as delivery or triggers another join")
+            check(q.req(request=token) == "SHIPPED" and not q.rows, "cleared entry is verified live, never joined again")
     for label, change in (("held", {"hold": {"until": "2026-12-18T23:00:00Z", "with": []}, "ticket": None}),
                           ("left out", {"state": "left_out", "note": "gate failed", "gateFailed": True}),
                           ("in line with other commits", {"app": {"branch": "wt/a", "sha": "f" * 40}}),
@@ -834,7 +859,8 @@ def _check_request_respects_line():
             q.rows[eid] = {k: v for k, v in {**q.rows[eid], **change}.items() if v is not None}
             before = deepcopy(q.rows)
             state = q.req()
-            check(state == ("WAITING" if label == "held" else "REFUSED") and q.rows == before and not q.pf.called,
+            check(state == "REFUSED" and q.rows == before and not q.pf.called
+                  and (label != "held" or "ticket --id" in q.why),
                   f"an entry of the branch that is {label} stays exactly as it is: nothing checked, replaced or revived ({state})")
     with _request_line() as q:   # window, urgent, solo and priority are the join's own, as with a plain ship
         state = q.req(windowed=True)
@@ -860,8 +886,10 @@ def _check_request_concurrent():
         q.pf.side_effect = q.passed
         claim = q.root / "requests" / token / RB.PREFLIGHT_CLAIM
         RB._write_json_atomic(claim, {"pid": 424242, "host": socket.gethostname(), "at": RL._iso(RL._now())})
+        q.at((RB.PREFLIGHT_CLAIM_MAX_H + 1) * 3600)
         with patch.object(RB, "_pid_alive", lambda pid: True):
             state = q.req(request=token)
+        q.at(0)
         check(state == "WAITING" and not q.pf.called and not q.rows and claim.exists(),
               "a second process of the same request starts nothing while the first is alive")
         state = q.req(request=token)   # that process is gone (the fixture's _pid_alive knows only this one): taken over
@@ -921,6 +949,17 @@ def _check_ticket_not_downgraded():
 
 
 def _check_request_boundaries():
+    with _request_line() as q:
+        q.pf.side_effect = RB.BatchError("a standalone check is already running")
+        check(q.req() == "REFUSED" and not q.rows, "colliding preflight never joins")
+        token = q.token()
+        q.passed()
+        q.pf.side_effect = q.passed
+        check(q.req(request=token) == "WAITING" and q.pf.call_count == 2 and len(q.rows) == 1,
+              "a standalone ticket completed during the request cannot authorize its join")
+    with _request_line() as q:
+        q.pf.side_effect = lambda *a, **kw: q.passed()
+        check(q.req() == "REFUSED" and not q.rows, "a standalone ticket substituted after checks cannot join")
     with _request_line() as q, patch.object(RB, "_tools_lane", side_effect=AssertionError("unexpected tools push")):
         q.req()
         token = q.token()
