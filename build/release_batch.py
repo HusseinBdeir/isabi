@@ -121,6 +121,8 @@ Commands
   python build/release_batch.py ship --holder "<session>" --summary "<what ships>" [--app-branch wt/x]
                                      [--site-branch wt/y] [--gate "isabi-app: node build/verify_x.mjs"]... [--wait 540]
                                      [--solo] [--change breaking|feat|fix] [--priority] [--no-lead]
+                                     [--preflight-first [--request <token>]]  (check, then ship, in one command; only on
+                                      this flag, for the exact commits read at its start: see "preflight first")
   python build/release_batch.py prioritize --id <entry> [--off] [--by "<who>"] [--json]
                                      (only on the owner's word: that change goes first in line, in a batch of its own;
                                       see "owner priority jump". Test: python build/verify_release_priority.py)
@@ -1548,11 +1550,43 @@ def _validate_entry_log_anchors(summary: str, log_note: str, *, cwd: Path, app: 
     return cleaned
 
 
+def _ticket_newer(cur: object, new: object) -> bool:
+    """Is the ticket an entry carries (`cur`) a later check than the one a join brings (`new`)? Only between two real
+    tickets: the owner's --no-ticket word, given now or standing on the entry, is never weighed by its time."""
+    if not (isinstance(cur, dict) and isinstance(new, dict)) or cur.get("waived") or new.get("waived"):
+        return False
+    c_at, n_at = RL._parse_iso(str(cur.get("at") or "")), RL._parse_iso(str(new.get("at") or ""))
+    return c_at is not None and n_at is not None and c_at > n_at
+
+
+def _intent_parts_moved(want: dict, have: dict) -> str:
+    """'' when `have` (the branches as just read: {kind: {branch, sha}}) is exactly what a request was authorized for
+    (`want`): the same repositories, each the same branch at the same commit. Else what differs, for the refusal: a
+    branch that moved, one that is no longer part of it (it reached main, or is gone), or one that was not asked for."""
+    for kind, label in (("app", "isabi-app"), ("site", "isabi")):
+        w, h = want.get(kind) or {}, have.get(kind) or {}
+        if not w and not h:
+            continue
+        if not h:
+            return f"{label} {w.get('branch')} ({str(w.get('sha') or '')[:7]}) is no longer what this request would ship"
+        if not w:
+            return f"{label} {h.get('branch')} was not part of what this request was authorized for"
+        if str(w.get("branch") or "") != str(h.get("branch") or "") or str(w.get("sha") or "") != str(h.get("sha") or "") \
+                or not w.get("sha"):
+            return (f"{label} {w.get('branch')} was authorized at {str(w.get('sha') or '')[:7]} and is at "
+                    f"{str(h.get('sha') or '')[:7]} now")
+    return ""
+
+
 def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), quiet: bool = False, force: bool = False, solo: bool = False,
          no_ticket: str = "", log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False,
-         priority: bool = False) -> dict:
+         priority: bool = False, _intent: dict | None = None) -> dict:
     """Put a finished, pushed change in the line. Joining again with the same commits keeps its place.
+    `_intent` (ship --preflight-first only, see "preflight first"): the join of one request, bound to the exact commits
+    it was authorized for. The branches are read here once more and must be those commits, all of them and no others;
+    the ticket must be a full one of this request's own time, never a waiver; no entry of the branch is replaced; and
+    the entry is created under the request's own id, so a second try of the same request finds it instead of adding one.
     `solo`: this change ships in a batch of its own (a risky migration: see _solo_rule). `windowed`: holds non-urgent
     shell polish for the twice-daily Asia/Beirut windows (06:00/14:00) unless an urgent batch ships sooner. A change
     that joins again after a leader left it out for a failed gate is marked `suspect`: it ships in a normal batch,
@@ -1601,6 +1635,13 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 print(f"NOTE: {label} {branch} ({sha[:7]}) is already on main; not queued.")
             continue
         parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
+    if _intent is not None:
+        if force or str(no_ticket or "").strip():
+            raise BatchError("a --preflight-first request joins on its own checks: never with --force or --no-ticket.")
+        moved = _intent_parts_moved(_intent.get("parts") or {}, parts)
+        if moved:   # read inside the join itself: what joins is what was authorized, or nothing
+            raise BatchError(f"nothing was joined: {moved}. This request was for those exact commits; start a new one for "
+                             "what the branches hold now.")
     if not parts:
         raise BatchError("everything named is already on origin/main: nothing to release.")
     cleaned_note = _validate_entry_log_anchors(summary, log_note, cwd=cwd, app=app, parts=parts)
@@ -1612,6 +1653,14 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         ticket = _ticket_for_join(cwd, parts, cleaned_gates, no_ticket)   # raises when the change has none
     except BatchError as exc:
         no_ticket_err = exc   # raised below, unless this change already waits in line with the ticket it joined with
+    if _intent is not None and _tickets_on():
+        if no_ticket_err is not None:
+            raise no_ticket_err   # its own preflight just ran: an entry's older ticket is no stand-in for it
+        t_at, asked_at = RL._parse_iso(str((ticket or {}).get("at") or "")), RL._parse_iso(str(_intent.get("requestedAt") or ""))
+        if (not isinstance(ticket, dict) or ticket.get("waived") or str(ticket.get("level") or "") != "full"
+                or t_at is None or asked_at is None or t_at < asked_at):
+            raise BatchError("nothing was joined: the ticket on record for these commits is not the full preflight this "
+                             "request ran (it is older than the request, or did not run every release gate).")
     lock_sha, lock, line = read_state(cwd)
     # A change that comes back after a failed gate (it is marked suspect below) counts only a ticket whose preflight ran
     # every release gate (owner 2026-12-10; see "entry tickets", rule 7). Set before the loop, so an entry of the branch
@@ -1642,6 +1691,13 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                              "--force only when the owner says so.")
         in_live_batch = bool(lock_sha) and (old.get("batch") or {}).get("lockId") == lock.get("lockId")
         unchanged = all((old.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
+        if _intent is not None and old.get("state") in ("waiting", "left_out") and not (old.get("state") == "waiting" and unchanged):
+            # A plain join replaces such an entry (other commits of the branch, or one a leader left out). A request
+            # that only asked to check and ship these commits never does: what is in line stays as it is.
+            raise BatchError(f"nothing was joined: {old['id']} ({parts[same[0]]['branch']}) is "
+                             f"{'left out' if old.get('state') == 'left_out' else 'in line with other commits'}, and a "
+                             "--preflight-first request never replaces an entry of its branch. Clear it first (leave --id), "
+                             "or ship the new commits with the usual preflight and ship.")
         void = old.get("ticketVoid") if isinstance(old.get("ticketVoid"), dict) else {}
         if ticket and not ticket.get("waived") and void and unchanged and old.get("state") == "waiting" and not old.get("ticket"):
             t_at, v_at = RL._parse_iso(str(ticket.get("at") or "")), RL._parse_iso(str(void.get("at") or ""))
@@ -1684,7 +1740,12 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                     change_skipped_live = bool(declared)
                 else:
                     changes["change"] = _change_record(kind_now)
-            if ticket and old.get("ticket") != ticket and not in_live_batch:
+            # Never back to an older ticket: the entry may carry one from a later check of these same commits (a
+            # re-check before the lock, run on another PC), and a join run again from here, with this PC's older ticket
+            # file, would undo it and cost the change that check a second time. Not when this join names other gates:
+            # then only the ticket on record here is known to cover them.
+            if (ticket and old.get("ticket") != ticket and not in_live_batch
+                    and not ("gates" not in changes and _ticket_newer(old.get("ticket"), ticket))):
                 changes["ticket"] = ticket  # an entry that waited without one (joined before the rule) keeps its place
                 if old.get("ticketVoid"):
                     changes["ticketVoid"] = None
@@ -1699,7 +1760,12 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 elif urgent and old.get("windowed"):
                     changes["windowed"] = None
                     changes["windowAfter"] = None
-            old = _set_fields(cwd, old["id"], changes, only_if=lambda e: e.get("state") == "waiting") or old
+            # Do not undo a hold, recheck result, or new batch stamp that raced this read.
+            expected = _recheck_snapshot(old)
+            updated = _set_fields(cwd, old["id"], changes, only_if=lambda e: _recheck_snapshot(e) == expected)
+            if updated is None:
+                raise BatchError("The queue entry changed during join. Check status before retrying.")
+            old = updated
             _remember(cwd, old)
             if not quiet:
                 print(f"Already in line: {old['id']} (place kept).")
@@ -1800,7 +1866,24 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         in_open, next_utc = beirut_release_window(now)
         entry["windowed"] = True
         entry["windowAfter"] = RL._iso(now if in_open else next_utc)
-    entry = _create_entry(cwd, entry)
+    if _intent is not None:
+        # The request's own id (planned and kept in its receipt before this write) and its token on the entry: the
+        # line creates an id once, so a write whose answer was lost, or a second process of the same request, meets
+        # the entry that is there instead of adding one.
+        entry["id"] = str(_intent["entryId"])
+        entry["request"] = {"token": str(_intent.get("token") or ""), "at": str(_intent.get("requestedAt") or "")}
+        _intent["writing"] = True   # from here on a failure may have written the line: the request only reads it again
+        try:
+            entry = _create_entry(cwd, entry)
+        except RL.LockError:
+            there = _find(read_line(cwd), entry["id"])
+            if not (there is not None and there.get("state") == "waiting"
+                    and (there.get("request") or {}).get("token") == entry["request"]["token"]
+                    and not _intent_parts_moved(parts, {k: there[k] for k in ("app", "site") if isinstance(there.get(k), dict)})):
+                raise
+            entry = there
+    else:
+        entry = _create_entry(cwd, entry)
     _remember(cwd, entry)
     if not quiet:
         print(f"In line: {entry['id']} ({_parts_text(entry)}).")
@@ -6127,11 +6210,292 @@ def abort_by_hand(cwd: Path = ISABI_ROOT) -> None:
     _write_local_json(cwd, MOVED_BACK_FILE, None)
 
 
+# ------------------------------------------------------------------------------------------------------ preflight first
+#
+# Owner 2026-12-19. `ship --preflight-first` is one command for "check this change, and ship it if it passes": the
+# session's own ship runs the change's full preflight (the existing one, nothing new) and then its usual join. Only on
+# that flag. A plain `preflight` still only checks and writes a ticket; nothing here watches for tickets, and there is
+# no job that joins a change later on its own.
+#   - What was asked for is exact commits. The request reads each branch on the remote before it starts and keeps the
+#     commits in its receipt; it reads them again after the preflight, and join reads them a third time itself
+#     (_intent): another commit, a branch that reached main meanwhile, or one more branch is a refusal, whatever
+#     ticket those other commits may have. Never with --force or --no-ticket.
+#   - One receipt per request, on this PC (SHIP_REQUEST_DIR_ENV/<token>/receipt.json), worked on by one process at a
+#     time (the claim a preflight folder uses). The token is printed (REQUEST:) and given again with --request to carry
+#     the same request on after a cut-off command; a second process of it waits, a token over SHIP_REQUEST_MAX_AGE_H
+#     old, or one this PC has no receipt of and that is not new, is refused.
+#   - The entry is created under the request's own id, planned and written in the receipt before the line is touched,
+#     and carries the token. Once that id is planned the request never creates again: a later run only reads the line
+#     (the entry is there: carry on waiting for it, whatever its state; it is not: SHIPPED when its commits are on
+#     main, else GONE). So an entry that was removed, left out or held is never put back or changed by a retry.
+#   - What is in line already stays as it is: the same commits waiting with a ticket (or held, or being checked or
+#     released) are waited for as they are, with no second preflight and no change to them; another session's entry,
+#     other commits of the branch, or a left-out entry is a refusal, where a plain join would replace it.
+#   - A change of release tools and checks only goes the tools lane before any of this, as with a plain ship.
+SHIP_REQUEST_DIR_ENV = "ISABI_SHIP_REQUEST_DIR"   # where requests keep their receipts (default ~/.theo/isabi-ship-requests)
+SHIP_REQUEST_RECEIPT = "receipt.json"
+SHIP_REQUEST_MAX_AGE_H = 24      # a request is carried on with its token this long (a ticket's own age at a join)
+SHIP_REQUEST_KEEP_DAYS = 3       # receipts older than this are cleared when a new request starts
+_SHIP_REQUEST_RE = re.compile(r"^(\d{8}T\d{6}Z)-([0-9a-f]{8,32})$")
+_LAST_SHIP_REQUEST: list[str] = [""]   # the token of the last ship --preflight-first (the command prints it)
+
+
+def _ship_request_parts(cwd: Path, app: Path, app_branch: str, site_branch: str) -> dict[str, dict]:
+    """The commits the named branches hold on the remote now, as join reads them: {kind: {branch, sha}}, without a
+    branch whose commit is on main already."""
+    parts: dict[str, dict] = {}
+    for kind, branch, repo in (("app", app_branch, app), ("site", site_branch, cwd)):
+        if not branch:
+            continue
+        sha = _remote_branch(repo, branch, "isabi-app" if kind == "app" else "isabi")
+        _fetch_main(repo)
+        if not RL._in(repo, sha, f"{RL.REMOTE}/main"):
+            parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
+    return parts
+
+
+def _ship_request_in_line(cwd: Path, parts: dict, holder: str) -> dict | None:
+    """What the line already holds for these branches, before a request spends a preflight or joins. The entry to wait
+    for as it is (the same commits, waiting with a ticket, held, being checked or being released), or None (nothing of
+    the branch waits, or the same commits wait with no ticket yet: the request's preflight gives it one, place kept).
+    Raises for what a plain join would replace or take over: a request never does."""
+    lock_sha, lock, line = read_state(cwd)
+    joined_here = _local_json(cwd, JOINED_FILE)
+    for old in line:
+        same = [k for k in parts if (old.get(k) or {}).get("branch") == parts[k]["branch"]]
+        if not same or old.get("state") not in ("waiting", "left_out"):
+            continue
+        name = f"{old['id']} ({parts[same[0]]['branch']})"
+        if old["id"] not in joined_here and old.get("holder") != holder:
+            raise BatchError(f"{name} belongs to {old.get('holder', '?')}: only that session joins it again or clears it. "
+                             "Nothing was checked or joined.")
+        unchanged = all((old.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
+        if old.get("state") == "waiting" and unchanged:
+            in_live = bool(lock_sha) and (old.get("batch") or {}).get("lockId") == lock.get("lockId")
+            if old.get("ticket") or _held(old) or in_live or _ticket_run_live(_ticket_run(old)):
+                return old
+            continue
+        raise BatchError(f"{name} is {'left out' if old.get('state') == 'left_out' else 'in line with other commits'}, and a "
+                         "--preflight-first request never replaces or revives an entry of its branch. Nothing was checked "
+                         "or joined. Clear it first (leave --id), or use the usual preflight and ship.")
+    return None
+
+
+def _ship_request_prune(store: Path) -> None:
+    """Receipts older than SHIP_REQUEST_KEEP_DAYS go. Best effort."""
+    try:
+        cutoff = time.time() - SHIP_REQUEST_KEEP_DAYS * 86400
+        for d in list(store.iterdir())[:400]:
+            if d.is_dir() and _SHIP_REQUEST_RE.match(d.name) and d.stat().st_mtime < cutoff \
+                    and not (d / PREFLIGHT_CLAIM).exists():
+                shutil.rmtree(d, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _ship_preflight_first(cwd: Path, app: Path, *, holder: str, summary: str, app_branch: str, site_branch: str,
+                          gates: tuple[str, ...] | list[str], solo: bool, log_note: str, change: str, windowed: bool,
+                          urgent: bool, priority: bool, request: str, quiet: bool) -> tuple[str, str, dict | None]:
+    """One request of `ship --preflight-first` (see above). ("ENTRY", "", entry): the change is in line, ship carries on
+    as after its join. Else (state, message, None): WAITING (another process works on this request, or the PC is on
+    battery), FAILED / CLASH (its preflight; nothing was joined), SHIPPED / GONE (an earlier run of this request joined
+    it, and the entry has left the line). Raises BatchError for a refusal: nothing was joined."""
+    now = RL._now()
+    token = "".join(str(request or "").split())
+    given = bool(token)
+    if not given:
+        token = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:12]}"
+    m = _SHIP_REQUEST_RE.match(token)
+    try:
+        made = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc) if m else None
+    except ValueError:
+        made = None
+    if made is None:
+        raise BatchError("--request takes the token a --preflight-first ship printed (REQUEST: <UTC time>-<hex>).")
+    age_s = ((now if now.tzinfo is not None else now.replace(tzinfo=dt.timezone.utc)) - made).total_seconds()
+    if not -300 <= age_s <= SHIP_REQUEST_MAX_AGE_H * 3600:   # noqa: PLR2004
+        how_old = "dated in the future" if age_s < 0 else f"over {SHIP_REQUEST_MAX_AGE_H} hours old"
+        raise BatchError(f"request {token} is not carried on: its token is {how_old}. See status for what is in line, "
+                         "and start a new request (the same command without --request).")
+    store = _store_dir(SHIP_REQUEST_DIR_ENV, "isabi-ship-requests")
+    req_dir = store / token
+    if given and not _read_json_file(req_dir / SHIP_REQUEST_RECEIPT):
+        raise BatchError(f"request {token} has no readable receipt on this PC. Check the original checkout and queue.")
+    _LAST_SHIP_REQUEST[0] = token
+    if not given:
+        _ship_request_prune(store)
+    req_dir.mkdir(parents=True, exist_ok=True)
+    claim = req_dir / PREFLIGHT_CLAIM
+    try:
+        _preflight_claim(req_dir)   # one process per request on this PC; a claim left by a process that is gone is taken over
+    except BatchError:
+        _host, other_pid = _claim_owner(_read_json_file(claim))
+        return "WAITING", (f"request {token} is being worked on here already (process {other_pid or '?'}): nothing is "
+                           f"started twice. Run the same command with --request {token} again to see how it ended."), None
+    try:
+        return _ship_request_run(cwd, app, token, req_dir / SHIP_REQUEST_RECEIPT, holder=holder, summary=summary,
+                                 app_branch=app_branch, site_branch=site_branch, gates=gates, solo=solo, log_note=log_note,
+                                 change=change, windowed=windowed, urgent=urgent, priority=priority, quiet=quiet)
+    finally:
+        with contextlib.suppress(OSError):
+            if _claim_owner(_read_json_file(claim)) == (socket.gethostname(), os.getpid()):
+                claim.unlink()
+
+
+def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder: str, summary: str, app_branch: str,
+                      site_branch: str, gates: tuple[str, ...] | list[str], solo: bool, log_note: str, change: str,
+                      windowed: bool, urgent: bool, priority: bool, quiet: bool) -> tuple[str, str, dict | None]:
+    """The steps of one request, under its claim. The receipt is written before each step that the next run must know
+    of, so a run cut off anywhere is carried on, or ended, from what the receipt and the line say."""
+    def say(text: str) -> None:
+        if not quiet:
+            print(text, flush=True)
+
+    def iso() -> str:
+        return RL._iso(RL._now())
+
+    rc = _read_json_file(receipt)
+    if not rc and receipt.exists():
+        raise BatchError("Unreadable shipment receipt. Check the original request and queue.")
+
+    def keep(**more) -> None:
+        nonlocal rc
+        rc = {k: v for k, v in {**rc, **more}.items() if v is not None}
+        _write_json_atomic(receipt, rc)
+
+    def ended(state: str, why: str) -> None:
+        keep(stage="ENDED", ended={"state": state, "at": iso(), "why": why})
+        _log_event("preflight_first", {"lockId": "", "holder": holder, "version": ""}, request=token, cat=why,
+                   stage=state, requestedAt=rc.get("requestedAt"), preflightStartAt=rc.get("preflightStartAt"),
+                   preflightEndAt=rc.get("preflightEndAt"), runner=RUNNER_HASH)
+
+    again = "Start a new request if it should still ship (the same command without --request)."
+    intent = hashlib.sha256(json.dumps(
+        [holder.strip(), app_branch.removeprefix("origin/").removeprefix("refs/heads/"),
+         site_branch.removeprefix("origin/").removeprefix("refs/heads/"), sorted(str(g) for g in gates), bool(solo),
+         bool(priority), bool(windowed), bool(urgent), str(change or "").strip().lower()]).encode()).hexdigest()[:16]
+    if rc and (rc.get("v") != 1 or rc.get("token") != token or not isinstance(rc.get("parts"), dict)):
+        raise BatchError(f"the receipt of request {token} cannot be read ({receipt}): nothing is done from it. {again}")
+    if rc and rc.get("intent") != intent:
+        raise BatchError(f"request {token} was made with another command (holder, branches, gates or flags differ): a "
+                         "token only carries on the request it was printed for.")
+
+    # 1. A request that reached its join only reads the line from then on: nothing is created a second time.
+    if rc.get("entryId"):
+        there = next((e for e in read_line(cwd) if e["id"] == rc["entryId"]), None)
+        if there is not None:
+            if (_intent_parts_moved(rc["parts"], there)
+                    or (not rc.get("adopted") and (there.get("request") or {}).get("token") != token)):
+                raise BatchError("The recorded queue entry no longer matches this shipment request.")
+            if there.get("state") == "waiting" and not rc.get("joinedAt"):
+                keep(stage="JOINED", joinedAt=iso())
+            say(f"REQUEST: {token} joined {there['id']} already ({there.get('state')}): nothing is joined again.")
+            return "ENTRY", "", there
+        on_main = _parts_on_main(cwd, rc["parts"])
+        if not rc.get("ended"):
+            ended("SHIPPED" if on_main else "GONE", "entry_absent")
+        if on_main:
+            return "SHIPPED", (f"request {token}: its commits are on main, and its entry {rc['entryId']} has left the line "
+                               "(cleared after its release). Nothing more to do."), None
+        return "GONE", (f"request {token}: its entry {rc['entryId']} is not in the line "
+                        f"({'removed or cleared since it joined' if rc.get('joinedAt') else 'its join was cut off, and nothing of it is there'}), "
+                        f"and a request never joins a second time. {again}"), None
+
+    # 2. A request that ended is not done again.
+    if isinstance(rc.get("ended"), dict):
+        end_state, end_at = str(rc["ended"].get("state") or ""), str(rc["ended"].get("at") or "?")
+        text = f"request {token} ended at {end_at} ({rc['ended'].get('why') or end_state}): nothing is done again for it. {again}"
+        if end_state in ("FAILED", "CLASH"):
+            return end_state, text, None
+        raise BatchError(text)
+
+    # 3. Authorization: the exact commits the branches hold on the remote, and the line as it is.
+    parts_now = _ship_request_parts(cwd, app, app_branch, site_branch)
+    if not rc:
+        if not parts_now:
+            raise BatchError("everything named is already on origin/main: nothing to release.")
+        if _tools_lane_by_name(cwd, parts_now):
+            raise BatchError("For a tools-only change use plain ship. The tools lane checks it before pushing.")
+        waits = _ship_request_in_line(cwd, parts_now, holder)
+        keep(v=1, token=token, intent=intent, holder=holder.strip(), requestedAt=iso(), parts=parts_now, stage="AUTHORIZED")
+        say(f"REQUEST: {token} (" + "; ".join(f"{'isabi-app' if k == 'app' else 'isabi'} {p['branch']} at {p['sha'][:7]}"
+                                              for k, p in parts_now.items())
+            + f"). If this command is cut off, run it again with --request {token}: the same request carries on.")
+    else:
+        moved = _intent_parts_moved(rc["parts"], parts_now)
+        if moved:
+            ended("REFUSED", "branch_moved")
+            raise BatchError(f"nothing was joined: {moved}. Request {token} was for those exact commits. {again}")
+        waits = _ship_request_in_line(cwd, rc["parts"], holder)
+    want = rc["parts"]
+    if waits is not None:
+        if (_intent_parts_moved(want, waits)
+                or set(_validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))) - set(waits.get("gates") or [])
+                or (solo and not waits.get("solo")) or (priority and not _priority(waits))
+                or (windowed and not waits.get("windowed"))):
+            raise BatchError("A queued change has different controls or checks. Resolve that entry first.")
+        keep(stage="JOINED", entryId=waits["id"], adopted=True, joinedAt=iso())
+        say(f"REQUEST: {token}: {waits['id']} is in line with these commits already: it is waited for as it is (no second "
+            "preflight, nothing changed on it).")
+        return "ENTRY", "", waits
+
+    # 4. Its own full preflight (the existing one), unless this request's ticket is on record: a run cut off after it.
+    # Only a ticket written since this request's own preflight was started (the receipt says when): a request that has
+    # not started one yet always runs it, however fresh a ticket of these commits already is.
+    began_at = RL._parse_iso(str(rc.get("preflightStartAt") or ""))
+    t_have = _read_json_file(_ticket_path(want))
+    t_at = RL._parse_iso(str(t_have.get("at") or ""))
+    if not (t_have.get("v") == STORE_V and str(t_have.get("level") or "") == "full" and t_at is not None
+            and began_at is not None and t_at >= began_at
+            and all(str(t_have.get(k) or "") == str((want.get(k) or {}).get("sha") or "") for k in ("app", "site"))):
+        keep(stage="PREFLIGHT", preflightStartAt=iso(), preflightEndAt=None)
+        state, msg = preflight(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch,
+                               gates=gates, full=True, quiet=quiet, log_note=log_note, change=change, priority=priority,
+                               tools_lane=False)
+        keep(preflightEndAt=iso(), preflight=state)
+        if state == "BATTERY":
+            return "WAITING", f"{msg} Nothing was joined. On AC, run the same command with --request {token}.", None
+        if state == "NOTHING":
+            ended("REFUSED", "on_main")
+            raise BatchError("everything named is already on origin/main: nothing to release.")
+        if state != "PASSED":
+            ended(state if state in ("FAILED", "CLASH") else "FAILED", "preflight")
+            return (state if state in ("FAILED", "CLASH") else "FAILED"), f"{msg} Nothing was joined: request {token} ends here.", None
+    keep(stage="TICKET")
+
+    # 5. Authorization again, on the branches as they are after the checks (join reads them once more itself).
+    moved = _intent_parts_moved(want, _ship_request_parts(cwd, app, app_branch, site_branch))
+    if moved:
+        ended("REFUSED", "branch_moved")
+        raise BatchError(f"nothing was joined: {moved}. The checks ran on the commits request {token} was for, and the "
+                         f"branch is not at them any more. {again}")
+
+    # 6. The join, under the request's own id, planned in the receipt before the line is written.
+    plan = {"token": token, "requestedAt": str(rc.get("requestedAt") or ""), "parts": want,
+            "entryId": f"{RL._now().strftime('%Y%m%dT%H%M%SZ')}-{hashlib.sha256(token.encode()).hexdigest()[:12]}"}
+    keep(stage="JOINING", entryId=plan["entryId"], joinPlannedAt=iso())
+    try:
+        entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates,
+                     quiet=quiet, solo=solo, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
+                     priority=priority, _intent=plan)
+    except RL.LockError:
+        if not plan.get("writing"):   # refused before the line was written: the plan is taken back, nothing is in doubt
+            keep(stage="TICKET", entryId=None, joinPlannedAt=None)
+        raise
+    keep(stage="JOINED", entryId=entry["id"], joinedAt=iso(),
+         adopted=True if (entry.get("request") or {}).get("token") != token else None)
+    _log_event("preflight_first", {"lockId": "", "holder": holder, "version": ""}, ids=[entry["id"]], request=token,
+               stage="JOINED", requestedAt=rc.get("requestedAt"), preflightStartAt=rc.get("preflightStartAt"),
+               preflightEndAt=rc.get("preflightEndAt"), joinedAt=rc.get("joinedAt"), runner=RUNNER_HASH)
+    return "ENTRY", "", entry
+
+
 def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), version: str = "", wait_s: int = DEFAULT_WAIT_S, poll_s: int | None = None,
          quiet: bool = False, force: bool = False, max_changes: int | None = None,
          solo: bool = False, log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False,
-         priority: bool = False, tools_lane: bool = False) -> tuple[str, str, dict | None]:
+         priority: bool = False, tools_lane: bool = False, preflight_first: bool = False,
+         request: str = "") -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
     steps; the ship command starts lead for them, this function never does: see "ship leads what it takes"),
@@ -6145,6 +6509,13 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
         raise BatchError("--windowed and --urgent cannot be combined")
     if windowed and priority:
         raise BatchError("--windowed and --priority cannot be combined")
+    if request and not preflight_first:
+        raise BatchError("--request carries on a --preflight-first request: give both.")
+    if preflight_first and not _tickets_on():
+        raise BatchError("--preflight-first requires entry tickets.")
+    if preflight_first and (force or str(no_ticket or "").strip()):
+        raise BatchError("--preflight-first ships a change on its own checks: it cannot be combined with --force or "
+                         "--no-ticket.")
     batch_cap(max_changes)  # a bad limit stops here, before the change joins the line
     _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))
     app = app_root(cwd)
@@ -6153,20 +6524,31 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
     _LAST_SHIP_ENTRY_ID[0] = ""
     _LAST_SHIP_TOOLS_LANE[0] = False
     _LAST_SHIP_TOOK[0] = False
+    _LAST_SHIP_REQUEST[0] = ""
     own = _own_batch(cwd, *RL.read_remote_lock(cwd))
     if own:
         return own[0], own[1], (_local_json(cwd, BATCH_FILE) or None) if own[0] == "LEADER" else None
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
-    if tools_lane:
+    # A retry must reconcile its original receipt even if the branch now names tools only.
+    if tools_lane and not preflight_first:
         lane = _tools_lane(cwd, holder=holder, app_branch=app_branch, site_branch=site_branch, gates=gates, push=True,
                            wait_s=wait_s, poll_s=poll_s, quiet=quiet)
         if lane is not None:   # release tools and checks only: never in the line
             _LAST_SHIP_TOOLS_LANE[0] = True
             return ("WAITING" if lane[0] in ("BATTERY", "HELD") else lane[0]), lane[1], None
-    entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, quiet=quiet,
-                 force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
-                 priority=priority)
+    if preflight_first:
+        # Only here, on the flag: its full preflight first, then the join of exactly what was checked ("preflight first").
+        pf_state, pf_msg, pf_entry = _ship_preflight_first(
+            cwd, app, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, solo=solo,
+            log_note=log_note, change=change, windowed=windowed, urgent=urgent, priority=priority, request=request, quiet=quiet)
+        if pf_entry is None:
+            return pf_state, pf_msg, None
+        entry = pf_entry
+    else:
+        entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates,
+                     quiet=quiet, force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change,
+                     windowed=windowed, urgent=urgent, priority=priority)
     _LAST_SHIP_ENTRY_ID[0] = entry["id"]
     if windowed and not urgent and is_window_held(entry) and not _hold_pick(cwd, app, _waiting(read_line(cwd)), fetch=False):
         return ("WINDOWED", f"queued for the next Asia/Beirut release window ({entry.get('windowAfter')}) or next urgent batch.", None)
@@ -14481,6 +14863,16 @@ def main(argv: list[str] | None = None) -> int:
                          f"lead on the batch itself, in the background, and says where it logs; {SHIP_LEAD_ENV}=off the same)")
     sh.add_argument("--no-keepalive", action="store_true",
                     help="legacy no-op (waiting entries stay eligible up to 7 days without heartbeats)")
+    sh.add_argument("--preflight-first", action="store_true",
+                    help="check, then ship, in this one command: run this change's full preflight here first and, only if "
+                         "it passes, join the line with exactly the commits that were checked (the branches are read "
+                         "before, after, and by the join itself; a branch that moved is refused, nothing in line is "
+                         "replaced). It prints REQUEST: <token>. Not with --force or --no-ticket. Without this flag "
+                         "nothing changes: preflight only checks, ship only joins what has its ticket")
+    sh.add_argument("--request", default="", metavar="TOKEN",
+                    help="with --preflight-first: the token an earlier run of this same command printed, to carry that "
+                         f"request on after it was cut off instead of starting a second one (kept {SHIP_REQUEST_MAX_AGE_H} "
+                         "h, on the PC that started it)")
     j = sub.add_parser("join", help="join the line without waiting (host driver ships; stays eligible up to 7 days)")
     _add_ship_args(j)
     j.add_argument("--no-keepalive", action="store_true",
@@ -14642,7 +15034,8 @@ def main(argv: list[str] | None = None) -> int:
                                           wait_s=args.wait, force=args.force, max_changes=args.max_changes, solo=args.solo,
                                           no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
                                           windowed=args.windowed, urgent=args.urgent, priority=args.priority,
-                                          tools_lane=not args.no_tools_lane)
+                                          tools_lane=not args.no_tools_lane, preflight_first=args.preflight_first,
+                                          request=args.request)
             finally:
                 _SHIP_WILL_LEAD[0] = False
             if state == "LEADER" and not _LAST_SHIP_TOOLS_LANE[0]:
@@ -14673,7 +15066,8 @@ def main(argv: list[str] | None = None) -> int:
             elif state == "TURN":
                 print(f'Lead the batch now, in the background or with a long timeout (it can take minutes):\n'
                       f'  python build/release_batch.py take --holder "{args.holder}"')
-            return 3 if state in ("LEFT_OUT", "GONE", "HALF_FORMED") else 0
+            # FAILED / CLASH: only from --preflight-first (its preflight; nothing was joined).
+            return 3 if state in ("LEFT_OUT", "GONE", "HALF_FORMED", "FAILED", "CLASH") else 0
         elif args.cmd == "join":
             # A change of release tools and checks only has no line to join: it is checked and pushed here, once,
             # without waiting (ship waits for a release that does not carry it).
