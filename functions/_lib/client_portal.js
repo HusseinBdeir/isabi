@@ -75,6 +75,7 @@ import {
   MAX_ACTION_EVENTS_RETURNED,
   MAX_NOTES_PER_TENANT,
   actionFromRow,
+  actionMeasurementKey,
   changedActionFields,
   findMetricConflict,
   mergeActions,
@@ -310,6 +311,7 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
   <script defer src="${assetBase}js/icons.js?v=${ver}"></script>
   <script defer src="${assetBase}js/i18n.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_diagnosis.js?v=${ver}"></script>
+  <script defer src="${assetBase}js/client_margin.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_operating.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_portal.js?v=${ver}"></script>
 </head>
@@ -2021,6 +2023,27 @@ async function listTenantAdvisoryNotes(env, tenantSlug, access) {
   return scopeAdvisoryNotes(res.results || [], advisoryScope(access));
 }
 
+// Fingerprint only the booked evidence behind one saved review. No restricted feed
+// values, hashes or raw source paths are added to the action response.
+async function reviewEvidence(doc, action) {
+  const m = action.metric;
+  if (m?.kind !== 'amount' || m.fields?.length !== 1 || m.siteIds?.length !== 1
+      || !/^\d{4}-(0[1-9]|1[0-2])$/.test(m.baselinePeriod)) return '';
+  const rows = (doc.monthlyStorePnl || []).filter(r => !r.is_ytd_rollup && r.entity_key === action.entityKey
+    && r.site_id === m.siteIds[0] && r.period === m.baselinePeriod);
+  if (rows.length !== 1 || !Number.isFinite(rows[0][m.fields[0]])) return '';
+  const r = rows[0];
+  return sha256Hex(JSON.stringify([actionMeasurementKey(action.entityKey, m), r.currency,
+    r[m.fields[0]], r.sales]));
+}
+
+function savedReviewHash(row) {
+  try {
+    const hash = JSON.parse(row?.metric_json || '{}').reviewHash;
+    return typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash) ? hash : '';
+  } catch { return ''; }
+}
+
 async function listTenantActions(env, tenantSlug, access, doc) {
   const scope = advisoryScope(access);
   if (!env || !env.DB) return mergeActions(doc, [], [], scope);
@@ -2037,7 +2060,14 @@ async function listTenantActions(env, tenantSlug, access, doc) {
        ) WHERE rn <= ${MAX_ACTION_EVENTS_RETURNED} ORDER BY at DESC, id DESC`
     ).bind(tenantSlug).all()
   ]);
-  return mergeActions(doc, rowsRes.results || [], evRes.results || [], scope);
+  const rows = rowsRes.results || [];
+  const actions = mergeActions(doc, rows, evRes.results || [], scope);
+  const hashes = new Map(rows.map(r => [r.id, savedReviewHash(r)]));
+  for (const action of actions) {
+    const hash = hashes.get(action.id);
+    if (hash) action.reviewRevised = hash !== await reviewEvidence(doc, action);
+  }
+  return actions;
 }
 
 async function handleClientAdvisoryNotes(request, env, tenantSlug, access, body, parseError, ctx) {
@@ -2264,8 +2294,17 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
       if (Number((cntRow && cntRow.cnt) || 0) >= MAX_ACTIONS_PER_TENANT) {
         return jsonResponse({ ok: false, code: 'action_limit', error: 'Maximum number of actions reached for this workspace.' }, 409);
       }
+      // Replaying the same review draft must not create a second target or event.
+      // A fresh draft can still measure the same line with its own target.
+      const reviewKey = body.reviewKey;
+      if (reviewKey !== undefined && (typeof reviewKey !== 'string' || !/^[a-f0-9-]{36}$/.test(reviewKey))) {
+        return jsonResponse({ ok: false, code: 'invalid_review_key', error: 'Invalid review reference.' }, 422);
+      }
+      const actionId = reviewKey
+        ? 'ca_r_' + (await sha256Hex(JSON.stringify([tenantSlug, f.entityKey, reviewKey]))).slice(0, 32)
+        : 'ca_' + advisoryRev();
       next = {
-        id: 'ca_' + advisoryRev(), entityKey: f.entityKey, origin: 'adviser', title: f.title, track: f.track, ownerRole: f.ownerRole,
+        id: actionId, entityKey: f.entityKey, origin: 'adviser', title: f.title, track: f.track, ownerRole: f.ownerRole,
         dueDate: f.dueDate, status: f.status, findingCode: f.findingCode, metric: f.metric, archived: false
       };
       evKind = 'created';
@@ -2312,6 +2351,15 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
   // Only archive and restore write the archived flag: an action served archived because the seed dropped it
   // keeps its stored flag through a status change or an edit
   const storedArchived = archivedAfter;
+  const storedMetric = { ...next.metric };
+  const priorHash = savedReviewHash(row);
+  if (priorHash && current && actionMeasurementKey(current.entityKey, current.metric)
+      === actionMeasurementKey(next.entityKey, next.metric)) {
+    storedMetric.reviewHash = priorHash;
+  } else if ((!current && body.reviewKey) || priorHash) {
+    const evidence = await reviewEvidence(loaded.doc, next);
+    if (evidence) storedMetric.reviewHash = evidence;
+  }
   const fromStatus = current ? current.status : '';
   const statusMoved = Boolean(current) && ACTION_STATUSES.includes(next.status) && next.status !== current.status;
   // The change and the event that records it land together or not at all: the event is written only when
@@ -2340,7 +2388,7 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
        WHERE client_actions.rev = ?16`
     ).bind(
       tenantSlug, next.id, next.entityKey, next.origin, next.title, next.track, next.ownerRole, next.dueDate, next.status,
-      next.findingCode, JSON.stringify(next.metric || {}), storedArchived ? 1 : 0, actor, nowIso, rev, prevRev,
+      next.findingCode, JSON.stringify(storedMetric), storedArchived ? 1 : 0, actor, nowIso, rev, prevRev,
       // Only an owner save that changes the definition makes the row the action's definition: a status, a note,
       // an archive or a restore leave the seed in charge
       ((op === 'save' && (!current || evChanges.some(c => c !== 'status')))
@@ -2360,6 +2408,14 @@ async function handleClientActions(request, env, tenantSlug, access, body, parse
   ]);
   const applied = Array.isArray(results) && results[0] && results[0].meta && Number(results[0].meta.changes || 0) === 1;
   if (!applied) {
+    if (op === 'save' && !current && body.reviewKey) {
+      const actions = await listTenantActions(env, tenantSlug, access, loaded.doc);
+      const prior = actions.find(a => a.id === next.id && a.entityKey === next.entityKey);
+      if (prior && !prior.archived && !changedActionFields(prior, next).length
+          && prior.events.some(e => e.kind === 'created' && e.note === evNote)) {
+        return jsonResponse({ ok: true, tenantSlug, id: next.id, actions });
+      }
+    }
     return actionConflict();
   }
   // The change is stored: a failed refresh of the list must not read as a failed save

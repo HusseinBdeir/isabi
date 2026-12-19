@@ -2821,6 +2821,23 @@ check(
     JSON.stringify({ save: southSave.status, title: southAfter.title, clash: [goneSaveClash.status, code(goneSaveClash), goneEditedAfterClash], gone: [admGone.map(a => a.id), ownGone.filter(a => a.archived).map(a => a.id)], bulk: [northBulk.events.length, northBulk.events[0]?.note], added: addedBulk.events.length })
   );
 
+  // Retrying a branch review uses the same conditional insert and revision-bound event.
+  stepUpOn();
+  const reviewDraft = { ...mkNorth('Check branch costs', { kind: 'amount', fields: ['store_net_contrib'], siteIds: ['tenant_alpha_s1'], baselinePeriod: '2026-09', baselineValue: 160, targetKind: 'none', targetValue: null }),
+    reviewKey: '198aad3b-bacb-4feb-a428-284cf2f9a41d', expectedRev: '' };
+  const beforeReview = count('client_actions');
+  const beforeEvents = count('client_action_events');
+  const createdReview = await actPost(hOwner, reviewDraft);
+  const repeatedReview = await actPost(hOwner, reviewDraft);
+  const changedReview = await actPost(hOwner, { ...reviewDraft, title: 'Changed draft' });
+  stepUpOff();
+  const reviewAction = createdReview.json?.actions?.find(a => a.id === createdReview.json.id);
+  check(reviewAction?.reviewRevised === false && !JSON.stringify(reviewAction).includes('reviewHash')
+    && createdReview.status === 200 && repeatedReview.status === 200 && repeatedReview.json.id === createdReview.json.id
+    && changedReview.status === 409
+    && count('client_actions') === beforeReview + 1 && count('client_action_events') === beforeEvents + 1,
+    'Branch review retry writes a single action and event', [createdReview.status, repeatedReview.status].join('/'));
+
   // -- Owner step-up inside the portal: only an Authenticator code that verifies writes a receipt
   const suShort = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: '12' }, headers: hOwner });
   const suWrong = await callApi('client/tenant_alpha/auth/step-up', { method: 'POST', body: { totpCode: '000000' }, headers: hOwner });
