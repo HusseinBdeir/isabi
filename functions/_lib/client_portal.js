@@ -4,7 +4,7 @@
  * Zero Microsoft dependency; zero hardcoded tenant/currency/store constants.
  */
 
-import { loadClientOperating } from './client_operating.js';
+import { loadOperatingSnapshot } from './client_operating_snapshot.js';
 import { isStrictPlatformOwnerSession } from './owner_billing.js';
 import {
   RESERVED_SUBDOMAINS,
@@ -818,7 +818,7 @@ function scopeWorkbookMetaForAccess(wbMeta, doc, allowedEntities) {
   const hasAnyScope = Array.isArray(allowedEntities) && allowedEntities.length > 0;
   if (!hasAnyScope) return { active: false };
   const allowAll = allowedEntities.includes('*');
-  if (allowAll) return wbMeta || { active: false };
+  if (allowAll) return wbMeta ? withoutProjectionFields(wbMeta) : { active: false };
   const allowedSet = new Set(allowedEntities);
   const scopedAsOf = computeScopedAsOfDate(doc, allowedEntities) || String((wbMeta && wbMeta.asOf) || '');
   const countEnt = (arr) => (Array.isArray(arr) ? arr.filter(r => r && allowedSet.has(String(r.entity_key || '').trim())).length : 0);
@@ -1999,6 +1999,23 @@ function withoutActionPlan(doc) {
   delete out.reviewDate;
   // Only the scoped, independently verified snapshot field may supply operating data.
   delete out.operatingRows;
+  return withoutProjectionFields(out);
+}
+
+// Suppress reserved projection fields at every depth, including workbook and
+// detail overlays. They must never supply a row, count, journal or rollup.
+function withoutProjectionFields(value) {
+  if (!value || typeof value !== 'object') return value;
+  // Copy only affected paths. The unscoped baseline must stay intact for verification.
+  let out = value;
+  for (const key of Object.keys(value)) {
+    const reserved = /^(?:client)?(?:reconciliation|comparison|operatingrows)/i.test(key.replace(/[_-]/g, ''));
+    const clean = reserved ? undefined : withoutProjectionFields(value[key]);
+    if (!reserved && clean === value[key]) continue;
+    if (out === value) out = Array.isArray(value) ? value.slice() : { ...value };
+    if (reserved) delete out[key];
+    else out[key] = clean;
+  }
   return out;
 }
 
@@ -2483,9 +2500,10 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   if (!loaded) {
     return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
   }
-  const [operatingRows, presets, pinOverrides, aggregatorStatements, aggregatorMappings, advisoryNotes, actions] = await Promise.all([
+  const empty = { operatingRows: [], reconciliationRows: [] };
+  const [{ operatingRows, reconciliationRows }, presets, pinOverrides, aggregatorStatements, aggregatorMappings, advisoryNotes, actions] = await Promise.all([
     !loaded.operatingEligible || loaded.workbookMeta?.active
-      ? Promise.resolve([]) : loadClientOperating(env, tenantSlug, access, loaded.doc).catch(() => []),
+      ? Promise.resolve(empty) : loadOperatingSnapshot(env, tenantSlug, access, loaded.doc, parseAllowedEntities).catch(() => empty),
     listTenantPresets(env, tenantSlug, access.allowedEntities),
     listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities),
     listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
@@ -2497,7 +2515,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   // neither, never an empty letter or the seed alone) instead of failing the whole portal
   const actionsUnavailable = actions === null || advisoryNotes === null;
   // Stamped from exactly what this caller is sent, so a draft the client cannot read never moves its ETag
-  const advStamp = await sha256Hex(JSON.stringify([advisoryNotes, actions, operatingRows]));
+  const advStamp = await sha256Hex(JSON.stringify([advisoryNotes, actions, operatingRows, reconciliationRows]));
   const presetsStamp = presets.length ? presets.map(p => `${p.id}:${p.updatedAt}`).join(',') : '0';
   const pinVals = Object.values(pinOverrides);
   const pinsStamp = pinVals.length
@@ -2511,8 +2529,12 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     : '0';
   const reviewDate = canDownloadReviews(access) ? (reviewEntry(loaded.baseDoc, 'report')?.date || '') : '';
   const workbook = scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities);
+  const outDoc = withoutActionPlan(scopeClientSnapshotForAccess(loaded.doc, access.allowedEntities));
+  // Hidden seed fields, comparison decisions and permission records must not
+  // invalidate another seat's response. Scope and filter before evaluating 304.
+  const visibleSha = await sha256Hex(JSON.stringify(outDoc));
   const stamp = [tenantSlug, access.sessionId, publicAccessInfo(access), reviewDate, workbook,
-    loaded.sha, presetsStamp, pinsStamp, aggStamp, mapStamp, advStamp];
+    visibleSha, presetsStamp, pinsStamp, aggStamp, mapStamp, advStamp];
   const etag = `"cs2-${await sha256Hex(JSON.stringify(stamp))}"`;
   const inm = String(request.headers.get('If-None-Match') || '').trim();
   if (inm && inm === etag) {
@@ -2524,10 +2546,6 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
       }
     });
   }
-  const scopedDoc = scopeClientSnapshotForAccess(loaded.doc, access.allowedEntities);
-  // The seed's action plan is the server's base layer; the portal is sent the merged `actions` only (never the
-  // seed wording of an action the owner edited or archived)
-  const outDoc = withoutActionPlan(scopedDoc);
   return jsonResponse({
     ok: true,
     tenantSlug,
@@ -2535,6 +2553,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     reviewDate,
     snapshot: outDoc,
     operatingRows,
+    reconciliationRows,
     presets,
     pinOverrides,
     aggregatorStatements,
@@ -2608,7 +2627,7 @@ async function handleClientSnapshotDetailGet(request, env, tenantSlug, access) {
       .bind(tenantSlug).first().catch(() => null);
     workbookActive = Boolean(wbRow);
   }
-  const scopeSig = JSON.stringify([tenantSlug, access.sessionId, publicAccessInfo(access), workbookActive]);
+  const scopeSig = JSON.stringify(['scoped-detail-2', tenantSlug, access.sessionId, publicAccessInfo(access), workbookActive]);
   const scopeTag = (await sha256Hex(scopeSig)).slice(0, 10);
   const notModified = (etag) => new Response(null, {
     status: 304,

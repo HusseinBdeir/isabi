@@ -7,8 +7,12 @@ const MAX_EVENTS = 256;
 const MAX_LEDGER = 1024 * 1024;
 const METRICS = new Map([
   ['stock', ['food', 'packaging', 'waste']],
-  ['channels', ['fees', 'sales', 'orders', 'net', 'promotions', 'bank', 'base']]
+  ['channels', ['fees', 'sales', 'orders', 'net', 'promotions', 'bank', 'base']],
+  // These keys participate in the full private history, never in operatingRows.
+  ['branch_sales', ['sales']],
+  ['branch_orders', ['orders']]
 ]);
+const branchFeed = feed => feed === 'branch_sales' || feed === 'branch_orders';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const json = JSON.stringify;
@@ -64,7 +68,36 @@ function validKey(tenant, key) {
 function validRule(tenant, r) {
   return exact(r, ['key', 'currency', 'scale', 'names']) && validKey(tenant, r.key) &&
     typeof r.currency === 'string' && /^[A-Z]{3}$/.test(r.currency) && [0, 2, 3].includes(r.scale) &&
-    unique(r.names) && r.names.every(n => METRICS.get(r.key[4]).includes(n));
+    unique(r.names) && r.names.every(n => METRICS.get(r.key[4]).includes(n)) &&
+    (!branchFeed(r.key[4]) || (['KWD', 'SAR'].includes(r.currency) &&
+      r.scale === (r.key[4] === 'branch_orders' ? 0 : r.currency === 'KWD' ? 3 : 2)));
+}
+
+// A reviewed branch month has one evidence reference for every local business
+// date. An explicit signed closure contributes zero. No inferred trading days.
+function validBranchEvidence(r) {
+  const e = r.evidence, sales = r.feed === 'branch_sales';
+  const type = sales ? 'micros.daily.v1' : 'completed_orders.daily.v1';
+  const count = new Date(Date.UTC(+r.month.slice(0, 4), +r.month.slice(5), 0)).getUTCDate();
+  if (!exact(e, ['source_type', 'basis', 'scope', 'timezone', 'cutoff', 'source_date', 'days']) ||
+      e.source_type !== type || e.basis !== (sales ? 'net_sales' : 'completed_orders') ||
+      e.scope !== 'all_centers_all_shifts' || !id(e.timezone) || typeof e.cutoff !== 'string' ||
+      !/^([01]\d|2[0-3]):[0-5]\d$/.test(e.cutoff) || typeof e.source_date !== 'string' ||
+      !/^\d{4}-\d\d-\d\d$/.test(e.source_date) || !Number.isFinite(Date.parse(e.source_date)) ||
+      new Date(e.source_date).toISOString().slice(0, 10) !== e.source_date ||
+      e.source_date < r.month + '-' + count || Date.parse(e.source_date) > Date.now() ||
+      !Array.isArray(e.days) || e.days.length !== count) return false;
+  let sum = 0n, reports = 0;
+  const files = new Set();
+  for (const [i, d] of e.days.entries()) {
+    if (!exact(d, ['day', 'type', 'sha256', 'units']) || d.day !== r.month + '-' + String(i + 1).padStart(2, '0') ||
+        !sha(d.sha256) || files.has(d.sha256) || !Number.isSafeInteger(d.units) || (!sales && d.units < 0)) return false;
+    if (d.type === type) reports++;
+    else if (d.type !== 'signed_closure' || d.units !== 0) return false;
+    files.add(d.sha256);
+    sum += BigInt(d.units);
+  }
+  return reports > 0 && sum === BigInt(r.units[sales ? 'sales' : 'orders']);
 }
 
 function indexSeed(tenant, doc) {
@@ -115,12 +148,14 @@ export async function versionAt(env, tenant, hash, remaining = MAX_VERSION) {
     requireValid(r?.feed !== 'pay', 'pay');
     const fields = ['entity_key', 'site', 'month', 'feed', 'currency', 'units', 'source_sha256', 'decision_rev'];
     if (r?.feed === 'channels') fields.push('platform');
+    if (branchFeed(r?.feed)) fields.push('evidence');
     requireValid(exact(r, fields), 'schema');
     const key = keyOf(tenant, r);
     requireValid(validKey(tenant, key) && companies.has(r.entity_key) && !seen.has(json(key)) &&
       typeof r.currency === 'string' && /^[A-Z]{3}$/.test(r.currency) && sha(r.source_sha256) && positive(r.decision_rev) &&
       object(r.units) && Object.keys(r.units).length && Object.entries(r.units).every(([n, u]) =>
         METRICS.get(r.feed).includes(n) && Number.isSafeInteger(u) && (n !== 'orders' || u >= 0)), 'schema');
+    if (branchFeed(r.feed)) requireValid(validBranchEvidence(r), 'schema');
     seen.add(json(key));
   }
   return { version: v, size: bytes.length };
@@ -156,8 +191,21 @@ export async function applyEvent(log, e) {
     requireValid(body.actor === log.custodian);
     switch (e.kind) {
       case 'grant': {
-        requireValid(exact(p, own(p, 'expiresAt') ? ['reviewer', 'role', 'scope', 'expiresAt'] : ['reviewer', 'role', 'scope']) &&
+        const fields = ['reviewer', 'role', 'scope'];
+        if (own(p, 'expiresAt')) fields.push('expiresAt');
+        if (p.role === 'reconciliation_countersign') fields.push('forGrant');
+        requireValid(exact(p, fields) &&
           id(p.reviewer) && id(p.role) && Array.isArray(p.scope) && p.scope.every(r => validRule(tenant, r)));
+        if (p.role === 'reconciliation' || p.role === 'reconciliation_countersign') {
+          requireValid(p.reviewer !== log.custodian && p.scope.length > 0 &&
+            p.scope.every(rule => rule.key[4] !== 'channels' &&
+              canonical(log.rules.get(json(rule.key))) === canonical(rule)));
+        }
+        if (p.role === 'reconciliation_countersign') {
+          const reviewed = [...log.grants.values()].find(g => g.rev === p.forGrant);
+          requireValid(reviewed?.active && reviewed.role === 'reconciliation' &&
+            reviewed.reviewer !== p.reviewer && canonical(reviewed.scope) === canonical(p.scope));
+        }
         log.grants.set(p.reviewer, { ...p, rev: e.rev, active: true });
         break;
       }
@@ -173,7 +221,7 @@ export async function applyEvent(log, e) {
           unique(m[2]) && m[2].every(sha) && json([...m[2]].sort()) === json(m[2]) && m.slice(3).every(sha));
         const key = json(m[0]);
         requireValid(m[1] > (log.sources.get(key)?.revision ?? 0));
-        log.sources.set(key, { revision: m[1], hash: await digest(json(m)), seed: m[6], rev: e.rev, active: true });
+        log.sources.set(key, { revision: m[1], hash: await digest(json(m)), seed: m[6], files: m[2], rev: e.rev, active: true });
         break;
       }
       case 'withdraw': {
@@ -198,6 +246,7 @@ export async function applyEvent(log, e) {
           id(p.author) && p.author !== log.custodian && sha(e.head) && p.hash === e.head && !log.publications.has(e.head) &&
           sha(p.seed) && sha(p.refs) && log.publications.size < 16);
         head = served = e.head;
+        log.servedRev = e.rev;
         // Snapshot the grants and decisions as they stood at publication. Transitions
         // replace entries instead of mutating them. Withdrawal still applies at read time.
         log.publications.set(head, {
@@ -211,6 +260,7 @@ export async function applyEvent(log, e) {
       case 'rollback':
         requireValid(!log.held && (p.target === null || log.publications.has(p.target)));
         served = p.target;
+        log.servedRev = e.rev;
         break;
       default: throw new Error('history');
     }
@@ -293,6 +343,10 @@ function authorized(log, r, author, now) {
       grant.role !== 'finance' || d.reviewer === author || d.reviewer === log.custodian ||
       !validUntil(grant, now) || !validUntil(d, now) || rule.currency !== r.currency ||
       !equalNames(rule.names, Object.keys(r.units))) return false;
+  if (branchFeed(r.feed)) {
+    const files = r.evidence.days.map(day => day.sha256).sort();
+    if (json(files) !== json(src.files) || files.includes(log.seed)) return false;
+  }
   const scopes = grant.scope.filter(s => json(s.key) === key);
   if (scopes.length !== 1 || scopes[0].currency !== rule.currency || scopes[0].scale !== rule.scale ||
       !equalNames(scopes[0].names, rule.names)) return false;
@@ -312,6 +366,10 @@ export function project(log, version, author, now = Date.now()) {
     requireValid(stores.get(r.site) === r.entity_key && entities.get(r.entity_key) === r.currency, 'schema');
     if (!authorized(log, r, author, now)) continue;
     const key = keyOf(log.tenant, r);
+    if (branchFeed(r.feed)) {
+      eligible.push(key);
+      continue;
+    }
     const rule = log.rules.get(json(key));
     const { entity_key, site, month, feed, currency } = r;
     const metrics = {};
@@ -327,5 +385,5 @@ export function project(log, version, author, now = Date.now()) {
     rows.push(row);
     eligible.push(key);
   }
-  return { rows, eligible, ok: rows.length === version.rows.length };
+  return { rows, eligible, ok: eligible.length === version.rows.length };
 }
