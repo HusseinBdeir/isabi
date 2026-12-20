@@ -86,6 +86,151 @@ Require exactly one inserted row. Apply the same latest-revision, event-hash and
 5. Revalidate session, current role, scope and operating visibility **before** testing `If-None-Match`. Hash the visible response and effective access including tenant, user, mode, role, entity set and capabilities. Keep `private, no-store`. Return fresh 200 with reduced or empty rows on loss of visibility, 401/403 for denied access. Only identical authorized representations qualify for 304. The snapshot uses a `cs2` ETag. Detail keeps `cd1` with an identity and access hash.
 6. Refresh open portal views every 60 seconds and recheck on tab return, history restoration and reconnect. Withhold unverifiable views and discard replies from a previous page or sign-in. Clear the drawer, report previews and other sensitive content on loss of access. Before each portal print or export, require a fresh server check for the same identity, access and displayed figures. If the figures changed, review the redrawn report and start the action again. Use the portal controls for printing.
 
+## Separate branch comparison projection
+
+**Off by default. No live enrollment, migration, release, upload or deployment is authorized.**
+The operating-only API above stays unchanged. The snapshot handler uses
+`client_operating_snapshot.js` to replay the same ledger once, validate every
+retained publication, confirm the registered baseline and workbook state and
+apply current Finance decisions. The separate reader in
+`client_operating_reconciliation.js` can further restrict that eligible set.
+It cannot add an ineligible key. The site provides no writer for comparisons.
+
+### What may substantiate a comparison
+
+The following private keys extend the existing v2 exact schema. The operating
+ledger policy must explicitly include each new key at enrollment. Older
+stock-only and channel-only enrollments acquire no new branch evidence.
+Extending an already pinned genesis in place is forbidden. Keep such tenants
+off pending a separately reviewed enrollment and history preservation plan.
+
+| Metric | Required feed and unit | Official monthlyStorePnl field | Public owner |
+|---|---|---|---|
+| sales | branch_sales.sales | sales | Operations |
+| orders | branch_orders.orders | orders | Operations |
+| food | stock.food | food_cost | Inventory |
+| packaging | stock.packaging | packaging | Inventory |
+| waste | stock.waste | waste | Inventory |
+| settlement | withheld until a whole-branch settlement control exists | none | Finance reserved |
+
+Both branch feeds have null platform in the key, omit the platform property
+and carry one extra private `evidence` object in the candidate **and** the
+independent exact Finance decision. The decision must reproduce the approved
+evidence, amount and source digest. Each branch key requires its own versioned
+source manifest. The reader verifies the following fields.
+
+- `source_type` is `micros.daily.v1` with `basis=net_sales` for sales or
+  `completed_orders.daily.v1` with `basis=completed_orders` for orders.
+  Require `scope=all_centers_all_shifts`, local `timezone`, business
+  `cutoff` in HH:MM and a real ISO `source_date` at or after month end.
+- `days` contains exactly one ordered `{day,type,sha256,units}` record per
+  calendar date. Require a distinct original per date and exact equality to
+  the source manifest's input digest set. Each type matches the source type
+  except an explicit zero `signed_closure`. At least one actual report is
+  required. Daily integers must sum exactly to the monthly units. KWD uses
+  scale 3, SAR scale 2 and completed orders scale 0.
+- The parent must verify the original reports, signed closures, local cutoff,
+  center and shift completeness, lineage and metric definitions independently.
+  The ledger verifies recorded authority and consistency. It cannot establish
+  that a mislabeled private file is genuine. Never manufacture a completed
+  order source from checks, guests or the MICROS sales report. Never round
+  partial coverage up to a complete month. A correction to any input,
+  mapping or rule requires a new manifest revision even at the same value.
+
+Neither branch feed is emitted in `operatingRows`, used as a channel,
+merged into the seed, or supplied to margin calculations. An ordinary
+platform sales, order or bank row cannot substantiate branch coverage,
+even when it ties exactly. The reader also rejects reuse of a known
+platform or other branch feed's report digest in the served population.
+Settlement stays suppressed. A single payout, platform subtotal or bank
+credit cannot establish complete branch settlement. Payroll remains closed.
+
+### Independent authorization and activation boundary
+
+1. Require the existing pinned operating root, exact current source and
+   Finance decision, validated publication history, active served version,
+   unmodified registered seed and confirmed absence of a workbook. No
+   fallback pointer or client-supplied authority qualifies.
+2. Separately authenticate a comparison reviewer. The custodian records a
+   ledger `grant` with role `reconciliation` and exact non-channel policy
+   scopes. An independent authorizer reviews that grant and the custodian
+   records a second grant with role `reconciliation_countersign`, the same
+   ordered scope and `forGrant` equal to the first grant revision. Both must
+   be current and unexpired. Use distinct principals and independent credentials
+   for author, custodian, Finance, reviewer, countersigner and receiving seat.
+   Verify owner mandates and signed evidence outside the candidate channel
+   before recording either grant. Neither grant alone releases any data.
+3. Independently check the exact proposed output against frozen evidence,
+   booked cells, source revisions, approved rules and disclosure permissions.
+   The reviewer approves one full seat release. The release owner independently
+   verifies the signed records and pins the digest of the exact authorized
+   canonical bytes. Never compute a production pin from a submitted candidate,
+   a bucket pointer or an unverified database row. Keep deployment rights
+   separate from candidate writers, reviewers and the private D1 custodian.
+   Stay disabled if these identities or independent channels cannot be verified.
+4. The optional, separately controlled D1 relation
+   `client_reconciliation_releases(tenant_slug,user_id,role,revision,body)`
+   must be append-only, unique and strictly increasing by revision per
+   tenant, seat and role. Require primary reads, immutable retention and
+   independently retained latest receipts. Only a synthetic in-memory table
+   exists in the test. No schema installation, request mutation or operator
+   for this relation is included. The original operating events remain in
+   their own ledger.
+5. `RECONCILIATION_ROOTS` is a deployment-controlled JSON mapping from tenant
+   to a map of seat keys to release pins. The seat key is SHA-256 of UTF-8
+   `JSON.stringify([tenant,userId,role])`. The pin is lowercase SHA-256 of
+   the canonical UTF-8 release body. Both the pin and the matching latest
+   D1 record are mandatory. A flag, role, proof string or candidate assertion
+   cannot enable this. Only active signed client seats with explicit Admin,
+   Executive, Controller or Viewer permission qualify. Platform-owner access
+   conveys no comparison authority. Recheck current D1 session, role, allowed
+   entities and latest release before projection.
+
+The exact release fields are `schema` (`isabi.reconciliation/1`), `tenant`,
+`user`, `role`, `revision`, `expiresAt` (UTC milliseconds), `publication`
+(served version digest), `servedRev` (latest publish or rollback event
+revision), `seed` (booked source digest), `reviewer`, `grantRev`,
+`authorizer`, `authorizerRev` and `items`. Use canonical JSON with sorted
+object keys, at most 256 items and 262144 UTF-16 code units. Each item has
+exactly `entity,platform,sourceHash,sourceRevision,decisionRev,field,booked,proof,row`.
+Platform must be null. Bind the exact approved evidence manifest and revision,
+Finance decision revision, official field and numeric value or null, and private
+parent evidence receipt digest. The entire public row is inside the pin.
+Reject ambiguous site IDs, duplicate cells, wrong currency, stale references
+and duplicate public keys. Missing official fields require a unique booked
+branch-month row and explicit null approval. No missing value becomes zero.
+
+Withdraw by removing the independent pin and appending a higher tombstone
+revision with null body. Never delete history or restore an old pin. Revoke
+either grant or withdraw the source to stop the associated rows. A new
+publication or rollback changes `servedRev`, so even a previously served
+digest needs fresh authorization. The reader never tries an older release.
+Freeze access across database restores and independently reconcile the latest
+receipts before resuming. A privileged rollback of both trust stores cannot
+be detected solely by the reader.
+
+### Public response and verification
+
+Only top-level `reconciliationRows` on the snapshot carries comparisons.
+Denial or inactive configuration returns an empty list. The exact row keys
+are `status,reason,owner,branch,period,metric,difference,currency,coverage,source_date`.
+Branch is the unique site_id. Coverage contains only `covered_days` and
+calendar `expected_days`. Currency is KWD or SAR, null for orders.
+Verified and Discrepancy require full coverage and an ISO source day.
+Recompute the signed original evidence-minus-booked difference in exact
+minor units and match the approved decimal text, with zero spelled `"0"`.
+CFO reported and Unavailable require null differences. The private reviewer
+must establish any documented adjustment or rule and the resulting status.
+No private history, source fields, totals, hidden counts or approval IDs are
+projected. Recompute the ETag from scoped visible data, current effective
+access and visible comparisons before a conditional response. Do not use
+private release revisions or hidden decisions as validators.
+
+Run `node build/verify_client_reconciliation.mjs` for synthetic signed Edge
+requests covering authorization, independent MICROS and orders evidence,
+platform exclusions, conditional access, correction, revocation, workbook
+suppression, rollback and tampering. This is an offline check only.
+
 ## Payroll is closed
 
 Reject production candidates containing `pay`. No operating response can supply payroll for any role, including through rollback or conditional revalidation. The portal also removes embedded `operatingRows` from seed, workbook and detail documents. This leaves booked labour lines untouched. No runtime flag, grant, environment switch, query parameter, alternate export or fixture object can enable it. Keep any enabled simulation entirely under `build/`, outside the deployed import graph.
