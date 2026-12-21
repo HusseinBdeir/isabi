@@ -10,7 +10,9 @@ import { fileURLToPath } from 'node:url';
 import {
   ASK_REASONS, ASK_TIPS_BY_METRIC, planAskAttempts, runAskProvider, sweepStaleAskReservations, validateAskProviderArgs
 } from '../functions/_lib/ask_provider.js';
-import { GEMINI_ASK_MODELS, buildGeminiTipRequest, isGeminiAskModel } from '../functions/_lib/ask_provider_gemini.js';
+import {
+  GEMINI_ASK_MODELS, buildGeminiTipRequest, isGeminiAskModel, parseGeminiUsage, usageWithinBounds
+} from '../functions/_lib/ask_provider_gemini.js';
 import { parseAskPolicy } from '../functions/_lib/ask_budget.js';
 import { freshAskDb, makeD1, testEnv } from './verify_ask_budget.mjs';
 
@@ -81,11 +83,18 @@ function throwingDb() {
   return { prepare() { throw new Error('ledger must not be touched'); } };
 }
 
-function primaryCost(env) {
+function primaryPlan(env) {
   const policy = parseAskPolicy(env).policy;
   const input = validateAskProviderArgs(args());
-  return planAskAttempts(policy, input, ASK_TIPS_BY_METRIC.margin).primary.cost;
+  return planAskAttempts(policy, input, ASK_TIPS_BY_METRIC.margin).primary;
 }
+function primaryCost(env) {
+  return primaryPlan(env).cost;
+}
+const usage = (inT, outT, extra = {}) => ({
+  promptTokenCount: inT, candidatesTokenCount: outT,
+  totalTokenCount: inT + outT + (extra.thoughtsTokenCount || 0) + (extra.toolUsePromptTokenCount || 0), ...extra
+});
 
 // A check that never settles must fail, not let Node exit 0 on an empty event loop: each check races a ref'd
 // 30 s timer, and exiting before the final line is a failure.
@@ -412,7 +421,7 @@ async function run() {
 
   await check('reported thinking, cost over reserve and a failed ledger write raise the alert', async () => {
     const { env } = await setup();
-    const res = await runAskProvider(env, args(), { fetch: mockFetch(ok('cost', { promptTokenCount: 180, candidatesTokenCount: 6, thoughtsTokenCount: 40 })) });
+    const res = await runAskProvider(env, args(), { fetch: mockFetch(ok('cost', { promptTokenCount: 180, candidatesTokenCount: 6, thoughtsTokenCount: 40, totalTokenCount: 226 })) });
     assert.deepEqual([res.reason, res.alert], ['ok', true]);
     const s2 = await setup({}, {}, { fail: sql => /SET state = 'settled'/.test(sql) });
     const r2 = assertContract(await runAskProvider(s2.env, args(), { fetch: mockFetch(ok('mix')) }));
@@ -421,6 +430,104 @@ async function run() {
     const d1 = makeD1(s2.db);
     assert.equal(await sweepStaleAskReservations(d1, { nowMs: Date.now() + 600001, staleMs: 600000 }), 1);
     assert.equal(rows(s2.db)[0].state, 'held');
+  });
+
+  await check('usage parser: only complete, self-consistent counts are accepted', () => {
+    const body = u => ({ usageMetadata: u });
+    assert.deepEqual(parseGeminiUsage(body(usage(180, 6))), { inTokens: 180, outTokens: 6, thinkTokens: 0 });
+    assert.deepEqual(parseGeminiUsage(body(usage(180, 6, { thoughtsTokenCount: 3 }))), { inTokens: 180, outTokens: 6, thinkTokens: 3 });
+    assert.ok(parseGeminiUsage(body({ ...usage(180, 6), cachedContentTokenCount: 180, promptTokensDetails: [{ modality: 'TEXT', tokenCount: 180 }] })));
+    const rejected = [
+      ['reviewer case: zero counts, nonzero total', { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 186 }],
+      ['total does not add up', { promptTokenCount: 180, candidatesTokenCount: 6, totalTokenCount: 999 }],
+      ['total below the parts', { promptTokenCount: 180, candidatesTokenCount: 6, totalTokenCount: 185 }],
+      ['total missing', { promptTokenCount: 180, candidatesTokenCount: 6 }],
+      ['prompt zero', usage(0, 6)],
+      ['candidates zero', usage(180, 0)],
+      ['prompt missing', { candidatesTokenCount: 6, totalTokenCount: 6 }],
+      ['negative count', { promptTokenCount: -1, candidatesTokenCount: 7, totalTokenCount: 6 }],
+      ['fractional count', { promptTokenCount: 180.5, candidatesTokenCount: 6, totalTokenCount: 186.5 }],
+      ['string count', { promptTokenCount: '180', candidatesTokenCount: 6, totalTokenCount: 186 }],
+      ['thoughts not in total', { promptTokenCount: 180, candidatesTokenCount: 6, thoughtsTokenCount: 3, totalTokenCount: 186 }],
+      ['tool-use tokens without tools', usage(180, 6, { toolUsePromptTokenCount: 5 })],
+      ['cached above prompt', { ...usage(180, 6), cachedContentTokenCount: 181 }],
+      ['absurd size', usage(2e7, 6)],
+      ['array metadata', [180, 6, 186]],
+      ['null metadata', null]
+    ];
+    for (const [label, u] of rejected) assert.equal(parseGeminiUsage(body(u)), null, label);
+    assert.equal(parseGeminiUsage({}), null);
+    assert.equal(parseGeminiUsage(null), null);
+    const b = { maxInTokens: 700, maxOutTokens: 32 };
+    assert.equal(usageWithinBounds({ inTokens: 700, outTokens: 32, thinkTokens: 0 }, b), true);
+    assert.equal(usageWithinBounds({ inTokens: 701, outTokens: 32, thinkTokens: 0 }, b), false);
+    assert.equal(usageWithinBounds({ inTokens: 700, outTokens: 33, thinkTokens: 0 }, b), false);
+    assert.equal(usageWithinBounds({ inTokens: 10, outTokens: 1, thinkTokens: 1 }, b), false);
+  });
+
+  await check('contradictory or invalid usage holds the full reservation, alerts and never dispatches again', async () => {
+    const reviewer = { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 186 };
+    const s1 = await setup({ escalateModel: 'gemini-2.5-flash', bounds: { maxAttempts: 3 } });
+    const f1 = mockFetch(ok('cost', reviewer), ok('cost'));
+    const r1 = assertContract(await runAskProvider(s1.env, args(), { fetch: f1 }));
+    assert.deepEqual([r1.route, r1.reason, r1.tip, r1.alert], ['gemini', 'ok', 'cost', true]);
+    assert.equal(f1.calls.length, 1);
+    const [row1] = rows(s1.db);
+    assert.deepEqual([row1.state, row1.charge_micros, row1.actual_micros, row1.outcome, row1.alert],
+      ['held', row1.reserved_micros, null, 'usage_invalid', 1], 'never settled at zero');
+    const invalid = [
+      reviewer,
+      { promptTokenCount: 180, candidatesTokenCount: 6, totalTokenCount: 999 },
+      { promptTokenCount: 180, candidatesTokenCount: 6 },
+      usage(0, 6),
+      usage(180, 0),
+      { promptTokenCount: 180, candidatesTokenCount: 6, thoughtsTokenCount: 3, totalTokenCount: 186 },
+      usage(180, 6, { toolUsePromptTokenCount: 5 }),
+      { ...usage(180, 6), cachedContentTokenCount: 181 },
+      { promptTokenCount: '180', candidatesTokenCount: 6, totalTokenCount: 186 }
+    ];
+    for (const u of invalid) {
+      const { env, db } = await setup({ escalateModel: 'gemini-2.5-flash', bounds: { maxAttempts: 3 } });
+      const f = mockFetch(ok('unknown', u), ok('mix'));
+      const res = assertContract(await runAskProvider(env, args(), { fetch: f }));
+      assert.deepEqual([res.route, res.reason, res.alert], ['local', 'model_unresolved', true], JSON.stringify(u));
+      assert.equal(f.calls.length, 1, `no second dispatch after ${JSON.stringify(u)}`);
+      const rs = rows(db);
+      assert.equal(rs.length, 1);
+      assert.deepEqual([rs[0].state, rs[0].charge_micros, rs[0].outcome], ['held', rs[0].reserved_micros, 'usage_invalid']);
+    }
+  });
+
+  await check('escalation stops, with an alert, after over-reserve, thinking or counts outside the reserved bounds', async () => {
+    const probe = await setup({ escalateModel: 'gemini-2.5-flash', bounds: { maxAttempts: 3 } });
+    const plan = primaryPlan(probe.env);
+    const cases = [
+      ['cost over the reservation', usage(plan.maxInTokens * 20, 6), true],
+      ['thinking despite budget 0', usage(180, 6, { thoughtsTokenCount: 3 }), false],
+      ['prompt count over the bound, cost under the reservation', usage(plan.maxInTokens + 1, 1), false],
+      ['output count over the bound, cost under the reservation', usage(180, plan.maxOutTokens + 1), false]
+    ];
+    for (const [label, u, overReserve] of cases) {
+      const { env, db } = await setup({ escalateModel: 'gemini-2.5-flash', bounds: { maxAttempts: 3 } });
+      const f = mockFetch(ok('unknown', u), ok('mix'));
+      const res = assertContract(await runAskProvider(env, args(), { fetch: f }));
+      assert.deepEqual([res.route, res.reason, res.alert], ['local', 'model_unresolved', true], label);
+      assert.equal(f.calls.length, 1, `no escalation: ${label}`);
+      const rs = rows(db);
+      assert.equal(rs.length, 1, label);
+      assert.equal(rs[0].state, 'settled', label);
+      assert.equal(rs[0].outcome, 'usage_out_of_bounds', label);
+      assert.equal(rs[0].actual_micros > rs[0].reserved_micros, overReserve, label);
+      if (overReserve) assert.equal(rs[0].alert, 1, label);
+    }
+    const s2 = await setup({ escalateModel: 'gemini-2.5-flash', bounds: { maxAttempts: 3 } });
+    const f2 = mockFetch(ok('sales', usage(plan.maxInTokens * 20, 6)));
+    const r2 = assertContract(await runAskProvider(s2.env, args(), { fetch: f2 }));
+    assert.deepEqual([r2.route, r2.tip, r2.alert], ['gemini', 'sales', true], 'a resolved answer over the reservation is still flagged');
+    const s3 = await setup({ escalateModel: 'gemini-2.5-flash', bounds: { maxAttempts: 3 } });
+    const f3 = mockFetch(ok('unknown', usage(plan.maxInTokens, plan.maxOutTokens)), ok('mix'));
+    const r3 = assertContract(await runAskProvider(s3.env, args(), { fetch: f3 }));
+    assert.deepEqual([r3.reason, r3.tip, f3.calls.length], ['ok', 'mix', 2], 'usage exactly at the bounds still escalates');
   });
 
   await check('static: no logging, no network outside the adapter, no shared router import, no client model read', () => {

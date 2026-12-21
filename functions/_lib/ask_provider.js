@@ -16,7 +16,8 @@ import {
   settleAskAttempt, worstCaseMicros
 } from './ask_budget.js';
 import {
-  buildGeminiTipRequest, dispatchGemini, isGeminiAskModel, parseGeminiTip, parseGeminiUsage, resolveGeminiAskKey
+  buildGeminiTipRequest, dispatchGemini, isGeminiAskModel, parseGeminiTip, parseGeminiUsage, resolveGeminiAskKey,
+  usageWithinBounds
 } from './ask_provider_gemini.js';
 
 export { ASK_CURRENCY, ASK_POLICY_TEMPLATE, compareAskDaily, reconcileAskAttempt, sweepStaleAskReservations } from './ask_budget.js';
@@ -210,8 +211,10 @@ export async function runAskProvider(env, args, deps = {}) {
 const RELEASE_STATUSES = new Set([400, 401, 403, 404, 429]);
 
 // Up to bounds.maxAttempts reservations for one request. A further attempt only follows a certain outcome: a retry
-// after a released 429, or one escalation after a settled (usage-priced) unresolved answer. Any uncertain charge
-// (408, other statuses, timeout, network, unreadable body, lost usage, a ledger write that failed) ends the request.
+// after a released 429, or one escalation after an unresolved answer whose consistent usage settled within the
+// reserved bounds. Anything uncertain ends the request: 408, other statuses, timeout, network, unreadable body,
+// missing or contradictory usage, cost over the reservation, thinking tokens, counts outside the reserved bounds, or
+// a ledger write that failed.
 async function dispatchAttempts({ db, policy, caps, plan, keys, options, providerKey, fetchImpl, now, newId, flag }) {
   let current = plan.primary;
   let kind = 'primary';
@@ -243,11 +246,17 @@ async function dispatchAttempts({ db, policy, caps, plan, keys, options, provide
       const usage = parseGeminiUsage(d.json);
       let certain = false;
       if (usage) {
-        const s = await quietly(settleAskAttempt(db, { ...common, rate: current.rate, usage, outcome: tip ? 'ok' : 'model_unresolved' }));
-        certain = Boolean(s && s.ok);
-        if (!certain || s.overReserve || usage.thinkTokens > 0) flag();
+        // Priced as reported. Over the reservation, thinking despite budget 0, or counts outside the reserved bounds
+        // are flagged and end the request (no escalation).
+        const inBounds = usageWithinBounds(usage, current);
+        const outcome = inBounds ? (tip ? 'ok' : 'model_unresolved') : 'usage_out_of_bounds';
+        const s = await quietly(settleAskAttempt(db, { ...common, rate: current.rate, usage, outcome }));
+        certain = Boolean(s && s.ok) && !s.overReserve && inBounds;
+        if (!certain) flag();
       } else {
-        await quietly(holdAskAttempt(db, { ...common, outcome: 'usage_lost' }));
+        // Missing, invalid or self-contradictory usage: hold the full reservation for reconciliation.
+        const present = Boolean(d.json && typeof d.json === 'object' && d.json.usageMetadata !== undefined);
+        await quietly(holdAskAttempt(db, { ...common, outcome: present ? 'usage_invalid' : 'usage_lost' }));
         flag();
       }
       if (tip) return { reason: 'ok', tip };
