@@ -269,6 +269,8 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
   <link rel="icon" href="${iconPrefix}icon-dark.svg?v=${ver}" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="${iconPrefix}icon.svg?v=${ver}" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: light)">
   <link rel="shortcut icon" href="${iconPrefix}favicon.ico?v=${ver}">
+  <link rel="icon" href="${iconPrefix}favicon-dark.ico?v=${ver}" sizes="256x256 128x128 64x64 48x48 32x32 16x16" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="${iconPrefix}favicon.ico?v=${ver}" sizes="256x256 128x128 64x64 48x48 32x32 16x16" media="(prefers-color-scheme: light)">
   <link rel="apple-touch-icon" href="${iconPrefix}icon-180.png?v=${ver}">
   <link rel="manifest" href="${manifestHref}">
   <script id="pre">

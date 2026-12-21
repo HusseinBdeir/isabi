@@ -15,10 +15,12 @@ function buildResetHtml(isApp, isLegacyHost, opts = {}) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>${title}</title>
-  <link rel="icon" href="${iconPrefix}icon.svg" type="image/svg+xml" sizes="any">
-  <link rel="icon" href="${iconPrefix}icon-dark.svg" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: dark)">
-  <link rel="icon" href="${iconPrefix}icon.svg" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: light)">
-  <link rel="shortcut icon" href="${iconPrefix}favicon.ico">
+  <link rel="icon" href="${iconPrefix}icon.svg?v=${DEPLOYED_SHELL_VER}" type="image/svg+xml" sizes="any">
+  <link rel="icon" href="${iconPrefix}icon-dark.svg?v=${DEPLOYED_SHELL_VER}" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="${iconPrefix}icon.svg?v=${DEPLOYED_SHELL_VER}" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: light)">
+  <link rel="shortcut icon" href="${iconPrefix}favicon.ico?v=${DEPLOYED_SHELL_VER}">
+  <link rel="icon" href="${iconPrefix}favicon-dark.ico?v=${DEPLOYED_SHELL_VER}" sizes="256x256 128x128 64x64 48x48 32x32 16x16" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="${iconPrefix}favicon.ico?v=${DEPLOYED_SHELL_VER}" sizes="256x256 128x128 64x64 48x48 32x32 16x16" media="(prefers-color-scheme: light)">
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #FAF9F6; color: #281D15; display: grid; place-items: center; height: 100vh; }
     .card { padding: 24px 32px; background: #FCF9F2; border: 1px solid #C4913A; border-radius: 12px; text-align: center; box-shadow: 0 10px 28px rgba(40, 29, 21, 0.08); }
@@ -273,7 +275,7 @@ export async function onRequest(context) {
     }
     if (
       (request.method === 'GET' || request.method === 'HEAD') &&
-      (pLower === '/favicon.ico' || pLower === '/icon.svg' || pLower === '/icon-dark.svg'
+      (pLower === '/favicon.ico' || pLower === '/favicon-dark.ico' || pLower === '/icon.svg' || pLower === '/icon-dark.svg'
         || pLower === '/icon-180.png' || pLower === '/icon-192.png' || pLower === '/icon-512.png'
         || pLower === '/icon-512-maskable.png')
     ) {
@@ -289,7 +291,7 @@ export async function onRequest(context) {
     }
     const isAllowedSubdomainAsset = (request.method === 'GET' || request.method === 'HEAD') && (
       pLower.startsWith('/app/css/') || pLower.startsWith('/app/js/') || pLower.startsWith('/app/vendor/')
-      || pLower.startsWith('/app/icon') || pLower === '/app/favicon.ico'
+      || pLower.startsWith('/app/icon') || pLower === '/app/favicon.ico' || pLower === '/app/favicon-dark.ico'
     );
     const isAllowedSubdomainApi = pLower.startsWith('/app/api/client/' + tenantProxy.tenantSlug + '/');
     if (!isAllowedSubdomainAsset && !isAllowedSubdomainApi) {
