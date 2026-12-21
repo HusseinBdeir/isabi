@@ -19,6 +19,19 @@ const html = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
 check(Boolean(html), '404.html exists at the site root');
 check(Buffer.byteLength(html) > 600 && Buffer.byteLength(html) < 12000, '404.html is a small self-contained page', `${Buffer.byteLength(html)} bytes`);
 
+for (const template of ['404.html', 'functions/_lib/client_portal.js', 'functions/_middleware.js']) {
+  const source = fs.readFileSync(path.join(ROOT, template), 'utf8');
+  const icons = source.match(/<link rel="(?:shortcut )?icon"[^>]*>/g) || [];
+  const fallback = icons.find(link => link.includes('shortcut icon'));
+  for (const theme of ['dark', 'light']) {
+    const last = icons.filter(link => !link.includes('media=') || link.includes('prefers-color-scheme: ' + theme)).pop();
+    const href = fallback?.match(/href="([^"]+)"/)?.[1];
+    const expected = theme === 'dark' ? href?.replace('favicon.ico', 'favicon-dark.ico') : href;
+    check(href?.includes('favicon.ico?v=') && last?.includes('href="' + expected + '"') && last.includes('media=') &&
+      icons.indexOf(last) > icons.indexOf(fallback), template + ' selects the ' + theme + ' ICO after the fallback');
+  }
+}
+
 const stage = fs.readFileSync(path.join(ROOT, 'build', 'stage_pages_bundle.py'), 'utf8');
 const allow = (stage.match(/ROOT_ALLOWLIST = \(([\s\S]*?)\n\)/) || [])[1] || '';
 check(/"404\.html"/.test(allow), '404.html is in the Pages bundle allowlist (stage_pages_bundle.py)');

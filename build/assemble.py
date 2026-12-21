@@ -358,7 +358,7 @@ def _inspect_404_stamp_status() -> tuple[str, str]:
     with open(p404_path, 'r', encoding='utf-8') as f_404:
         raw_404 = f_404.read()
     stamped_404 = re.sub(
-        r'(/(?:icon(?:-dark)?\.svg|favicon\.ico))(?:\?v=[0-9.]+)?',
+        r'(/(?:icon(?:-dark)?\.svg|favicon(?:-dark)?\.ico))(?:\?v=[0-9.]+)?',
         rf'\1?v={sw_ver}',
         raw_404,
     )
@@ -425,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
             sw_ver = m_ver.group(1)
             raw_404 = open(p404_path, 'r', encoding='utf-8').read()
             stamped_404 = re.sub(
-                r'(/(?:icon(?:-dark)?\.svg|favicon\.ico))(?:\?v=[0-9.]+)?',
+                r'(/(?:icon(?:-dark)?\.svg|favicon(?:-dark)?\.ico))(?:\?v=[0-9.]+)?',
                 rf'\1?v={sw_ver}',
                 raw_404,
             )
