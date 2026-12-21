@@ -16,8 +16,7 @@ import {
   settleAskAttempt, worstCaseMicros
 } from './ask_budget.js';
 import {
-  buildGeminiTipRequest, dispatchGemini, geminiThinkingMode, isGeminiAskModel, parseGeminiTip, parseGeminiUsage,
-  resolveGeminiAskKey
+  buildGeminiTipRequest, dispatchGemini, isGeminiAskModel, parseGeminiTip, parseGeminiUsage, resolveGeminiAskKey
 } from './ask_provider_gemini.js';
 
 export { ASK_CURRENCY, ASK_POLICY_TEMPLATE, compareAskDaily, reconcileAskAttempt, sweepStaleAskReservations } from './ask_budget.js';
@@ -43,8 +42,8 @@ export const ASK_REASONS = Object.freeze({
   no_choice: 'The metric has a single possible check, so no model is called.',
   key_missing: 'No provider key for this route (ISABI_ASK_GEMINI_KEY, or a shared key with sharedKey true).',
   ledger_key_missing: 'ISABI_ASK_LEDGER_KEY is missing or shorter than 32 characters.',
-  no_eligible_model: 'No policy model is on the adapter allowlist (Argon is never eligible).',
-  price_missing: 'No eligible model has a complete rate card entry (gemini-4 also needs maxThinkTokens).',
+  no_eligible_model: 'No policy model has bounded output and thinking (Argon, gemini-4 level-only thinking and models without a numeric thinking control are never eligible).',
+  price_missing: 'No eligible model has a rate card entry.',
   token_bound: 'The request bound exceeds bounds.maxInputTokens for every priced model.',
   request_cap: 'The worst case of this attempt exceeds the per-request ceiling or the attempt bound.',
   monthly_cap: 'The monthly ceiling has no room for the worst case.',
@@ -54,10 +53,10 @@ export const ASK_REASONS = Object.freeze({
   accounting_unavailable: 'The ledger could not be read or written, so nothing was dispatched.',
   duplicate: 'The request id is already in progress or has no stored outcome.',
   duplicate_mismatch: 'The request id was already used with different parameters.',
-  provider_timeout: 'The provider did not answer in time (charge held for reconciliation).',
-  provider_rate_limited: 'The provider returned 429 (nothing owed).',
-  provider_refused: 'The provider refused the request with a 4xx (nothing owed).',
-  provider_error: 'Provider 5xx, network failure or unreadable body (charge held for reconciliation).',
+  provider_timeout: 'Deadline passed during the request or body read, or the provider returned 408 (held, no retry).',
+  provider_rate_limited: 'The provider returned 429 (released, nothing owed; retried only when maxAttempts allows).',
+  provider_refused: 'The provider returned 400, 401, 403 or 404 (released, nothing owed).',
+  provider_error: 'Any other status, network failure or unreadable body (held for reconciliation, no retry).',
   model_unresolved: 'The model did not return an allowed tip.'
 });
 
@@ -102,16 +101,13 @@ function result(route, reason, remainingMicros = null, tip = '', alert = false) 
 export function planAskAttempts(policy, input, options) {
   const allowed = policy.models.filter(isGeminiAskModel);
   if (!allowed.length) return { ok: false, reason: 'no_eligible_model' };
-  const priced = allowed.filter(m => {
-    const r = policy.rates.get(m);
-    return r && (geminiThinkingMode(m) !== 'level' || r.maxThinkTokens > 0);
-  });
+  const priced = allowed.filter(m => policy.rates.has(m));
   if (!priced.length) return { ok: false, reason: 'price_missing' };
   const planFor = model => {
     const rate = policy.rates.get(model);
     const maxOutTokens = policy.bounds.maxOutputTokens;
     const { body, inputTokenBound } = buildGeminiTipRequest({
-      model, metric: input.metric, direction: input.direction, driver: input.driver, options, maxOutputTokens: maxOutTokens
+      metric: input.metric, direction: input.direction, driver: input.driver, options, maxOutputTokens: maxOutTokens
     });
     if (inputTokenBound > policy.bounds.maxInputTokens) return null;
     return { model, rate, body, maxInTokens: inputTokenBound, maxOutTokens, cost: worstCaseMicros(rate, { maxInTokens: inputTokenBound, maxOutTokens }) };
@@ -122,10 +118,7 @@ export function planAskAttempts(policy, input, options) {
   const primary = plans[0];
   let escalation = null;
   const em = policy.escalateModel;
-  if (em && em !== primary.model && isGeminiAskModel(em) && policy.rates.get(em) &&
-      (geminiThinkingMode(em) !== 'level' || policy.rates.get(em).maxThinkTokens > 0)) {
-    escalation = planFor(em);
-  }
+  if (em && em !== primary.model && isGeminiAskModel(em) && policy.rates.has(em)) escalation = planFor(em);
   return { ok: true, primary, escalation };
 }
 
@@ -213,7 +206,12 @@ export async function runAskProvider(env, args, deps = {}) {
   return result(route, outcome.reason, a.remaining, outcome.tip, alert || a.alert);
 }
 
-// Up to bounds.maxAttempts reservations for one request: retries after 429/5xx/network, one escalation when unresolved.
+// Statuses that refuse before generating: nothing is owed, so the reservation is released.
+const RELEASE_STATUSES = new Set([400, 401, 403, 404, 429]);
+
+// Up to bounds.maxAttempts reservations for one request. A further attempt only follows a certain outcome: a retry
+// after a released 429, or one escalation after a settled (usage-priced) unresolved answer. Any uncertain charge
+// (408, other statuses, timeout, network, unreadable body, lost usage, a ledger write that failed) ends the request.
 async function dispatchAttempts({ db, policy, caps, plan, keys, options, providerKey, fetchImpl, now, newId, flag }) {
   let current = plan.primary;
   let kind = 'primary';
@@ -243,16 +241,18 @@ async function dispatchAttempts({ db, policy, caps, plan, keys, options, provide
     if (d.kind === 'ok') {
       const tip = parseGeminiTip(d.json, options) || '';
       const usage = parseGeminiUsage(d.json);
+      let certain = false;
       if (usage) {
         const s = await quietly(settleAskAttempt(db, { ...common, rate: current.rate, usage, outcome: tip ? 'ok' : 'model_unresolved' }));
-        if (!s || !s.ok || s.overReserve) flag();
+        certain = Boolean(s && s.ok);
+        if (!certain || s.overReserve || usage.thinkTokens > 0) flag();
       } else {
         await quietly(holdAskAttempt(db, { ...common, outcome: 'usage_lost' }));
         flag();
       }
       if (tip) return { reason: 'ok', tip };
       last = { reason: 'model_unresolved', tip: '' };
-      if (!escalated && plan.escalation) {
+      if (certain && !escalated && plan.escalation) {
         current = plan.escalation;
         kind = 'escalation';
         escalated = true;
@@ -260,20 +260,22 @@ async function dispatchAttempts({ db, policy, caps, plan, keys, options, provide
       }
       return last;
     }
-    if (d.kind === 'http' && d.status >= 400 && d.status < 500) {
+    if (d.kind === 'http' && RELEASE_STATUSES.has(d.status)) {
       const rateLimited = d.status === 429;
-      if (!(await quietly(releaseAskAttempt(db, { ...common, outcome: rateLimited ? 'provider_rate_limited' : 'provider_refused' })))) flag();
-      if (!rateLimited) return { reason: 'provider_refused', tip: '' };
-      last = { reason: 'provider_rate_limited', tip: '' };
+      const released = await quietly(releaseAskAttempt(db, { ...common, outcome: rateLimited ? 'provider_rate_limited' : 'provider_refused' }));
+      last = { reason: rateLimited ? 'provider_rate_limited' : 'provider_refused', tip: '' };
+      if (!released) {
+        flag();
+        return last;
+      }
+      if (!rateLimited) return last;
       kind = 'retry';
       continue;
     }
-    const timedOut = d.kind === 'timeout';
+    const timedOut = d.kind === 'timeout' || (d.kind === 'http' && d.status === 408);
     await quietly(holdAskAttempt(db, { ...common, outcome: timedOut ? 'provider_timeout' : 'provider_error' }));
     flag();
-    if (timedOut) return { reason: 'provider_timeout', tip: '' };
-    last = { reason: 'provider_error', tip: '' };
-    kind = 'retry';
+    return { reason: timedOut ? 'provider_timeout' : 'provider_error', tip: '' };
   }
   return last;
 }

@@ -8,14 +8,15 @@
 //   ISABI_ASK_PAID_OFF   '1' | 'true' | 'on' closes every paid route at once (wins over the policy).
 //   ISABI_ASK_POLICY     JSON (string or object), v1, unknown keys rejected:
 //     { "v": 1, "enabled": false, "provider": "gemini", "dataPolicy": "paid_no_training", "sharedKey": false,
-//       "models": ["gemini-3.5-flash-lite"], "escalateModel": "",
-//       "rateCard": { "version": "2026-12-21", "currency": "USD",
-//         "models": { "gemini-3.5-flash-lite": { "inMicrosPerMTok": 100000, "outMicrosPerMTok": 400000 } } },
+//       "models": ["gemini-2.5-flash-lite"], "escalateModel": "",
+//       "rateCard": { "version": "<billing evidence date>", "currency": "USD",
+//         "models": { "gemini-2.5-flash-lite": { "inMicrosPerMTok": <from billing>, "outMicrosPerMTok": <from billing> } } },
 //       "caps": { "requestMicros": 0, "dayMicros": 0, "monthMicros": 0, "companyDayMicros": 0, "companyMonthMicros": 0,
 //         "seatDayMicros": 0, "seatMonthMicros": 0, "companies": { "wtc": { "dayMicros": 0, "monthMicros": 0 } } },
 //       "bounds": { "maxInputTokens": 1024, "maxOutputTokens": 32, "maxAttempts": 1, "timeoutMs": 8000, "staleMs": 600000 },
 //       "alertPct": 80 }
-//     Rates are integer micros per 1M tokens (thinkMicrosPerMTok defaults to outMicrosPerMTok, maxThinkTokens to 0).
+//     Rates are integer micros per 1M tokens. Only models with bounded output and thinking are eligible (see
+//     ask_provider_gemini.js); thinking is pinned to 0 and any reported thinking is priced at the output rate.
 //     currency must be "USD": every rate, cap and remaining allowance is USD micros.
 //     Every cap is integer micros; a missing cap is 0 (closed). caps.companies overrides the company day/month cap for
 //     one canonical company, so a pilot is "company caps 0, one company override". Company keys are normalized to
@@ -36,7 +37,7 @@ export const ASK_POLICY_TEMPLATE = Object.freeze({
   provider: 'gemini',
   dataPolicy: 'paid_no_training',
   sharedKey: false,
-  models: ['gemini-3.5-flash-lite'],
+  models: ['gemini-2.5-flash-lite'],
   escalateModel: '',
   rateCard: { version: 'set-from-billing-evidence', currency: 'USD', models: {} },
   caps: {
@@ -49,12 +50,11 @@ export const ASK_POLICY_TEMPLATE = Object.freeze({
 
 const MAX_MICROS = 1e12;
 const MAX_RATE = 1e9;
-const MAX_THINK = 32768;
 const MAX_TOKENS = 1e7;
 const POLICY_KEYS = new Set(['v', 'enabled', 'provider', 'dataPolicy', 'sharedKey', 'models', 'escalateModel',
   'rateCard', 'caps', 'bounds', 'alertPct']);
 const RATE_CARD_KEYS = new Set(['version', 'currency', 'models']);
-const RATE_KEYS = new Set(['inMicrosPerMTok', 'outMicrosPerMTok', 'thinkMicrosPerMTok', 'maxThinkTokens']);
+const RATE_KEYS = new Set(['inMicrosPerMTok', 'outMicrosPerMTok']);
 export const ASK_CAP_KEYS = Object.freeze(['requestMicros', 'dayMicros', 'monthMicros', 'companyDayMicros',
   'companyMonthMicros', 'seatDayMicros', 'seatMonthMicros']);
 const CAPS_KEYS = new Set([...ASK_CAP_KEYS, 'companies']);
@@ -125,11 +125,10 @@ export function parseAskPolicy(env) {
   const rates = new Map();
   for (const [model, r] of Object.entries(rc.models)) {
     if (!MODEL_RE.test(model) || !plain(r) || !onlyKeys(r, RATE_KEYS)) return bad;
-    const think = r.thinkMicrosPerMTok === undefined ? r.outMicrosPerMTok : r.thinkMicrosPerMTok;
-    const maxThink = r.maxThinkTokens === undefined ? 0 : r.maxThinkTokens;
-    if (!isInt(r.inMicrosPerMTok, 1, MAX_RATE) || !isInt(r.outMicrosPerMTok, 1, MAX_RATE) ||
-        !isInt(think, 1, MAX_RATE) || !isInt(maxThink, 0, MAX_THINK)) return bad;
-    rates.set(model, Object.freeze({ inRate: r.inMicrosPerMTok, outRate: r.outMicrosPerMTok, thinkRate: think, maxThinkTokens: maxThink }));
+    if (!isInt(r.inMicrosPerMTok, 1, MAX_RATE) || !isInt(r.outMicrosPerMTok, 1, MAX_RATE)) return bad;
+    // Thinking is pinned to 0 by the request (thinkingBudget 0), so the reservation allows none; any reported thinking
+    // is priced at the output rate and flagged. There is deliberately no configurable thinking allowance.
+    rates.set(model, Object.freeze({ inRate: r.inMicrosPerMTok, outRate: r.outMicrosPerMTok, thinkRate: r.outMicrosPerMTok, maxThinkTokens: 0 }));
   }
 
   const c = p.caps;
@@ -201,13 +200,14 @@ export function tokenCostMicros(tokens, microsPerMTok) {
 }
 
 // Priced per component and rounded up per component, so any usage within the bounds costs <= the worst case.
+// The worst case allows no thinking: eligible models are sent thinkingBudget 0.
 export function attemptCostMicros(rate, { inTokens, outTokens, thinkTokens = 0 }) {
   return tokenCostMicros(inTokens, rate.inRate) + tokenCostMicros(outTokens, rate.outRate) +
     tokenCostMicros(thinkTokens, rate.thinkRate);
 }
 
 export function worstCaseMicros(rate, { maxInTokens, maxOutTokens }) {
-  return attemptCostMicros(rate, { inTokens: maxInTokens, outTokens: maxOutTokens, thinkTokens: rate.maxThinkTokens });
+  return attemptCostMicros(rate, { inTokens: maxInTokens, outTokens: maxOutTokens, thinkTokens: 0 });
 }
 
 export function dayKeyOf(ms) {
@@ -340,7 +340,7 @@ export async function reserveAskAttempt(db, a) {
     const row = await db.prepare(RESERVE_SQL).bind(
       a.requestKey, a.seatKey, a.companyKey, dayKey, monthKey,
       a.attemptId, a.provider, a.model, a.kind, a.rateVersion, a.currency,
-      a.rate.inRate, a.rate.outRate, a.rate.thinkRate, a.maxInTokens, a.maxOutTokens, a.rate.maxThinkTokens,
+      a.rate.inRate, a.rate.outRate, a.rate.thinkRate, a.maxInTokens, a.maxOutTokens, 0,
       cost, new Date(a.nowMs).toISOString(),
       a.maxAttempts, c.requestMicros, c.monthMicros, c.dayMicros, c.companyMonthMicros, c.companyDayMicros,
       c.seatMonthMicros, c.seatDayMicros
