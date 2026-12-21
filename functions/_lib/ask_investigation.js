@@ -2,6 +2,7 @@
 // reach a provider. It deliberately does not share the general chat fallback.
 import { reportCompanyKey, canAccessCompany, checkSlidingRateLimit, getSessionSeatLens,
   isSameOriginBrowserRequest, jsonResponse } from './security.js';
+import { askConnectionStatus } from './ask_connection.js';
 import { parseInvestigation } from './investigation.js';
 import { runAskProvider } from './ask_provider.js';
 
@@ -58,7 +59,7 @@ export async function handleAskInvestigation(request, env, body, session, run = 
   }
 
   const local = { ok: true, v: 1, requestId, route: 'local', reason: 'computed', remainingMicros: null };
-  if (input.op === 'authorize') return jsonResponse(local);
+  if (input.op === 'authorize') return jsonResponse({ ...local, connection: askConnectionStatus() });
   if (!facts || ![...tips[metric], 'unknown'].includes(facts.driver)) {
     return jsonResponse({ ok: false, code: 'invalid_driver' }, 400);
   }

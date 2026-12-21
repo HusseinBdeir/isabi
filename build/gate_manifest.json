@@ -267,6 +267,27 @@
       "costSecs": 2,
       "supportsFilter": false
     },
+    "isabi/build/verify_ask_budget.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_ask_provider.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_ask_connection.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
     "isabi/build/verify_seat_ai_mask_edge.mjs": {
       "covers": "all",
       "views": "all",

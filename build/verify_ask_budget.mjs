@@ -1,11 +1,9 @@
 // Offline checks for the Ask investigation spending ledger (functions/_lib/ask_budget.js) on real SQLite (node:sqlite),
 // through a D1-shaped shim. Zero network calls, no credentials, synthetic keys only.
-// Schema: migrations/0001_schema.sql section "-- Ask ISABI investigation accounting." when present, else the proposal
-// build/ask_budget.sql; when both exist they must define the same statements.
 // Run: node build/verify_ask_budget.mjs
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +17,6 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const ISABI_ROOT = resolve(dirname(__filename), '..');
 const MIGRATION = join(ISABI_ROOT, 'migrations', '0001_schema.sql');
-const PROPOSAL = join(ISABI_ROOT, 'build', 'ask_budget.sql');
 const MARKER = '-- Ask ISABI investigation accounting.';
 
 let sqliteMod = null;
@@ -40,26 +37,16 @@ function statementsOf(sqlText) {
 
 // The ask_budget_* statements of the schema, and where they came from.
 export function askSchemaStatements() {
-  let fromMigration = null;
-  if (existsSync(MIGRATION)) {
-    const text = readFileSync(MIGRATION, 'utf8');
-    const at = text.indexOf(MARKER);
-    if (at >= 0) {
-      const out = [];
-      for (const s of statementsOf(text.slice(at))) {
-        if (!/^CREATE (TABLE|INDEX) IF NOT EXISTS \w*ask_budget_/i.test(s)) break;
-        out.push(s);
-      }
-      fromMigration = out;
-    }
+  const text = readFileSync(MIGRATION, 'utf8');
+  const at = text.indexOf(MARKER);
+  assert.notEqual(at, -1, 'Ask budget schema missing');
+  const statements = [];
+  for (const sql of statementsOf(text.slice(at))) {
+    if (!/^CREATE (TABLE|INDEX) IF NOT EXISTS \w*ask_budget_/i.test(sql)) break;
+    statements.push(sql);
   }
-  const fromProposal = existsSync(PROPOSAL) ? statementsOf(readFileSync(PROPOSAL, 'utf8')) : null;
-  if (fromMigration && fromProposal) {
-    assert.deepEqual(fromMigration, fromProposal, 'migrations/0001_schema.sql Ask section drifted from build/ask_budget.sql');
-  }
-  const statements = fromMigration || fromProposal;
-  if (!statements || !statements.length) throw new Error('no Ask budget schema found');
-  return { statements, source: fromMigration ? 'migrations/0001_schema.sql' : 'build/ask_budget.sql' };
+  assert.ok(statements.length);
+  return { statements, source: 'migrations/0001_schema.sql' };
 }
 
 export async function freshAskDb(file = ':memory:') {
@@ -217,7 +204,7 @@ async function check(label, fn) {
 async function run() {
   console.log('verify_ask_budget.mjs');
 
-  await check('schema loads from the migration section (or the proposal) and applies twice', async () => {
+  await check('schema loads from the migration section and applies twice', async () => {
     const { statements, source } = askSchemaStatements();
     console.log(`        schema source: ${source} (${statements.length} statements)`);
     const db = await freshAskDb();
