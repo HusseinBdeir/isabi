@@ -2621,11 +2621,14 @@ async function loadTenantDetailDoc(env, tenantSlug) {
 }
 
 async function handleClientSnapshotDetailGet(request, env, tenantSlug, access) {
-  let workbookActive = false;
-  if (env && env.DB) {
+  let workbookActive;
+  try {
     const wbRow = await env.DB.prepare('SELECT 1 AS present FROM client_workbooks WHERE tenant_slug = ?1 LIMIT 1')
-      .bind(tenantSlug).first().catch(() => null);
+      .bind(tenantSlug).first();
     workbookActive = Boolean(wbRow);
+  } catch {
+    // Unknown workbook state cannot validate a cached baseline detail response.
+    return jsonResponse({ ok: false, error: 'Workbook state unavailable.' }, 503, { 'Cache-Control': 'private, no-store' });
   }
   const scopeSig = JSON.stringify(['scoped-detail-2', tenantSlug, access.sessionId, publicAccessInfo(access), workbookActive]);
   const scopeTag = (await sha256Hex(scopeSig)).slice(0, 10);

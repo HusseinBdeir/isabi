@@ -211,6 +211,10 @@ be detected solely by the reader.
 
 ### Public response and verification
 
+Every daily report digest must belong to one registered scope throughout ledger history. Check superseded and withdrawn manifests, including scopes omitted from the current version. Case variants of the same principal cannot fill separate Finance, author and custodian roles.
+
+Recheck the seat and snapshot on tab return while operating figures, comparisons or an open review are present. A changed snapshot clears open review files. A detail refusal cancels a waiting print or CSV export and starts a session check. Unknown workbook state returns 503 with no-store, including conditional requests.
+
 Only top-level `reconciliationRows` on the snapshot carries comparisons.
 Denial or inactive configuration returns an empty list. The exact row keys
 are `status,reason,owner,branch,period,metric,difference,currency,coverage,source_date`.

@@ -52,6 +52,9 @@ function publicRow(row, owner, currency, scale, actual, booked, now) {
   if (expected_days !== days || (covered_days !== null && (!Number.isInteger(covered_days) ||
       covered_days < 0 || covered_days > days)) || (source_date !== null &&
       (!validDate(source_date) || Date.parse(source_date) > now))) return null;
+  if ((reason === 'invalid_daily' && !['sales', 'orders'].includes(metric)) ||
+      (reason === 'invalid_stock' && !['food', 'packaging', 'waste'].includes(metric)) ||
+      reason === 'invalid_settlement') return null;
   if (status === 'Unavailable') {
     if (booked !== null || difference !== null || source_date !== null || covered_days !== null) return null;
   } else {
@@ -127,13 +130,8 @@ function projectComparisons(log, access, release, doc, version, eligible, now) {
       // Reject an attempt to re-label a known platform file or a MICROS file
       // as an independent completed-order source, even with identical totals.
       const reports = new Set(r.evidence.days.filter(d => d.type !== 'signed_closure').map(d => d.sha256));
-      if (version.rows.some(other => {
-        if (other === r || other.site !== r.site || other.month !== r.month ||
-            !(other.feed === 'channels' || other.evidence)) return false;
-        const k = json([tenant, other.entity_key, other.site, other.month, other.feed, other.platform ?? null]);
-        return receipt.authority.sources.get(k)?.files.some(file => reports.has(file)) ||
-          sources.get(k)?.files.some(file => reports.has(file));
-      })) continue;
+      // Check all manifest revisions, including scopes omitted from this publication.
+      if ([...reports].some(file => log.sourceScopes.get(file) !== key)) continue;
     }
     const rule = rules.get(key);
     const scope = grant.scope.filter(s => json(s.key) === key);
