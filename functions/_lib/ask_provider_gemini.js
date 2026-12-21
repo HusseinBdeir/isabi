@@ -72,20 +72,37 @@ export function parseGeminiTip(json, options) {
 }
 
 const MAX_USAGE_TOKENS = 1e7;
-function tokenCount(v, optional) {
-  if (v === undefined && optional) return 0;
-  return Number.isSafeInteger(v) && v >= 0 && v <= MAX_USAGE_TOKENS ? v : null;
+function isCount(v) {
+  return Number.isSafeInteger(v) && v >= 0 && v <= MAX_USAGE_TOKENS;
 }
 
-// { inTokens, outTokens, thinkTokens } or null when usage is missing or unreadable (the attempt is then held).
+// { inTokens, outTokens, thinkTokens } only for usage that is complete and self-consistent; otherwise null, and the
+// caller holds the full reservation as lost usage. Rejected:
+//   - a missing or non-integer prompt, candidates or total count (thoughts, tool-use and cached counts default to 0);
+//   - impossible zeros: every request sends a prompt (promptTokenCount >= 1) and every answer has output
+//     (candidatesTokenCount >= 1);
+//   - tool-use prompt tokens (no tools are offered) and cached tokens above the prompt count;
+//   - totalTokenCount != prompt + candidates + thoughts + tool-use.
 export function parseGeminiUsage(json) {
   const u = json && json.usageMetadata;
-  if (!u || typeof u !== 'object') return null;
-  const inTokens = tokenCount(u.promptTokenCount, false);
-  const outTokens = tokenCount(u.candidatesTokenCount, false);
-  const thinkTokens = tokenCount(u.thoughtsTokenCount, true);
-  if (inTokens === null || outTokens === null || thinkTokens === null) return null;
+  if (!u || typeof u !== 'object' || Array.isArray(u)) return null;
+  const inTokens = u.promptTokenCount;
+  const outTokens = u.candidatesTokenCount;
+  const total = u.totalTokenCount;
+  const thinkTokens = u.thoughtsTokenCount === undefined ? 0 : u.thoughtsTokenCount;
+  const toolTokens = u.toolUsePromptTokenCount === undefined ? 0 : u.toolUsePromptTokenCount;
+  const cachedTokens = u.cachedContentTokenCount === undefined ? 0 : u.cachedContentTokenCount;
+  if (![inTokens, outTokens, total, thinkTokens, toolTokens, cachedTokens].every(isCount)) return null;
+  if (inTokens < 1 || outTokens < 1) return null;
+  if (toolTokens !== 0 || cachedTokens > inTokens) return null;
+  if (total !== inTokens + outTokens + thinkTokens + toolTokens) return null;
   return { inTokens, outTokens, thinkTokens };
+}
+
+// Usage that settled but left the reserved bounds (or thought despite thinkingBudget 0) is not a certain outcome:
+// it is priced and flagged, and nothing further is dispatched for the request.
+export function usageWithinBounds(usage, { maxInTokens, maxOutTokens }) {
+  return usage.inTokens <= maxInTokens && usage.outTokens <= maxOutTokens && usage.thinkTokens === 0;
 }
 
 // One HTTP attempt under one deadline that covers the request and the body read (raced, so a fetch or body that
