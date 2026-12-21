@@ -183,7 +183,17 @@ await run(async ({ get, release, sales, waste, west, env, db, f, version, public
   await get(inactive.etag, 304);
   await env.BUCKET.put('clients/sample/reconciliation.json', encode({ approved: true, items: [sales] }));
   await env.BUCKET.put('clients/sample/detail.json', encode({ ...base, docType: 'detail' }));
-  await get(null, 200, true);
+  const detailTag = (await get(null, 200, true)).etag;
+  const prepare = env.DB.prepare;
+  try {
+    env.DB.prepare = sql => sql.includes('FROM client_workbooks')
+      ? { bind: () => ({ first: async () => { throw Error('offline'); } }) }
+      : prepare.call(env.DB, sql);
+    await get(detailTag, 503, true);
+    await get(null, 503, true);
+  } finally {
+    env.DB.prepare = prepare;
+  }
   await release([sales], {}, false);
   await get(inactive.etag, 304);
   await release([sales, west]);
@@ -379,4 +389,16 @@ for (const doc of [
     assert.deepEqual((await get()).reconciliationRows, []);
   }, doc);
 }
+// A report registered against a different scope stays ineligible after replacement.
+await run(async ({ f, keys, get, sales, release }) => {
+  await release([sales]);
+  assert.deepEqual((await get()).reconciliationRows, [expected]);
+  const shared = daily(true).days[0].sha256;
+  const other = [...keys[4]];
+  other[3] = '2024-01';
+  await f.source([other, 1, [shared], hex(4), hex(5), hex(6), f.seedHash]);
+  assert.deepEqual((await get()).reconciliationRows, []);
+  await f.source([other, 2, [hex(8)], hex(4), hex(5), hex(6), f.seedHash]);
+  assert.deepEqual((await get()).reconciliationRows, []);
+});
 console.log('verify_client_reconciliation:', calls, 'in-process Edge requests passed');

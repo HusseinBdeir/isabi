@@ -163,7 +163,7 @@ export async function versionAt(env, tenant, hash, remaining = MAX_VERSION) {
 
 export function emptyLedger(tenant) {
   return { tenant, rules: new Map(), grants: new Map(), sources: new Map(), decisions: new Map(),
-    publications: new Map(), held: false, length: 0, bytes: 0, lastTime: 0,
+    publications: new Map(), sourceScopes: new Map(), held: false, length: 0, bytes: 0, lastTime: 0,
     state: { rev: -1, eventHash: null, head: null, served: null } };
 }
 
@@ -221,6 +221,11 @@ export async function applyEvent(log, e) {
           unique(m[2]) && m[2].every(sha) && json([...m[2]].sort()) === json(m[2]) && m.slice(3).every(sha));
         const key = json(m[0]);
         requireValid(m[1] > (log.sources.get(key)?.revision ?? 0));
+        // Retain file provenance even if a later manifest replaces or withdraws a source.
+        for (const file of m[2]) {
+          if (!log.sourceScopes.has(file)) log.sourceScopes.set(file, key);
+          else if (log.sourceScopes.get(file) !== key) log.sourceScopes.set(file, null);
+        }
         log.sources.set(key, { revision: m[1], hash: await digest(json(m)), seed: m[6], files: m[2], rev: e.rev, active: true });
         break;
       }
@@ -340,7 +345,7 @@ function authorized(log, r, author, now) {
   if (!rule || !src?.active || !grant?.active || !d || d.status !== 'approved' ||
       record.rev !== r.decision_rev || src.hash !== r.source_sha256 || src.seed !== log.seed ||
       src.rev >= record.rev || grant.rev >= record.rev || grant.rev !== d.grant_rev ||
-      grant.role !== 'finance' || d.reviewer === author || d.reviewer === log.custodian ||
+      grant.role !== 'finance' || new Set([d.reviewer, author, log.custodian].map(p => p.toLowerCase())).size !== 3 ||
       !validUntil(grant, now) || !validUntil(d, now) || rule.currency !== r.currency ||
       !equalNames(rule.names, Object.keys(r.units))) return false;
   if (branchFeed(r.feed)) {
