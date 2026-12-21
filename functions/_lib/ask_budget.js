@@ -1,5 +1,5 @@
 // Ask ISABI investigations: owner spending policy, versioned rate card and the reservation ledger (D1 / SQLite).
-// Schema: migrations/0001_schema.sql section "-- Ask ISABI investigation accounting." (proposal: build/ask_budget.sql).
+// Schema: migrations/0001_schema.sql section "-- Ask ISABI investigation accounting.".
 //
 // Nothing here logs. The ledger keeps HMAC keys, enums, token counts, micros and timing: never a prompt, model text,
 // record amount, label, name or a plaintext seat, company or request id.

@@ -363,6 +363,9 @@ RELEASE_GATES = [
     ("isabi", "build/verify_ask_access.mjs", "node"),
     ("isabi", "build/verify_investigation.mjs", "node"),
     ("isabi-app", "build/verify_ask_investigation.mjs", "node"),
+    ("isabi", "build/verify_ask_budget.mjs", "node"),
+    ("isabi", "build/verify_ask_provider.mjs", "node"),
+    ("isabi", "build/verify_ask_connection.mjs", "node"),
     ("isabi", "build/verify_seat_ai_mask_edge.mjs", "node"),         # zero canViewHub('books'), 12-seat JS/Python parity, Edge & server.py AI mask
     ("isabi", "build/verify_release_log_sync.mjs", "node"),          # parity gate's release-log status sync keeps hand-written lines
     ("isabi-app", "build/verify_face_or_pin_local.py", "python"),    # server.py sign-in: Face ID or PIN, never both

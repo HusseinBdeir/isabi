@@ -59,6 +59,7 @@ for (const { user, input, allow, headers } of cases) {
   assert.match(res.headers.get('cache-control'), /no-store/);
   if (allow) {
     assert.equal(out.requestId, input.requestId);
+    if (input.op === 'authorize') assert.deepEqual(out.connection, { state: 'unavailable', visible: false, payer: null });
     assert.equal(out.route, 'local');
     assert.equal(out.tip, undefined);
   }
@@ -141,7 +142,52 @@ for case in json.load(sys.stdin):
     assert output['ok'] == case['allow'], (case, output)
     if case['allow']:
         assert output['route'] == 'local'
+        assert output['connection'] == dict(state='unavailable', visible=False, payer=None)
 `], { cwd: process.env.ISABI_APP_DIR || fileURLToPath(new URL('../../isabi-app/', import.meta.url)),
   env: { ...process.env, PYTHONUTF8: '1' }, input: JSON.stringify(cases), encoding: 'utf8' });
 assert.equal(py.status, 0, py.stderr);
 console.log('PASS', cases.length, 'Edge + local cases, routing, no implicit billing, malformed tip and outage');
+
+// The same handler and SQLite ledger together, with only the network replaced.
+const { testEnv, makeD1, freshAskDb } = await import('./verify_ask_budget.mjs');
+const db = await freshAskDb();
+const dbEnv = testEnv({ bounds: { maxAttempts: 2, timeoutMs: 60 } }, { DB: makeD1(db) });
+const realFetch = globalThis.fetch;
+let sent = 0;
+let mode = 'ok';
+try {
+  globalThis.fetch = async (url, init) => {
+    sent++;
+    assert.match(url, /gemini-2\.5-flash-lite:generateContent$/);
+    assert.doesNotMatch(init.body, /fixture|WTC|owner|2026-11|requestId|amount/i);
+    if (mode === 'timeout') return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(Error('timeout'))));
+    if (mode === 'down') return new Response(null, { status: 503 });
+    const payload = { candidates:[{ content:{ parts:[{ text:'{"tip":"cost"}' }] } }] };
+    if (mode === 'ok') payload.usageMetadata = { promptTokenCount: 50, candidatesTokenCount: 10 };
+    return Response.json(payload);
+  };
+  const run = async (input, env = dbEnv) => (await handleAskInvestigation(req(), env, input, owner)).json();
+  for (const env of [{}, { ...dbEnv, ISABI_ASK_PAID_OFF:'1' }, { ...dbEnv, DB:null },
+    testEnv({ caps: { dayMicros:1 } }, { DB:dbEnv.DB })]) {
+    const reply = await run({ ...explain, requestId:crypto.randomUUID() }, env);
+    assert.equal(reply.route, 'local');
+  }
+  assert.equal(sent, 0);
+  const good = await run(explain);
+  assert.equal(good.tip, 'cost');
+  assert.equal((await run(explain)).tip, good.tip);
+  assert.equal(sent, 1);
+  for (mode of ['missing', 'timeout', 'down']) {
+    const before = sent;
+    const reply = await run({ ...explain, requestId:crypto.randomUUID() });
+    assert.equal(sent, before + 1);
+    assert.equal(reply.alert, true);
+    if (mode !== 'missing') assert.equal(reply.route, 'local');
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ask_budget_ledger WHERE state='held'").get().n, 3);
+  assert.equal(db.prepare("SELECT SUM(charge_micros) AS cost FROM ask_budget_ledger WHERE state='settled'").get().cost, 9);
+  console.log('PASS invoice access, provider accounting, duplicate, outage, timeout, missing usage and exhausted allowance');
+} finally {
+  globalThis.fetch = realFetch;
+  db.close();
+}
