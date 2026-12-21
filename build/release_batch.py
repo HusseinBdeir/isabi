@@ -123,6 +123,12 @@ Commands
                                      [--solo] [--change breaking|feat|fix] [--priority] [--no-lead]
                                      [--preflight-first [--request <token>]]  (check, then ship, in one command; only on
                                       this flag, for the exact commits read at its start: see "preflight first")
+  python build/release_continuity.py submit --thread <uuid> --holder "<session>" --app-branch wt/x --summary "<what ships>"
+                                     --change fix [--gate "isabi-app: node build/verify_x.mjs"]...
+                                     (unattended release: the same check-then-ship request, recorded before anything
+                                      runs and carried on by this PC's host after the session ends; a browser slot
+                                      that never let the check in is waited out on the same token, a real failure ends
+                                      it. Its status and cancel subcommands read and stop it; its run is the host's)
   python build/release_batch.py prioritize --id <entry> [--off] [--by "<who>"] [--json]
                                      (only on the owner's word: that change goes first in line, in a batch of its own;
                                       see "owner priority jump". Test: python build/verify_release_priority.py)
@@ -2381,6 +2387,54 @@ def _pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+_PID_START_SLACK_MS = 2000   # Linux reads the start to the clock tick and boot second; Windows to the 100 ns
+
+
+def _pid_started_ms(pid: int) -> int:
+    """When process `pid` started (epoch ms), or 0 when that cannot be read. With the process number it names one
+    process: Windows gives the number of a process that ended to the next one started (release continuity)."""
+    if pid <= 0:
+        return 0
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return 0
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                return 0
+            ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime   # 100 ns since 1601
+            return max(0, ticks // 10_000 - 11_644_473_600_000)
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
+            started_ticks = int(fh.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat", encoding="ascii") as fh:
+            boot_s = next(int(ln.split()[1]) for ln in fh if ln.startswith("btime "))
+        return int((boot_s + started_ticks / os.sysconf("SC_CLK_TCK")) * 1000)
+    except (OSError, ValueError, IndexError, StopIteration):
+        return 0
+
+
+def _claim_pid_reused(doc: dict) -> bool:
+    """A claim's process number now names another process: it was written with its process's start time, and the
+    process of that number now started at another time. An older claim (no start time), or a start time that cannot
+    be read now, is not called reused: the claim is then judged as before."""
+    try:
+        pid, was = int(doc.get("pid") or 0), int(doc.get("pidStartedMs") or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or was <= 0:
+        return False
+    now = _pid_started_ms(pid)
+    return bool(now) and abs(now - was) > _PID_START_SLACK_MS
 
 
 def _own_batch(cwd: Path, lock_sha: str, lock: dict) -> tuple[str, str] | None:
@@ -6306,6 +6360,8 @@ def _ship_request_prune(store: Path) -> None:
         for d in list(store.iterdir())[:400]:
             if d.is_dir() and _SHIP_REQUEST_RE.match(d.name) and d.stat().st_mtime < cutoff \
                     and not (d / PREFLIGHT_CLAIM).exists():
+                if (d / "supervise.json").exists():
+                    continue  # Retain the host handoff and its terminal evidence together.
                 receipt = d / SHIP_REQUEST_RECEIPT
                 if not d.is_symlink() and d.resolve().parent == store.resolve() and _read_json_file(receipt).get("token") == d.name:
                     receipt.unlink()
@@ -6316,11 +6372,13 @@ def _ship_request_prune(store: Path) -> None:
 
 def _ship_preflight_first(cwd: Path, app: Path, *, holder: str, summary: str, app_branch: str, site_branch: str,
                           gates: tuple[str, ...] | list[str], solo: bool, log_note: str, change: str, windowed: bool,
-                          urgent: bool, priority: bool, request: str, quiet: bool) -> tuple[str, str, dict | None]:
+                          urgent: bool, priority: bool, request: str, quiet: bool,
+                          before_join=None) -> tuple[str, str, dict | None]:
     """One request of `ship --preflight-first` (see above). ("ENTRY", "", entry): the change is in line, ship carries on
-    as after its join. Else (state, message, None): WAITING (another process works on this request, or the PC is on
-    battery), FAILED / CLASH (its preflight; nothing was joined), SHIPPED / GONE (an earlier run of this request joined
-    it, and the entry has left the line). Raises BatchError for a refusal: nothing was joined."""
+    as after its join. Else (state, message, None): WAITING (another process works on this request, the PC is on
+    battery, or its preflight never got the browser slot: receipt preflight SLOT_TIMEOUT), FAILED / CLASH (its
+    preflight; nothing was joined), SHIPPED / GONE (an earlier run of this request joined it, and the entry has left
+    the line). Raises BatchError for a refusal: nothing was joined. `before_join`: see _ship_request_run."""
     now = RL._now()
     token = "".join(str(request or "").split())
     given = bool(token)
@@ -6340,6 +6398,8 @@ def _ship_preflight_first(cwd: Path, app: Path, *, holder: str, summary: str, ap
                          "and start a new request (the same command without --request).")
     store = _store_dir(SHIP_REQUEST_DIR_ENV, "isabi-ship-requests")
     req_dir = store / token
+    if given and before_join is None and (req_dir / "supervise.json").exists():
+        raise BatchError("The host owns this request. Check release_continuity.py status before any further action.")
     if given and not _read_json_file(req_dir / SHIP_REQUEST_RECEIPT):
         raise BatchError(f"request {token} has no readable receipt on this PC. Check the original checkout and queue.")
     _LAST_SHIP_REQUEST[0] = token
@@ -6356,18 +6416,33 @@ def _ship_preflight_first(cwd: Path, app: Path, *, holder: str, summary: str, ap
     try:
         return _ship_request_run(cwd, app, token, req_dir / SHIP_REQUEST_RECEIPT, holder=holder, summary=summary,
                                  app_branch=app_branch, site_branch=site_branch, gates=gates, solo=solo, log_note=log_note,
-                                 change=change, windowed=windowed, urgent=urgent, priority=priority, quiet=quiet)
+                                 change=change, windowed=windowed, urgent=urgent, priority=priority, quiet=quiet,
+                                 before_join=before_join)
     finally:
         with contextlib.suppress(OSError):
             if _claim_owner(_read_json_file(claim)) == (socket.gethostname(), os.getpid()):
                 claim.unlink()
 
 
+def _ship_request_intent(*, holder: str, app_branch: str, site_branch: str, gates: tuple[str, ...] | list[str],
+                         solo: bool, priority: bool, windowed: bool, urgent: bool, change: str, **ignored) -> str:
+    """The receipt's `intent`: the hash of what a request was made with, so a token only carries on the command it was
+    printed for. release_continuity.py submit writes the same value (summary and log_note are not part of it)."""
+    return hashlib.sha256(json.dumps(
+        [str(holder or "").strip(), str(app_branch or "").removeprefix("origin/").removeprefix("refs/heads/"),
+         str(site_branch or "").removeprefix("origin/").removeprefix("refs/heads/"), sorted(str(g) for g in gates or ()),
+         bool(solo), bool(priority), bool(windowed), bool(urgent), str(change or "").strip().lower()]).encode()).hexdigest()[:16]
+
+
 def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder: str, summary: str, app_branch: str,
                       site_branch: str, gates: tuple[str, ...] | list[str], solo: bool, log_note: str, change: str,
-                      windowed: bool, urgent: bool, priority: bool, quiet: bool) -> tuple[str, str, dict | None]:
+                      windowed: bool, urgent: bool, priority: bool, quiet: bool,
+                      before_join=None) -> tuple[str, str, dict | None]:
     """The steps of one request, under its claim. The receipt is written before each step that the next run must know
-    of, so a run cut off anywhere is carried on, or ended, from what the receipt and the line say."""
+    of, so a run cut off anywhere is carried on, or ended, from what the receipt and the line say.
+    `before_join` (release_continuity.py only): a callable giving a context manager, entered before the join is planned
+    in the receipt and left once the join is recorded; it may raise to stop the join (cancelled under its lock).
+    Without it (every other caller) the join is as before."""
     def say(text: str) -> None:
         if not quiet:
             print(text, flush=True)
@@ -6391,10 +6466,8 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
                    preflightEndAt=rc.get("preflightEndAt"), runner=RUNNER_HASH)
 
     again = "Start a new request if it should still ship (the same command without --request)."
-    intent = hashlib.sha256(json.dumps(
-        [holder.strip(), app_branch.removeprefix("origin/").removeprefix("refs/heads/"),
-         site_branch.removeprefix("origin/").removeprefix("refs/heads/"), sorted(str(g) for g in gates), bool(solo),
-         bool(priority), bool(windowed), bool(urgent), str(change or "").strip().lower()]).encode()).hexdigest()[:16]
+    intent = _ship_request_intent(holder=holder, app_branch=app_branch, site_branch=site_branch, gates=gates, solo=solo,
+                                  priority=priority, windowed=windowed, urgent=urgent, change=change)
     if rc and (rc.get("v") != 1 or rc.get("token") != token or not isinstance(rc.get("parts"), dict)):
         raise BatchError(f"the receipt of request {token} cannot be read ({receipt}): nothing is done from it. {again}")
     if rc and rc.get("intent") != intent:
@@ -6471,13 +6544,16 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
     t_have = _read_json_file(_ticket_path(want))
     if not (t_have.get("v") == STORE_V and _request_ticket(t_have, token, rc.get("preflightStartAt"))
             and all(str(t_have.get(k) or "") == str((want.get(k) or {}).get("sha") or "") for k in ("app", "site"))):
-        keep(stage="PREFLIGHT", preflightStartAt=iso(), preflightEndAt=None)
+        keep(stage="PREFLIGHT", preflightStartAt=iso(), preflightEndAt=None, preflight=None)
         state, msg = preflight(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch,
                                gates=gates, full=True, quiet=quiet, log_note=log_note, change=change, priority=priority,
                                tools_lane=False, _request_token=token)
         keep(preflightEndAt=iso(), preflight=state)
         if state == "BATTERY":
             return "WAITING", f"{msg} Nothing was joined. On AC, run the same command with --request {token}.", None
+        if state == "SLOT_TIMEOUT":   # never admitted to the browser slot, so nothing was judged: the request is not over
+            return "WAITING", (f"{msg} Nothing was joined. Once the browser slot is free, run the same command with "
+                               f"--request {token}."), None
         if state == "NOTHING":
             ended("REFUSED", "on_main")
             raise BatchError("everything named is already on origin/main: nothing to release.")
@@ -6493,21 +6569,23 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
         raise BatchError(f"nothing was joined: {moved}. The checks ran on the commits request {token} was for, and the "
                          f"branch is not at them any more. {again}")
 
-    # 6. The join, under the request's own id, planned in the receipt before the line is written.
-    plan = {"token": token, "requestedAt": str(rc.get("requestedAt") or ""), "parts": want,
-            "preflightStartAt": rc["preflightStartAt"],
-            "entryId": f"{RL._now().strftime('%Y%m%dT%H%M%SZ')}-{hashlib.sha256(token.encode()).hexdigest()[:12]}"}
-    keep(stage="JOINING", entryId=plan["entryId"], joinPlannedAt=iso())
-    try:
-        entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates,
-                     quiet=quiet, solo=solo, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
-                     priority=priority, _intent=plan)
-    except RL.LockError:
-        if not plan.get("writing"):   # refused before the line was written: the plan is taken back, nothing is in doubt
-            keep(stage="TICKET", entryId=None, joinPlannedAt=None)
-        raise
-    keep(stage="JOINED", entryId=entry["id"], joinedAt=iso(),
-         adopted=True if (entry.get("request") or {}).get("token") != token else None)
+    # 6. The join, under the request's own id, planned in the receipt before the line is written. A supervised request
+    # (release_continuity.py) plans and writes it inside its caller's before_join, which may stop it there.
+    with (before_join() if before_join else contextlib.nullcontext()):
+        plan = {"token": token, "requestedAt": str(rc.get("requestedAt") or ""), "parts": want,
+                "preflightStartAt": rc["preflightStartAt"],
+                "entryId": f"{RL._now().strftime('%Y%m%dT%H%M%SZ')}-{hashlib.sha256(token.encode()).hexdigest()[:12]}"}
+        keep(stage="JOINING", entryId=plan["entryId"], joinPlannedAt=iso())
+        try:
+            entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates,
+                         quiet=quiet, solo=solo, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
+                         priority=priority, _intent=plan)
+        except RL.LockError:
+            if not plan.get("writing"):   # refused before the line was written: the plan is taken back, nothing is in doubt
+                keep(stage="TICKET", entryId=None, joinPlannedAt=None)
+            raise
+        keep(stage="JOINED", entryId=entry["id"], joinedAt=iso(),
+             adopted=True if (entry.get("request") or {}).get("token") != token else None)
     _log_event("preflight_first", {"lockId": "", "holder": holder, "version": ""}, ids=[entry["id"]], request=token,
                stage="JOINED", requestedAt=rc.get("requestedAt"), preflightStartAt=rc.get("preflightStartAt"),
                preflightEndAt=rc.get("preflightEndAt"), joinedAt=rc.get("joinedAt"), runner=RUNNER_HASH)
@@ -7281,7 +7359,8 @@ def _preflight_claim(root: Path, *, request: bool = False) -> None:
     for _attempt in range(5):
         try:
             with open(claim, "x", encoding="utf-8") as fh:
-                fh.write(json.dumps({"pid": me[1], "host": me[0], "at": RL._iso(RL._now())}) + "\n")
+                fh.write(json.dumps({"pid": me[1], "host": me[0], "at": RL._iso(RL._now()),
+                                     "pidStartedMs": _pid_started_ms(me[1]) or None}) + "\n")
         except FileExistsError:
             other = _read_json_file(claim)
             host, pid = _claim_owner(other)
@@ -7289,8 +7368,9 @@ def _preflight_claim(root: Path, *, request: bool = False) -> None:
                 return
             since = RL._parse_iso(str(other.get("at") or ""))
             too_old = since is not None and (RL._now() - since).total_seconds() > PREFLIGHT_CLAIM_MAX_H * 3600
-            # The request owns a single join time (the FIFO position). Never take it from a live process.
-            if host == me[0] and pid and _pid_alive(pid) and (request or not too_old):
+            # The request owns a single join time (the FIFO position). Never take it from a live process. A process
+            # number given since to another process (its start time differs) is not that process: the claim is left.
+            if host == me[0] and pid and _pid_alive(pid) and not _claim_pid_reused(other) and (request or not too_old):
                 raise BatchError(f"a preflight of these same commits is already running here (process {pid}, since "
                                  f"{other.get('at', '?')}): let it finish; its result and ticket are the same. (Its claim "
                                  f"is {claim}: delete that file if no preflight is running.)") from None
@@ -7887,6 +7967,31 @@ class _RebuildPreflight(BatchError):
     """The next expensive step needs a fresh merge and version plan."""
 
 
+# A step whose browser wait gave up before it was let in (release continuity, owner 2026-12-21): the 6:39 AM preflight
+# waited 45 minutes for the PC's browser slot, and ended FAILED with no test run. Proven only from the step's own log:
+# the slot's own words (isabi-app build/_browser_slot.mjs, or _browser_lanes.py for the desktop + mobile pair), no
+# line of the slot letting it in, and no test result. Anything else that fails is a failure, as before.
+_SLOT_TIMEOUT_RE = re.compile(r"Timed out after \d+s waiting for browser-suite slot |Timed out waiting for outer browser slot")
+_SLOT_ADMITTED_RE = re.compile(r"\[browser-slot\] (?:Acquired browser slot|.* starts after \d)")
+_TEST_RESULT_RE = re.compile(r"^\s*(?:\[(?:PASS|FAIL|OK)\]|PASS\b|FAIL\b|ok \d|not ok \d|[✓✔✗✘])", re.M)
+
+
+def _slot_timeout_proven(unit: dict, rc: int, log: Path) -> bool:
+    """The step never got this PC's browser slot, so nothing in it was judged: an ordinary exit that is not 0 (not
+    stopped at its limit, -9, nor unable to start, -2) of a browser step (main or named gates; never the sync, whose
+    other gates may have run), whose log has the slot's time-out, nothing let in and no test result."""
+    if rc <= 0 or unit.get("step") not in ("main", "gates"):
+        return False
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if not _SLOT_TIMEOUT_RE.search(text) or _SLOT_ADMITTED_RE.search(text):
+        return False
+    rest = "\n".join(ln for ln in text.splitlines() if not _SLOT_TIMEOUT_RE.search(ln))
+    return not _TEST_RESULT_RE.search(rest)
+
+
 def _check_preflight_inputs(cwd: Path, app: Path, parts: dict, main: dict, ver: str, level: str) -> None:
     for kind, repo in (("site", cwd), ("app", app)):
         part = parts.get(kind)
@@ -8287,6 +8392,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                     say(f"[preflight] FAIL {bu['label']} (exit {brc}; {bsecs:.0f}s)  log: {blog}")
                     for ln in tail:
                         say("   | " + ln[:230])
+                    if _request_token and _slot_timeout_proven(bu, brc, blog):   # a request's only: see _slot_timeout_proven
+                        return "SLOT_TIMEOUT", (f"{bu['label']} never got this PC's browser slot (its wait gave up before "
+                                                f"any test ran): nothing was judged. Log: {blog}.")
                     if pf_tier_plan is not None:
                         bfg, _bfg_ret, bfg_to = _unit_failed_gate(bu, log=blog, tries=int(bad.get("tries") or 1))
                         RT.append_shadow_record(pf_tier_plan, version=shell, lock_id=batch["lockId"], holder=holder,
@@ -8393,6 +8501,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 say(f"[preflight] FAIL {label} (exit {rc}; {secs:.0f}s)  log: {log}")
                 for ln in tail:
                     say("   | " + ln[:230])
+                if _request_token and _slot_timeout_proven(unit, rc, log):   # a request's only: see _slot_timeout_proven
+                    return "SLOT_TIMEOUT", (f"{label} never got this PC's browser slot (its wait gave up before any test "
+                                            f"ran): nothing was judged. Log: {log}.")
                 if pf_tier_plan is not None:
                     p_extra = _read_sync_extra(notes_file) if (key == "sync" and notes_file is not None) else {}
                     pfg, _pfg_ret, pfg_to = _unit_failed_gate(unit, sync_extra=(p_extra if key == "sync" else None), log=log, tries=tries)
@@ -14912,7 +15023,9 @@ def main(argv: list[str] | None = None) -> int:
                          "it passes, join the line with exactly the commits that were checked (the branches are read "
                          "before, after, and by the join itself; a branch that moved is refused, nothing in line is "
                          "replaced). It prints REQUEST: <token>. Not with --force or --no-ticket. Without this flag "
-                         "nothing changes. Use plain ship for the guarded tools lane.")
+                         "nothing changes. Use plain ship for the guarded tools lane. For an unattended release (the "
+                         "session may end before it joins) submit it instead: python build/release_continuity.py submit "
+                         "--thread <uuid> --holder ... --app-branch ... --summary ... --change fix [--gate ...]")
     sh.add_argument("--request", default="", metavar="TOKEN",
                     help="with --preflight-first: the token an earlier run of this same command printed, to carry that "
                          f"request on after it was cut off instead of starting a second one (kept {SHIP_REQUEST_MAX_AGE_H} "

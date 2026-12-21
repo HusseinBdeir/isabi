@@ -5,6 +5,7 @@ session is a pair of clones side by side (<session>/isabi, <session>/isabi-app).
 working tree of this checkout or Cloudflare.
 Run: python build/verify_release_batch.py      (exit 1 with every failed check named)
      python build/verify_release_batch.py --pre-lock-refresh  (19.8.0 only, no git or workers)
+     python build/verify_release_batch.py --release-continuity  (the release continuity cases alone)
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ sys.path.insert(0, str(BUILD))
 
 from _wsl_fast import maybe_reexec_in_wsl  # noqa: E402
 
-if sys.argv[1:] != ["--pre-lock-refresh"]:
+if sys.argv[1:] not in (["--pre-lock-refresh"], ["--release-continuity"]):
     maybe_reexec_in_wsl(__file__, __name__)
 
 import release_batch as RB  # noqa: E402
@@ -983,7 +984,247 @@ def _check_request_boundaries():
               "a windowed request cannot adopt a non-windowed entry")
 
 
+# Release continuity (theo docs/release-continuity.md; the frozen v1 contract). The runner's part only: a browser slot
+# that never let a request's check in is told apart from a check that failed (receipt preflight SLOT_TIMEOUT, WAITING,
+# the same token carries on), the join of a supervised request runs inside its caller's before_join, and a claim whose
+# process number was given to another process does not hold a request. Retries, their limit and their schedule are the
+# Hub supervisor's: the runner keeps none of its own. Same fixture line as the request cases above (no git, no
+# workers, temp folders, the fixture clock).
+SLOT_TIMEOUT_LINE = ("Error: Timed out after 2700s waiting for browser-suite slot C:/fixture/browser-suite.lock; currently "
+                     "held by verify_mfg.mjs (pid 4242).")   # isabi-app build/_browser_slot.mjs, the path aside
+
+
+def _later(q, seconds):
+    q.t = getattr(q, "t", 0) + seconds
+    q.at(q.t)
+
+
+def _passes_now(q):
+    """q.passed without its clock reset: these cases move the clock on, and a ticket dated before its request's own
+    preflight start is (rightly) not that request's."""
+    def run(*a, **kw):
+        _later(q, 60)
+        q.write_ticket({"app": {"branch": "wt/a", "sha": q.head["wt/a"]}}, request=kw.get("_request_token", ""))
+        return "PASSED", "fixture"
+    return run
+
+
+def _slot_gave_up(q, *, real_failure=False):
+    """preflight of a request after 45 minutes in the browser queue: SLOT_TIMEOUT when the wait gave up before any test
+    ran (as _slot_timeout_proven reads the step's log), FAILED when the same step was let in and a test failed."""
+    def run(*a, **kw):
+        _later(q, 2760)
+        if real_failure:
+            return "FAILED", "main:desktop failed (exit 1) on main plus this change alone: the change does not get its ticket."
+        return "SLOT_TIMEOUT", "main:desktop never got this PC's browser slot (its wait gave up before any test ran)."
+    return run
+
+
+def _check_continuity_slot_proof():
+    with tempfile.TemporaryDirectory(prefix="isabi-slot-proof-") as tmp:
+        def proven(body, rc=1, step="main"):
+            log = pathlib.Path(tmp) / f"{len(os.listdir(tmp)):02d}.log"
+            put(log, "$ node build/verify_mfg.mjs    (in isabi-app)\n" + body)
+            return RB._slot_timeout_proven({"step": step, "key": "main:desktop"}, rc, log)
+
+        waited = "[browser-slot] Waiting for active browser suite: verify_mfg.mjs pid 4242 (C:/fixture/browser-suite.lock)\n"
+        yes = [proven(waited + SLOT_TIMEOUT_LINE + "\n"),
+               proven("browser slot failed: Timed out waiting for outer browser slot (preflight: verify_mfg.mjs desktop + "
+                      "mobile (2 lanes))\n"),
+               proven(f"browser slot failed: {SLOT_TIMEOUT_LINE}\n"),
+               proven(f"FAIL: {SLOT_TIMEOUT_LINE}\n", step="gates")]
+        no = {"let in, then a test failed": proven("[browser-slot] Acquired browser slot after 41.0s (verify_mfg, pid 9).\n"
+                                                    "AssertionError: KPI tile missing\n"),
+              "let in after a wait, timed out later": proven("[browser-slot] verify_mfg starts after 12.0s (waited for: x 12s)\n"
+                                                             + SLOT_TIMEOUT_LINE + "\n"),
+              "a test result before the time-out": proven("[PASS] login\n" + SLOT_TIMEOUT_LINE + "\n"),
+              "a plain failure": proven("AssertionError: KPI tile missing\n"),
+              "over its limit (-9)": proven(SLOT_TIMEOUT_LINE + "\n", rc=-9),
+              "could not start (-2)": proven(SLOT_TIMEOUT_LINE + "\n", rc=-2),
+              "passed": proven(SLOT_TIMEOUT_LINE + "\n", rc=0),
+              "the sync step": proven(SLOT_TIMEOUT_LINE + "\n", step="sync")}
+        missing = RB._slot_timeout_proven({"step": "main"}, 1, pathlib.Path(tmp) / "none.log")
+        check(all(yes) and not any(no.values()) and not missing,
+              f"continuity: SLOT_TIMEOUT is proven only by a browser step's own slot time-out, nothing let in and no test "
+              f"run ({yes}; wrongly proven: {[k for k, v in no.items() if v] or 'none'}; no log: {missing})")
+
+
+def _check_continuity_admission():
+    seen = {}
+    for label, real in (("slot timeout", False), ("real failure", True)):
+        with _request_line() as q:
+            q.pf.side_effect = _slot_gave_up(q, real_failure=real)
+            state, token = q.req(), q.token()
+            rc = q.receipt()
+            seen[label] = (state, rc.get("preflight"), (rc.get("ended") or {}).get("state"))
+            if real:
+                check(state == "FAILED" and rc.get("preflight") == "FAILED" and rc.get("ended", {}).get("state") == "FAILED"
+                      and not q.rows and q.req(request=token) == "FAILED" and q.pf.call_count == 1,
+                      "continuity: a real gate failure stays terminal: nothing joins, its token never checks again")
+                continue
+            check(state == "WAITING" and rc.get("preflight") == "SLOT_TIMEOUT" and "ended" not in rc
+                  and rc.get("stage") == "PREFLIGHT" and not q.rows,
+                  f"continuity: a browser slot that never let the check in ends nothing: WAITING, receipt preflight "
+                  f"SLOT_TIMEOUT ({state}, {rc.get('preflight')}, ended {rc.get('ended')})")
+            for _ in range(2):   # the runner keeps no limit or schedule of its own: each run is one check, still WAITING
+                _later(q, 60)
+                again = q.req(request=token)
+            rc = q.receipt()
+            check(again == "WAITING" and q.pf.call_count == 3 and "ended" not in rc and rc.get("preflight") == "SLOT_TIMEOUT"
+                  and not ({"attempts", "nextCheckAt", "nextAt"} & set(rc)),
+                  f"continuity: each run after a slot time-out is one check and waits again; the retry limit and its "
+                  f"times are the supervisor's ({q.pf.call_count} checks, {again})")
+            seen_start = []
+            q.pf.side_effect = lambda *a, **kw: (seen_start.append(q.receipt().get("preflight")), _passes_now(q)(*a, **kw))[1]
+            _later(q, 60)
+            joined = q.req(request=token)
+            rc = q.receipt()
+            check(joined == "WAITING" and q.pf.call_count == 4 and len(q.rows) == 1 and seen_start == [None]
+                  and (q.only().get("request") or {}).get("token") == token and rc.get("stage") == "JOINED"
+                  and rc.get("preflight") == "PASSED" and rc.get("entryId") == q.only().get("id"),
+                  f"continuity: once the slot is free the same token checks again (its old SLOT_TIMEOUT cleared as it "
+                  f"starts) and joins once ({joined}, {len(q.rows)} rows, {seen_start})")
+    check(seen["slot timeout"] != seen["real failure"],
+          f"continuity: a slot time-out and a failed test are told apart ({seen})")
+    with _request_line() as q:   # battery is as it was
+        q.pf.side_effect = lambda *a, **kw: ("BATTERY", "fixture")
+        check(q.req() == "WAITING" and q.receipt().get("preflight") == "BATTERY" and "ended" not in q.receipt(),
+              "continuity: a battery stop stays BATTERY in the receipt (WAITING, nothing ended)")
+
+
+def _join_window(q, *, stop=None):
+    """A before_join as release_continuity.py gives it: what the receipt and the line read on the way in and out."""
+    seen = {"in": [], "out": []}
+
+    @contextlib.contextmanager
+    def before_join():
+        rc = q.receipt()
+        seen["in"].append((rc.get("stage"), rc.get("entryId"), len(q.rows)))
+        if stop is not None:
+            raise stop
+        yield
+        rc = q.receipt()
+        seen["out"].append((rc.get("stage"), rc.get("entryId") == q.only().get("id"), len(q.rows)))
+
+    return before_join, seen
+
+
+def _supervised(q, before_join, request=""):
+    try:
+        return RB._ship_preflight_first(q.site, q.app, holder="a", summary="fixture", app_branch="wt/a", site_branch="",
+                                        gates=(), solo=False, log_note="", change="", windowed=False, urgent=False,
+                                        priority=False, request=request, quiet=True, before_join=before_join)[0]
+    except RL.LockError as exc:
+        q.why = str(exc)
+        return "REFUSED" if isinstance(exc, RB.BatchError) else "LOST"
+
+
+def _check_continuity_join_window():
+    with _request_line() as q:
+        q.pf.side_effect = _passes_now(q)
+        before_join, seen = _join_window(q)
+        state = _supervised(q, before_join)
+        check(state == "ENTRY" and seen["in"] == [("TICKET", None, 0)] and seen["out"] == [("JOINED", True, 1)]
+              and len(q.rows) == 1 and q.receipt().get("entryId") == q.only()["id"],
+              f"continuity: before_join holds the whole join: entered at TICKET before it is planned, left once JOINED "
+              f"is recorded ({seen})")
+    with _request_line() as q:   # cancelled under the caller's lock, at the door of the join
+        q.pf.side_effect = _passes_now(q)
+        before_join, seen = _join_window(q, stop=RB.BatchError("fixture: cancelled before the join"))
+        state, token = _supervised(q, before_join), q.token()
+        rc = q.receipt()
+        check(state == "REFUSED" and not q.rows and rc.get("stage") == "TICKET" and "entryId" not in rc
+              and "joinPlannedAt" not in rc and q.pf.call_count == 1,
+              f"continuity: a before_join that stops the join leaves nothing planned and nothing in line ({rc.get('stage')})")
+    with _request_line() as q:   # cut off right at the join's door, after its checks passed: the next run joins on them
+        q.pf.side_effect = _passes_now(q)
+        before_join, _seen = _join_window(q, stop=KeyboardInterrupt())
+        try:
+            _supervised(q, before_join)
+            cut = False
+        except KeyboardInterrupt:
+            cut = True
+        token = q.token()
+        stage = q.receipt().get("stage")
+        before_join, seen = _join_window(q)
+        state = _supervised(q, before_join, request=token)
+        check(cut and stage == "TICKET" and state == "ENTRY" and q.pf.call_count == 1 and len(q.rows) == 1
+              and q.only()["request"]["token"] == token and seen["out"] == [("JOINED", True, 1)],
+              f"continuity: a request cut off before its join joins once on the same token and its own ticket, with no "
+              f"second check ({stage} -> {state}, {q.pf.call_count} checks)")
+    with _request_line() as q:   # ...and once its entry id is planned, the line is only read
+        q.pf.side_effect = _passes_now(q)
+        q.lose = "request"
+        before_join, seen = _join_window(q)
+        first, token = _supervised(q, before_join), q.token()
+        stage = q.receipt().get("stage")
+        replay = _supervised(q, _join_window(q)[0], request=token)
+        check(first == "LOST" and stage == "JOINING" and q.receipt().get("entryId") and replay == "GONE" and not q.rows
+              and q.pf.call_count == 1 and seen["out"] == [],
+              f"continuity: a supervised join cut off at its write is never written again ({first} at {stage}, then {replay})")
+
+
+def _check_continuity_pid_reuse():
+    with _request_line() as q:   # the claim a request's process writes names that process by its start time too
+        mine = {}
+
+        def look(*a, **kw):
+            mine.update(RB._read_json_file(q.root / "requests" / q.token() / RB.PREFLIGHT_CLAIM))
+            return _passes_now(q)(*a, **kw)
+
+        q.pf.side_effect = look
+        q.req()
+        started = RB._pid_started_ms(os.getpid())
+        check(mine.get("pid") == os.getpid() and started > 0 and mine.get("pidStartedMs") == started,
+              f"continuity: a request's claim records its process's start time ({mine.get('pidStartedMs')} / {started})")
+    for label, recorded, live, takes in (("reused by another process", 1_700_000_000_000, 1_766_000_000_000, True),
+                                         ("still its own process", 1_766_000_000_000, 1_766_000_000_500, False),
+                                         ("an older claim with no start time", None, 1_766_000_000_000, False)):
+        with _request_line() as q:
+            q.pf.side_effect = KeyboardInterrupt
+            with contextlib.suppress(KeyboardInterrupt):
+                q.req()
+            token = q.token()
+            claim = q.root / "requests" / token / RB.PREFLIGHT_CLAIM
+            RB._write_json_atomic(claim, {"pid": 424242, "host": socket.gethostname(), "at": RL._iso(RL._now()),
+                                          **({"pidStartedMs": recorded} if recorded else {})})
+            q.pf.reset_mock()
+            q.pf.side_effect = _passes_now(q)
+            with patch.object(RB, "_pid_alive", lambda pid: True), patch.object(RB, "_pid_started_ms", lambda pid: live):
+                state = q.req(request=token)
+            ok = (state == "WAITING" and q.pf.call_count == 1 and len(q.rows) == 1 and not claim.exists()) if takes else \
+                 (state == "WAITING" and not q.pf.called and not q.rows and claim.exists())
+            check(ok, f"continuity: a claim whose process number is {label} "
+                      f"{'is taken over and the request joins once' if takes else 'holds the request: nothing starts'} "
+                      f"({state}, {q.pf.call_count} checks, {len(q.rows)} rows)")
+
+
+def _check_continuity_intent():
+    with _request_line() as q:
+        q.pf.side_effect = _passes_now(q)
+        q.req(gates=())
+        args = dict(holder="a", app_branch="wt/a", site_branch="", gates=(), solo=False, priority=False, windowed=False,
+                    urgent=False, change="")
+        same = RB._ship_request_intent(**args, summary="any words", log_note="#x", thread="t", cwd="c")
+        moved = {RB._ship_request_intent(**dict(args, **{k: v})) for k, v in
+                 (("holder", "b"), ("app_branch", "wt/b"), ("gates", ("isabi: python build/x.py",)), ("solo", True),
+                  ("priority", True), ("windowed", True), ("urgent", True), ("change", "feat"))}
+        check(same == q.receipt().get("intent") == RB._ship_request_intent(**dict(args, app_branch="origin/wt/a"))
+              and len(moved) == 8 and same not in moved,
+              "continuity: _ship_request_intent is the receipt's own intent (summary, note and other words aside); every "
+              "control that makes a request changes it")
+
+
+def check_release_continuity() -> None:
+    _check_continuity_slot_proof()
+    _check_continuity_admission()
+    _check_continuity_join_window()
+    _check_continuity_pid_reuse()
+    _check_continuity_intent()
+
+
 def check_pre_lock_refresh() -> None:
+    check_release_continuity()
     _check_request_boundaries()
     _check_request_authorized()
     _check_request_branch_moves()
@@ -1002,6 +1243,9 @@ def check_pre_lock_refresh() -> None:
 
 
 def main() -> int:  # noqa: PLR0915
+    if sys.argv[1:] == ["--release-continuity"]:
+        check_release_continuity()
+        return int(any(not ok for ok, _ in RESULTS))
     check_pre_lock_refresh()
     if sys.argv[1:] == ["--pre-lock-refresh"]:
         return int(any(not ok for ok, _ in RESULTS))
