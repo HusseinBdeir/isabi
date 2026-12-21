@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from part_body import BADGE_SVG, WORDMARK_HEADER_SVG  # noqa: E402
+from part_body import WORDMARK_HEADER_SVG  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
@@ -58,7 +58,7 @@ HTML = f"""<!doctype html>
 <body>
   <div class="glow"></div><div class="grid"></div>
   <div class="card">
-    <div class="brand">{BADGE_SVG}{WORDMARK_HEADER_SVG}</div>
+    <div class="brand">{WORDMARK_HEADER_SVG}</div>
     <div>
       <h1>The ERP Your Group <b>Actually Runs On</b>.</h1>
       <p>Custom operations, double-entry accounting, executive dashboards, printable statements, field kiosks, and Ask ISABI AI. Tailored setup &amp; per-seat plans.</p>

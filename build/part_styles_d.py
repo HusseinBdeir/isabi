@@ -986,7 +986,7 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
   border-bottom: 1px solid var(--d-line);
 }
 .d-foot-brand { display: flex; align-items: center; gap: 12px; }
-.d-foot-brand .brand-badge { width: 34px; height: 34px; }
+.d-foot-brand .brand-wordmark { display: block; width: 86px; height: 36px; }
 .d-foot-brand b { display: block; font-family: "Archivo", "Segoe UI", system-ui, sans-serif; font-size: 16px; color: var(--d-ink); letter-spacing: -0.01em; }
 .d-foot-brand span { font-size: 13.5px; }
 .d-foot-more { display: flex; flex-wrap: wrap; gap: 8px; }

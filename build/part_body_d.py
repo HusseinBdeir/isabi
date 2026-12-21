@@ -141,7 +141,7 @@ PROOF = [
 ]
 
 
-def _header(badge, wordmark):
+def _header(wordmark):
     nav = '\n'.join(f'      <a href="#{sid}" data-sec-link="{sid}">{lbl}</a>' for sid, lbl in NAV)
     sheet_nav = '\n'.join(
         f'      <a href="#{sid}" data-sheet-link="{sid}">{dic(icon, "d-ic-sm")}<span>{lbl}</span></a>' for sid, icon, lbl in SHEETS)
@@ -152,7 +152,6 @@ def _header(badge, wordmark):
 <header class="d-header" id="site-header">
   <div class="d-hdr-in">
     <a href="#top" class="d-brand" aria-label="ISABI Systems Home">
-      {badge}
       {wordmark}
     </a>
     <nav class="d-nav" id="main-nav" aria-label="Primary Navigation">
@@ -401,7 +400,7 @@ def _why(badge):
       <div class="d-card d-cmp" role="table" aria-label="Competitive Comparison Matrix">
         <div class="d-row d-rowhead" role="row">
           <div role="columnheader">Criterion</div>
-          <div class="d-cmp-a" role="columnheader">{badge}<span>ISABI Systems</span></div>
+          <div class="d-cmp-a" role="columnheader"><span>ISABI Systems</span></div>
           <div role="columnheader">Generic SaaS (Odoo, Zoho, off-the-shelf)</div>
           <div role="columnheader">Traditional ERP consultancies</div>
         </div>
@@ -772,7 +771,7 @@ def _sheets(faq_html):
 """
 
 
-def _footer(badge):
+def _footer(wordmark):
     links = '\n'.join(f'        <a href="#{sid}">{lbl}</a>' for sid, lbl in NAV)
     more = '\n'.join(
         f'        <a href="#{sid}" data-sheet-open="{sid}">{dic(icon, "d-ic-xs")}<span>{lbl}</span></a>' for sid, icon, lbl in SHEETS)
@@ -781,9 +780,8 @@ def _footer(badge):
   <div class="d-wrap">
     <div class="d-foot-top">
       <div class="d-foot-brand">
-        {badge}
         <div>
-          <b>ISABI Systems</b>
+          {wordmark}
           <span>The ERP Your Group Actually Runs On</span>
         </div>
       </div>
@@ -878,7 +876,7 @@ def _drawer(badge):
 def render_body(badge_svg, wordmark_svg, faq_html):
     b = badge_svg
     return (
-        _header(b('b1'), wordmark_svg)
+        _header(wordmark_svg)
         + '<main id="top">\n<div id="site-pages">'
         + _hero(b('b2'))
         + _platform(b('b3'))
@@ -891,6 +889,6 @@ def render_body(badge_svg, wordmark_svg, faq_html):
         + '</div>\n'
         + _sheets(faq_html)
         + '</main>\n'
-        + _footer(b('b7'))
+        + _footer(wordmark_svg)
         + _drawer(b('b8'))
     )
