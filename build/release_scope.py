@@ -418,6 +418,7 @@ _ROUTE_API_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
 }
 
 _KNOWN_ROUTE_LIB_MODS = frozenset({
+    "../../_lib/ask_investigation.js",
     "../../_lib/d1_store.js",
     "../../_lib/gemini.js",
     "../../_lib/google_maps.js",
