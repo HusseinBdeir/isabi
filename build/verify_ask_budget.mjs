@@ -194,9 +194,16 @@ async function raceWorkers(file, argsList) {
   return results;
 }
 
+// A check that never settles must fail, not let Node exit 0 on an empty event loop: each check races a ref'd
+// 60 s timer, and exiting before the final line is a failure (registered only when run directly).
 let passed = 0;
+let finished = false;
 async function check(label, fn) {
-  await fn();
+  let timer;
+  await Promise.race([
+    Promise.resolve().then(fn),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`check did not finish: ${label}`)), 60000); })
+  ]).finally(() => clearTimeout(timer));
   passed++;
   console.log(`  PASS  ${label}`);
 }
@@ -479,10 +486,17 @@ async function run() {
     for (const c of cols) assert.doesNotMatch(c, /prompt|email|user|name|label|answer|text|query|amount|record|^seat$|^company$|request_id/i, c);
   });
 
+  finished = true;
   console.log(`\nALL ${passed} ASK BUDGET CHECKS PASSED`);
 }
 
 if (isMainThread && process.argv[1] && resolve(process.argv[1]) === __filename) {
+  process.on('exit', code => {
+    if (!finished && code === 0) {
+      console.error('FAIL: exited before every check finished');
+      process.exitCode = 1;
+    }
+  });
   run().catch(e => {
     console.error('FAIL', e && e.stack || e);
     process.exit(1);
