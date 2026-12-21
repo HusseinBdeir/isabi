@@ -87,9 +87,22 @@ function primaryCost(env) {
   return planAskAttempts(policy, input, ASK_TIPS_BY_METRIC.margin).primary.cost;
 }
 
+// A check that never settles must fail, not let Node exit 0 on an empty event loop: each check races a ref'd
+// 30 s timer, and exiting before the final line is a failure.
 let passed = 0;
+let finished = false;
+process.on('exit', code => {
+  if (!finished && code === 0) {
+    console.error('FAIL: exited before every check finished');
+    process.exitCode = 1;
+  }
+});
 async function check(label, fn) {
-  await fn();
+  let timer;
+  await Promise.race([
+    Promise.resolve().then(fn),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`check did not finish: ${label}`)), 30000); })
+  ]).finally(() => clearTimeout(timer));
   passed++;
   console.log(`  PASS  ${label}`);
 }
@@ -422,6 +435,7 @@ async function run() {
     assert.doesNotMatch(adapter, /\?key=|argon['"]/);
   });
 
+  finished = true;
   console.log(`\nALL ${passed} ASK PROVIDER CHECKS PASSED`);
 }
 
