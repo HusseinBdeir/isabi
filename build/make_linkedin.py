@@ -19,61 +19,18 @@ OUT_DIR = os.path.join(
     'bhfirms', 'memory', 'ISABI', 'Brand', 'linkedin'
 )
 
-LOGO_LIGHT_HTML = """<!doctype html>
-<html><head><meta charset="utf-8">
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  html, body { width: 800px; height: 800px; overflow: hidden; background: #FCF9F2; }
-  svg { display: block; width: 800px; height: 800px; }
-</style></head>
-<body>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
-  <defs>
-    <linearGradient id="c1plate" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#FCF9F2"/>
-      <stop offset="100%" stop-color="#EFE7D6"/>
-    </linearGradient>
-  </defs>
-  <rect width="800" height="800" fill="url(#c1plate)"/>
-  <g fill="#281D15">
-    <rect x="263" y="180" width="100" height="337"/>
-    <rect x="437" y="180" width="100" height="337"/>
-  </g>
-  <g fill="#B88228">
-    <rect x="263" y="564" width="274" height="17" rx="2.5"/>
-    <rect x="263" y="603" width="274" height="17" rx="2.5"/>
-  </g>
-</svg>
-</body></html>
-"""
+def avatar(background, ink, tip):
+    return f"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+body {{ margin: 0; background: {background}; }}
+svg {{ display: block; width: 800px; height: 800px; }}
+</style></head><body>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><g transform="translate(0 12)"><g fill="{ink}"><path d="M32 78V25Q32 18 39 18H49V71Q49 78 42 78Z"/><path d="M71 65V25Q71 18 78 18H88V58Z"/></g><path fill="{tip}" d="M71 69L88 62V71Q88 78 81 78H71Z"/></g></svg>
+</body></html>"""
 
-LOGO_DARK_HTML = """<!doctype html>
-<html><head><meta charset="utf-8">
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  html, body { width: 800px; height: 800px; overflow: hidden; background: #1C1510; }
-  svg { display: block; width: 800px; height: 800px; }
-</style></head>
-<body>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
-  <defs>
-    <linearGradient id="c1dark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#261D16"/>
-      <stop offset="100%" stop-color="#18120D"/>
-    </linearGradient>
-  </defs>
-  <rect width="800" height="800" fill="url(#c1dark)"/>
-  <g fill="#FAF6EE">
-    <rect x="263" y="180" width="100" height="337"/>
-    <rect x="437" y="180" width="100" height="337"/>
-  </g>
-  <g fill="#D9A54A">
-    <rect x="263" y="564" width="274" height="17" rx="2.5"/>
-    <rect x="263" y="603" width="274" height="17" rx="2.5"/>
-  </g>
-</svg>
-</body></html>
-"""
+
+LOGO_LIGHT_HTML = avatar("#F4F0E6", "#281D15", "#B88228")
+LOGO_DARK_HTML = avatar("#221A14", "#FAF6EE", "#D9A54A")
 
 
 def build_cover_html(dark: bool = False) -> str:
@@ -113,7 +70,7 @@ def build_cover_html(dark: bool = False) -> str:
             display: flex; align-items: center; justify-content: space-between; gap: 44px; }}
   .copy {{ display: flex; flex-direction: column; justify-content: center; max-width: 1120px; }}
   .wm-row {{ display: flex; align-items: center; gap: 16px; margin-bottom: 16px; }}
-  .wm-row svg.brand-wordmark {{ height: 34px; width: auto; display: block; }}
+  .wm-row svg.brand-wordmark {{ --wm-ink: {wm_ink}; --wm-rule: {wm_rule}; --wm-sys: {wm_sys}; height: 34px; width: auto; display: block; }}
   .wm-row svg.brand-wordmark .wm-word {{ fill: {wm_ink}; }}
   .wm-row svg.brand-wordmark .wm-rule {{ fill: {wm_rule}; }}
   .wm-row svg.brand-wordmark .wm-sys {{ fill: {wm_sys}; }}
