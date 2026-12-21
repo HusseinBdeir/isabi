@@ -163,7 +163,8 @@ try {
     if (mode === 'timeout') return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(Error('timeout'))));
     if (mode === 'down') return new Response(null, { status: 503 });
     const payload = { candidates:[{ content:{ parts:[{ text:'{"tip":"cost"}' }] } }] };
-    if (mode === 'ok') payload.usageMetadata = { promptTokenCount: 50, candidatesTokenCount: 10 };
+    if (mode === 'ok') payload.usageMetadata = { promptTokenCount: 50, candidatesTokenCount: 10, totalTokenCount: 60 };
+    if (mode === 'contradictory') payload.usageMetadata = { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 60 };
     return Response.json(payload);
   };
   const run = async (input, env = dbEnv) => (await handleAskInvestigation(req(), env, input, owner)).json();
@@ -177,16 +178,16 @@ try {
   assert.equal(good.tip, 'cost');
   assert.equal((await run(explain)).tip, good.tip);
   assert.equal(sent, 1);
-  for (mode of ['missing', 'timeout', 'down']) {
+  for (mode of ['missing', 'contradictory', 'timeout', 'down']) {
     const before = sent;
     const reply = await run({ ...explain, requestId:crypto.randomUUID() });
     assert.equal(sent, before + 1);
     assert.equal(reply.alert, true);
-    if (mode !== 'missing') assert.equal(reply.route, 'local');
+    if (mode === 'timeout' || mode === 'down') assert.equal(reply.route, 'local');
   }
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ask_budget_ledger WHERE state='held'").get().n, 3);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ask_budget_ledger WHERE state='held'").get().n, 4);
   assert.equal(db.prepare("SELECT SUM(charge_micros) AS cost FROM ask_budget_ledger WHERE state='settled'").get().cost, 9);
-  console.log('PASS invoice access, provider accounting, duplicate, outage, timeout, missing usage and exhausted allowance');
+  console.log('PASS invoice access, provider accounting, duplicate, outage, timeout, missing or contradictory usage and exhausted allowance');
 } finally {
   globalThis.fetch = realFetch;
   db.close();
