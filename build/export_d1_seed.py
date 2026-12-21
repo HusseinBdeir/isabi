@@ -75,6 +75,9 @@ WRAPPER_TABLES = {
 # SQLite DB into live D1, whether or not they appear in 0001_schema.sql, and a delta never DELETEs their
 # live rows either: local test approvals, audit rows and saved views must not reach or overwrite live ones.
 EDGE_RUNTIME_TABLES = {
+    "ask_budget_requests",
+    "ask_budget_ledger",
+    "ask_budget_daily",
     "override_requests",
     "saved_views",
     "override_audit",

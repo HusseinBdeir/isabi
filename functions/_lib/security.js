@@ -743,6 +743,12 @@ const ENTITY_INDUSTRY_MAP = {
   'insurance company': 'Insurance & Brokerage'
 };
 
+// Reports need a known standalone entity, even for a full-group seat.
+export function reportCompanyKey(raw) {
+  const key = typeof raw === 'string' ? raw.toLowerCase().replace(/\s+/g, ' ') : '';
+  return Object.hasOwn(ENTITY_ALIAS_MAP, key) ? ENTITY_ALIAS_MAP[key] : null;
+}
+
 export function canAccessCompany(session, companyName) {
   if (!session) return false;
   if (isOwnerOrFullGroupSession(session)) return true;
