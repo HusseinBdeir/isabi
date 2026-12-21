@@ -363,6 +363,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_ask_access.mjs", "node"),
     ("isabi", "build/verify_investigation.mjs", "node"),
     ("isabi-app", "build/verify_ask_investigation.mjs", "node"),
+    ("isabi-app", "build/verify_ask_report_bridge.mjs", "node"),
     ("isabi", "build/verify_ask_budget.mjs", "node"),
     ("isabi", "build/verify_ask_provider.mjs", "node"),
     ("isabi", "build/verify_ask_connection.mjs", "node"),
