@@ -25,22 +25,9 @@ ICONS = {
         '-.06-.1-.23-.17-.48-.29z"/></svg>'
     ),
 
-    # 2. Official ISABI / Ask ISABI Rev 10 "II" Double-Rule Badge
-    "ai": (
-        '<svg class="ic ic-isabi" viewBox="0 0 120 120" width="1em" height="1em" aria-hidden="true">'
-        '<g fill="var(--badge-ii, #281D15)"><rect x="33" y="16" width="20" height="67"/><rect x="67" y="16" width="20" height="67"/></g>'
-        '<g fill="var(--badge-rule, #B88228)"><rect x="33" y="92" width="54" height="3.6" rx="0.5"/>'
-        '<rect x="33" y="100.2" width="54" height="3.6" rx="0.5"/></g></svg>'
-    ),
-
-    # Bare ISABI II mark (adapts to button/tab text color + brass double rule)
-    "ai_mark": (
-        '<svg class="ic ic-isabi-mark" viewBox="-9.5 -78.8 74.66 109.7" width="1em" height="1em" aria-hidden="true">'
-        '<g fill="currentColor"><path transform="translate(-8.45,0)" d="M8.45 0V-68.75H28.81V0Z"/>'
-        '<path transform="translate(-10.45,0)" d="M45.75 0V-68.75H66.11V0Z"/></g>'
-        '<g fill="var(--wm-rule, #B88228)"><rect x="0" y="9.5" width="55.66" height="4.2"/>'
-        '<rect x="0" y="18.5" width="55.66" height="4.2"/></g></svg>'
-    ),
+    # 05B-F icon. The gold tip stays on the right in all languages.
+    "ai": '<svg class="ic ic-isabi" viewBox="0 0 120 120" width="1em" height="1em" aria-hidden="true"><g transform="translate(0 12)"><g fill="var(--badge-ii, #281D15)"><path d="M32 78V25Q32 18 39 18H49V71Q49 78 42 78Z"/><path d="M71 65V25Q71 18 78 18H88V58Z"/></g><path fill="var(--badge-rule, #B88228)" d="M71 69L88 62V71Q88 78 81 78H71Z"/></g></svg>',
+    "ai_mark": '<svg class="ic ic-isabi-mark" viewBox="0 0 120 120" width="1em" height="1em" aria-hidden="true"><g transform="translate(0 12)"><g fill="currentColor"><path d="M32 78V25Q32 18 39 18H49V71Q49 78 42 78Z"/><path d="M71 65V25Q71 18 78 18H88V58Z"/></g><path fill="var(--badge-rule, #B88228)" d="M71 69L88 62V71Q88 78 81 78H71Z"/></g></svg>',
 
     # 3. Dedicated Server & Cloud Core Icon
     "cloud": _stroke_svg(
