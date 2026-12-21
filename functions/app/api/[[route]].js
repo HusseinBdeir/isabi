@@ -48,6 +48,7 @@ import {
   handleGoogleMapTile,
   handleGoogleMapUsage
 } from '../../_lib/google_maps.js';
+import { handleAskInvestigation, handleAskComparison } from '../../_lib/ask_investigation.js';
 import { handleTelematics } from '../../_lib/telematics.js';
 import { handleKioskOptions, handleKioskPosVoidFeed, handleKioskPunchFeed, handleKioskVerify } from '../../_lib/kiosk_verify.js';
 import { handleResolveMapLink } from '../../_lib/map_link.js';
@@ -235,7 +236,7 @@ async function routeAppApi(context) {
 
   const isClientWorkbookRoute = parts[0] === 'client' && String(parts[2] || '').toLowerCase() === 'workbook';
   const isClientAggRoute = parts[0] === 'client' && String(parts[2] || '').toLowerCase() === 'aggregators';
-  const bodyLimit = (subPath === '/map-places' || subPath === '/map-route' || subPath === '/map-usage' || subPath === '/resolve-map-link')
+  const bodyLimit = (subPath === '/ask-investigation' || subPath === '/ask-investigation/compare' || subPath === '/map-places' || subPath === '/map-route' || subPath === '/map-usage' || subPath === '/resolve-map-link')
     ? 4096
     : (subPath === '/geo/gate-suggestions' || subPath === '/auth/totp'
       ? 16384
@@ -545,6 +546,12 @@ async function routeAppApi(context) {
   }
 
   // Edge AI Endpoints (Authenticated)
+  if (subPath === '/ask-investigation/compare' && request.method === 'POST') {
+    return handleAskComparison(request, env, body, session);
+  }
+  if (subPath === '/ask-investigation' && request.method === 'POST') {
+    return handleAskInvestigation(request, env, body, session);
+  }
   if (subPath === '/ask' && request.method === 'POST') {
     return handleEdgeAsk(request, env, body, context, session);
   }
