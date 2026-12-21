@@ -267,6 +267,13 @@
       "costSecs": 2,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_ask_report_bridge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
     "isabi/build/verify_ask_budget.mjs": {
       "covers": "all",
       "views": "all",
