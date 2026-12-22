@@ -862,15 +862,30 @@ with tempfile.TemporaryDirectory() as td11:
     site_11, app_11 = os.path.join(td11, "isabi"), os.path.join(td11, "isabi-app")
     for root in (site_11, app_11):
         os.makedirs(os.path.join(root, "build"))
-    ran_11 = os.path.join(td11, "ran.txt")
-    standin = ("import os, sys\nopen(os.environ['RAN_11'], 'a').write(os.path.basename(__file__) + '\\n')\n"
+    # Parallel Windows appends to one file can overwrite a sibling's record.
+    # Give each invocation a private file, including each retry.
+    ran_11 = os.path.join(td11, "runs")
+    os.mkdir(ran_11)
+
+    def read_runs_11():
+        rows = []
+        for item in os.listdir(ran_11):
+            record = os.path.join(ran_11, item)
+            with open(record, encoding="utf-8") as fh:
+                rows.extend(fh.read().split())
+            os.remove(record)
+        return rows
+
+    standin = ("import os, sys, tempfile\n"
+               "with tempfile.NamedTemporaryFile(dir=os.environ['RAN_11'], delete=False) as log:\n"
+               "    log.write(os.path.basename(__file__).encode())\n"
                "print('ok')\nsys.exit(int(os.environ.get('EXIT_11', '0')) if os.path.basename(__file__) == os.environ.get('FAIL_11', '') else 0)\n")
     with open(os.path.join(app_11, "build", "verify_workbook_cache.py"), "w", encoding="utf-8") as fh:
         fh.write(standin)
     with open(os.path.join(site_11, "build", "verify_deploy_cli.py"), "w", encoding="utf-8") as fh:
         fh.write(standin)
     with open(os.path.join(app_11, "build", "verify_official_input_vat.mjs"), "w", encoding="utf-8") as fh:
-        fh.write("// spawns msedge --remote-debugging-port\nrequire('fs').appendFileSync(process.env.RAN_11, 'browser\\n');\n")
+        fh.write("// spawns msedge --remote-debugging-port\nrequire('fs').appendFileSync(process.env.RAN_11 + '/browser', 'browser\\n');\n")
     passes_11 = os.path.join(td11, "passes.json")
     names_11 = ("ISABI_ROOT", "APP_SRC_ROOT", "write_sync_telemetry")
     orig_r11 = {n: getattr(sa, n) for n in names_11}
@@ -888,7 +903,7 @@ with tempfile.TemporaryDirectory() as td11:
             os.environ.pop(k, None)
         with contextlib.redirect_stdout(io.StringIO()) as o11, contextlib.redirect_stderr(io.StringIO()):
             rc_run_11 = sa.run_browser_free_gates()
-        ran_list = open(ran_11, encoding="utf-8").read().split() if os.path.isfile(ran_11) else []
+        ran_list = read_runs_11()
         pass_doc = json.load(open(passes_11, encoding="utf-8")) if os.path.isfile(passes_11) else {}
         check(rc_run_11 == 0 and sorted(ran_list) == ["verify_deploy_cli.py", "verify_workbook_cache.py"]
               and sorted((pass_doc.get("gates") or {}).keys()) == ["isabi-app/build/verify_workbook_cache.py", "isabi/build/verify_deploy_cli.py"]
@@ -896,7 +911,6 @@ with tempfile.TemporaryDirectory() as td11:
               and tel_11 and tel_11[-1].get("releaseScope") == "browser-free",
               "11 a run on stand-in trees runs the two browser-free gates (passes written), never the browser gate",
               f"rc={rc_run_11} ran={ran_list} passes={list((pass_doc.get('gates') or {}).keys())}")
-        os.remove(ran_11)
         os.environ.update({"FAIL_11": "verify_deploy_cli.py", "EXIT_11": "4"})
         sa._reset_gate_passes()
         try:
@@ -905,9 +919,11 @@ with tempfile.TemporaryDirectory() as td11:
             exit_11 = 0
         except SystemExit as exc:
             exit_11 = exc.code
-        ran_fail = open(ran_11, encoding="utf-8").read().split() if os.path.isfile(ran_11) else []
+        ran_fail = read_runs_11()
         check(exit_11 not in (0, None) and ran_fail.count("verify_deploy_cli.py") == 2
-              and (tel_11[-1].get("failedGate") == "isabi/build/verify_deploy_cli.py"),
+              and "browser" not in ran_fail and tel_11[-1].get("failedGateRetried") is True
+              and tel_11[-1].get("failedGateRetryPassed") is False
+              and tel_11[-1].get("failedGate") == "isabi/build/verify_deploy_cli.py",
               "11 a browser-free gate that fails twice fails the run (exit non-zero) and the telemetry names it",
               f"exit={exit_11} ran={ran_fail} tel={tel_11[-1] if tel_11 else None}")
     finally:
