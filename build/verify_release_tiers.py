@@ -968,8 +968,25 @@ def main() -> int:
     # sync_app --dry --tier-plan & release_batch _lead_units behavior in off/shadow vs on
     plan_json = Path(_TMP_CACHE) / "plan_cos.json"
     plan_json.write_text(json.dumps(p_cos), encoding="utf-8")
+    # The site-only Actions checkout has no paired app. Supply only the
+    # inputs needed to exercise the dry-run CLI and mocked gate dispatch.
+    # Never replace a real or explicitly selected checkout.
+    dry_env = dict(os.environ)
+    fixture_app = None
+    if not dry_env.get("ISABI_APP_SRC") and not Path(SA.APP_SRC_ROOT).exists():
+        fixture_app = Path(_TMP_CACHE) / "tier-input"
+        (fixture_app / "js").mkdir(parents=True)
+        (fixture_app / "build").mkdir()
+        for name in ("sw.js", "index.html", "manifest.json"):
+            (fixture_app / name).write_bytes((BUILD.parent / "app" / name).read_bytes())
+        d1 = (BUILD.parent / "functions/_lib/d1_store.js").read_text(encoding="utf-8")
+        floor = re.search(r"""export const MIN_SYNC_SHELL_VER\s*=\s*['"]([0-9.]+)""", d1).group(1)
+        (fixture_app / "server.py").write_text(f"MIN_SYNC_SHELL_VER = '{floor}'\n", encoding="utf-8")
+        (fixture_app / "js/app.js").write_text(f"const MIN_SYNC_SHELL_FALLBACK = '{floor}';\n", encoding="utf-8")
+        dry_env["ISABI_APP_SRC"] = str(fixture_app)
+        print("  Site-only checkout: 4b.9 and 4b.16 use isolated app inputs")
     sync_dry = subprocess.run([sys.executable, str(BUILD / "sync_app.py"), "--dry", "--tier-plan", str(plan_json)],
-                              capture_output=True, text=True, check=False)
+                              env=dry_env, capture_output=True, text=True, check=False)
     check(sync_dry.returncode == 0 and f"TIER {p_cos['displayName']}" in sync_dry.stdout,
           f"4b.9 sync_app.py --dry --tier-plan shows selected tier ({sync_dry.returncode})")
 
@@ -1134,6 +1151,11 @@ def main() -> int:
         return calls, tel
 
     try:
+        if fixture_app:
+            sa_saved["APP_SRC_ROOT"] = SA.APP_SRC_ROOT
+            SA.APP_SRC_ROOT = str(fixture_app)
+            for _, rel, _ in (g_l, g_s, g_qb):
+                (fixture_app / rel).touch()  # _fake_run needs a discoverable file for each mocked browser
         SA.RELEASE_GATES = [g_u, g_l, g_s, g_qu, g_qb]
         SA._gate_tier = lambda _r, rel: g_tier[rel]
         SA.sync_gate_jobs = lambda: 1
