@@ -1311,6 +1311,18 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
   .d-tour-hdr { position: sticky; top: 0; z-index: 1; }
 }
 .pwa-status-bar-surface { display: none; }
+/* Older standalone WebKit draws white status icons over a light page. */
+@supports (-webkit-touch-callout: none) and (not (color: contrast-color(black))) {
+  html.ios-standalone[data-theme="light"] body::before {
+    content: "";
+    position: fixed;
+    inset: 0 0 auto 0;
+    height: env(safe-area-inset-top, 0px);
+    background: #1B140F;
+    pointer-events: none;
+    z-index: 2147483646;
+  }
+}
 @supports (-webkit-touch-callout: none) and (background-clip: text) {
   @media (display-mode: standalone) {
     .pwa-status-bar-surface {
