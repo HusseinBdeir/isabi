@@ -137,6 +137,15 @@ class Attempts(unittest.TestCase):
         self.assertEqual((case["request"], case["elapsedSecs"]), (request_key(token("19.12.2")), 17517))
         self.assertEqual((len(case["attempts"]), result["attemptsWithoutRequest"]), (1, 0))
 
+    def test_ticket_times_replace_a_missing_result(self):
+        self.ship("19.12.2")
+        self.attempt("21T06:01:43", request=token("19.12.2"))   # killed after its ticket, before its result
+        (self.receipts / token("19.12.2") / "receipt.json").unlink()
+        case = self.one()
+        self.assertEqual(case["secs"], {"unknown": 12487, "preflight PASSED": 4622, "unknown, preflight never ended": 18,
+                                        "line": 8, "lock": 382})
+        self.assertEqual([a["shipped"] for a in case["attempts"]], [False])
+
     def test_failed_open_and_unmatched_stay_apart(self):
         self.receipt(token("a"), requestedAt=at("21T01:18:16"), preflightStartAt=at("21T01:18:16"),
                      preflightEndAt=at("21T01:53:47"), preflight="FAILED",
@@ -171,7 +180,7 @@ class Attempts(unittest.TestCase):
         result = self.read()
         case, = result["requests"]
         self.assertEqual(case["elapsedSecs"], 17517)
-        self.assertEqual([a["outcome"] for a in case["attempts"]], ["BATTERY", "PASSED", "NO_END"])
+        self.assertEqual([a["outcome"] for a in case["attempts"]], ["BATTERY", "NO_END", "NO_END"])
         self.assertIsNone(case["attempts"][0]["start"])
         self.assertIsNone(case["attempts"][1]["end"])
         self.assertEqual(result["issues"], {
@@ -194,6 +203,22 @@ class Attempts(unittest.TestCase):
         self.assertEqual(load_attempts(self.attempts, issues), [])
         self.assertEqual(issues, {"attempts contradictory": 1})
 
+    def test_same_second_and_bad_codes(self):
+        from unittest.mock import patch
+        with patch("release_replay.attempts.time.time_ns", side_effect=[123, 124]):
+            for label in ("f", "a"):
+                record(self.attempts, request=token("a"), entry="", attempt=label * 32,
+                       stage="preflight", route="plain", outcome="START", at=at("21T01:00:00"))
+        path = self.attempts / ("a" * 32 + ".jsonl")
+        row = json.loads(path.read_text(encoding="utf8"))
+        with path.open("a", encoding="utf8") as stream:
+            for change in (dict(sequence=True), dict(route="invalid"), dict(reason="refused")):
+                print(json.dumps({**row, **change}), file=stream)
+        issues = Counter()
+        events = load_attempts(self.attempts, issues)
+        self.assertEqual([e["attempt"][0] for e in events], ["f", "a"])
+        self.assertEqual(issues, {"attempts bad lines": 3})
+
     def test_reading_changes_nothing(self):
         self.ship("19.13.0")
         self.attempt("21T22:47:54", "22T00:04:00", "FAILED", entry=entry_id("19.13.0"))
@@ -212,10 +237,12 @@ class Attempts(unittest.TestCase):
         text = (self.attempts / f"{'a' * 32}.jsonl").read_text(encoding="utf8")
         for secret in (name, entry, name.split("-")[1], entry.split("-")[1]):
             self.assertNotIn(secret, text)
-        self.assertEqual(json.loads(text), dict(v=1, attempt="a" * 32, request=request_key(name), entry=entry_key(entry),
+        row = json.loads(text)
+        self.assertGreater(row.pop("sequence"), 0)
+        self.assertEqual(row, dict(v=1, route="ship", reason="started", attempt="a" * 32, request=request_key(name), entry=entry_key(entry),
                                                 stage="preflight", outcome="START", at=at("21T01:00:00")))
         for bad in (dict(request="", entry=""), dict(attempt="../" + "a" * 29), dict(attempt="A" * 32),
-                    dict(stage="deploy"), dict(outcome="failed: a name"), dict(outcome=""), dict(at="2026-12-21T01:00:00"),
+                    dict(route="other"), dict(reason="refused"), dict(outcome="OTHER"), dict(stage="deploy"), dict(outcome="failed: a name"), dict(outcome=""), dict(at="2026-12-21T01:00:00"),
                     dict(at="2026-12-21T03:00:00+02:00"), dict(at="soon")):
             with self.subTest(bad), self.assertRaises(ValueError) as error:
                 record(self.root / "never", **{**good, **bad})

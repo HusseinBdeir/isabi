@@ -87,6 +87,13 @@ to latency. A small sample, a missing event, a new attempt or a combined batch
 can bias these numbers. Compare equivalent workloads and check the full batch
 log for reruns, queue age and throughput before changing scheduling.
 
+## Full tickets at final verification
+
+A full ticket keeps the batch on full verification even when it has gone stale
+or another entry qualifies for fewer checks. Valid passes can still be reused.
+The tier comparison stays in shadow mode so a failure outside the proposed
+set remains visible. Explicit forced-full overrides still take precedence.
+
 ## Timing every attempt
 
 A receipt keeps only its latest check. When a check is cut off and resumed, the
@@ -95,22 +102,32 @@ in a separate folder and joins them to receipts and completed batches.
 
 Recording is off by default. For an isolated pilot, set
 `ISABI_RELEASE_ATTEMPT_DIR` to an absolute local directory outside the receipt
-store, Git and sync. Unset it to stop recording. It covers the full preflight
-of a ship request and subsequent queue checks, including a plain ticket retry.
+store, Git and sync in each runner you want to observe. Unset it to stop.
+Routes cover ship, standalone preflight (plain), ticket and explicit recheck.
+A first ticket check is a preflight. A refresh is a recheck. Standalone checks
+have no request to join and appear as unmatched observations.
 The reader takes this directory, the request store and the batch log as inputs.
 
 ```sh
 python -B build/release_replay/attempts.py --attempts DIR --receipts DIR --batch-log FILE
 python -B build/release_replay/test_attempts.py
+python -B build/release_replay/test_attempt_runner.py
 ```
+
+The last command takes a few minutes. It drives the real request and recheck
+code through killed processes, slot and battery stops, duplicate resumes, main
+changes, cleared receipts and damaged records. Add `--old BUILD` with a build
+folder that lacks the recorder to prove that runner can finish the same request.
 
 `record()` writes one file per attempt. It has no default folder, so nothing is
 written unless the release runner passes one. Use a folder on a local disk. It
 refuses folders inside the receipt store, where an extra file would stop old
 receipts from being cleared. It raises on bad input or a failed write. The
 caller must ignore that error, because a missing record must never affect a
-release. A row holds hashed request and entry IDs, the stage, the outcome and a
-UTC time. It has no names, branches, commits or messages. The hashes are for
+release. A row holds hashed request and entry IDs, the route, stage, outcome,
+a fixed reason code and a UTC time. A nanosecond clock reading supplies a
+sequence within a second. Equal readings cannot establish strict order across
+processes. A failed gate exit is distinguished from other step errors. It has no names, branches, commits or messages. The hashes are for
 matching, not secrecy: anyone with the original IDs can recompute them.
 
 The report only reads its three sources. Every second from the request to the
@@ -125,7 +142,11 @@ contradictory records are counted under `issues`, and the rest is still used.
 Limits to remember when comparing releases:
 
 - A killed process writes no result. Its actual stop time stays unknown.
-- Each check is one interval. Waiting for a browser or host slot is inside it.
+- Each check is one interval. Waiting for a browser or host slot is inside it,
+  and so is starting over because main changed during the check.
+- If a process dies after writing its ticket, the released batch still gives the
+  check's times. The attempt stays `NO_END` and is not marked `shipped`.
+- Time between two checks is `unknown`. Nothing says why no check was running.
 - Receipts can be cleared after 3 days. A shipped request can still be matched
   through its batch row. A failed or open request then only counts under
   `attemptsWithoutRequest`. Run the report within 3 days or copy the receipts.

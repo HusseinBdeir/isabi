@@ -11,11 +11,16 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 
 ATTEMPT = re.compile(r"[0-9a-f]{32}")
 OPAQUE = re.compile(r"(?:[0-9a-f]{32})?")
 OUTCOME = re.compile(r"[A-Z][A-Z_]{0,31}")
 STAGES = ("preflight", "recheck")
+ROUTES = ("ship", "ticket", "recheck", "plain")
+REASONS = {"START": ("started",), "PASSED": ("checks_passed",), "FAILED": ("step_error", "gate_exit"),
+           "ERROR": ("runner_error", "refused"), "INTERRUPTED": ("cancelled",), "NOTHING": ("already_on_main",),
+           "BATTERY": ("battery_hold",), "SLOT_TIMEOUT": ("slot_wait",), "CLASH": ("merge_conflict",)}
 RECEIPT_STORE = "isabi-ship-requests"
 UNFINISHED = "NO_END"
 
@@ -46,19 +51,24 @@ def _iso(moment):
     return moment.isoformat().replace("+00:00", "Z") if moment else None
 
 
-def record(directory: Path, *, request: str, entry: str, attempt: str, stage: str, outcome: str, at: str) -> None:
+def record(directory: Path, *, request: str, entry: str, attempt: str, stage: str, outcome: str, at: str,
+           route: str = "", reason: str = "") -> None:
     """Append one START or result. Raises on bad input or a failed write: the caller must ignore that."""
     moment = _when(at)
     if not (request or entry) or not ATTEMPT.fullmatch(attempt) or stage not in STAGES \
             or not OUTCOME.fullmatch(outcome) or moment is None:
         raise ValueError("invalid attempt record")
+    route = route or ("recheck" if stage == "recheck" else "ship")
+    reason = reason or REASONS.get(outcome, ("",))[0]
+    if route not in ROUTES or reason not in REASONS.get(outcome, ()):
+        raise ValueError("invalid route or reason")
     root = Path(directory).resolve()
     if RECEIPT_STORE in (part.lower() for part in root.parts):
         # Clearing old receipts removes empty folders and stops at one that holds anything else.
         raise ValueError("keep attempts outside the receipt folders")
     root.mkdir(parents=True, exist_ok=True)
     row = dict(v=1, attempt=attempt, request=request_key(request), entry=entry_key(entry),
-               stage=stage, outcome=outcome, at=_iso(moment))
+               sequence=time.time_ns(), route=route, stage=stage, outcome=outcome, reason=reason, at=_iso(moment))
     # One file per attempt has one writer. The leading newline keeps a torn line from spoiling the next.
     with open(root / f"{attempt}.jsonl", "ab", buffering=0) as log:
         log.write(b"\n" + json.dumps(row).encode() + b"\n")
@@ -94,7 +104,8 @@ def load_attempts(directory, issues):
                     and row.get("stage") in STAGES and (row.get("request") or row.get("entry"))
                     and all(isinstance(row.get(k), str) and rule.fullmatch(row[k]) for k, rule in
                             (("request", OPAQUE), ("entry", OPAQUE), ("outcome", OUTCOME)))
-                    and _when(row.get("at"))):
+                    and type(row.get("sequence")) is int and row["sequence"] > 0 and row.get("route") in ROUTES
+                    and row.get("reason") in REASONS.get(row["outcome"], ()) and _when(row.get("at"))):
                 if row not in rows:   # the same event written twice
                     rows.append(row)
             else:
@@ -103,19 +114,20 @@ def load_attempts(directory, issues):
             continue
         starts = [r for r in rows if r["outcome"] == "START"]
         ends = [r for r in rows if r["outcome"] != "START"]
-        same = len({(r["request"], r["entry"], r["stage"]) for r in rows}) == 1
+        same = len({(r["request"], r["entry"], r["stage"], r["route"]) for r in rows}) == 1
         start, end = (_when(r[0]["at"]) if r else None for r in (starts, ends))
         if len(starts) > 1 or len(ends) > 1 or not same:
             issues["attempts contradictory"] += 1
             continue  # never attribute a result to two different starts, requests or outcomes
         if start and end and end < start:
             issues["attempts contradictory"] += 1
+            end, ends = None, []
         if not starts:
             issues["attempts without a start"] += 1
-        found.append(dict({k: rows[0][k] for k in ("attempt", "request", "entry", "stage")}, start=start,
-                          end=end if not (start and end and end < start) else None,
+        found.append(dict({k: (starts or rows)[0][k] for k in ("attempt", "request", "entry", "stage", "route", "sequence")},
+                          start=start, end=end, reason=ends[0]["reason"] if ends else "missing_result",
                           outcome=ends[0]["outcome"] if ends else UNFINISHED))
-    return sorted(found, key=lambda a: (_iso(a["start"] or a["end"]) or "", a["attempt"]))
+    return sorted(found, key=lambda a: (a["start"] or a["end"], a["sequence"]))
 
 
 def load_receipts(directory, issues):
@@ -175,8 +187,8 @@ def _timeline(key, entry_id, receipt, shipped, attempts):
     spans = [(a["start"], b["start"] if b else finish, f"unknown, {a['stage']} never ended")
              for a, b in zip(attempts, [*attempts[1:], None]) if not a["end"]]
     spans += [(joined, taken, "line"), (last[1], joined, "handoff")]
-    if joined and ticket[0] and ticket[0] >= joined:
-        spans.append((*ticket, "recheck PASSED"))
+    # The batch row keeps its ticket's times, even if the process died before it could note the result.
+    spans.append((*ticket, "recheck PASSED" if joined and ticket[0] and ticket[0] >= joined else "preflight PASSED"))
     spans.append((*last, f"preflight {receipt.get('preflight')}"))
     spans += [(a["start"], a["end"], f"{a['stage']} {a['outcome']}") for a in attempts]
     spans.append((taken, finish if row else None, "lock"))
@@ -188,6 +200,7 @@ def _timeline(key, entry_id, receipt, shipped, attempts):
         elapsedSecs=(finish - asked).total_seconds() if whole else None,
         secs=split(asked, finish, [s for s in spans if s[0] and s[1] and s[0] <= s[1]]) if whole else {},
         attempts=[dict(stage=a["stage"], outcome=a["outcome"], start=_iso(a["start"]), end=_iso(a["end"]),
+                       route=a["route"], sequence=a["sequence"], reason=a["reason"],
                        shipped=len(matches) == 1 and a is matches[0])
                   for a in attempts])
 
@@ -208,6 +221,9 @@ def report(attempts_dir, receipts_dir, batch_log):
         used.update(a["attempt"] for a in mine)
         timelines.append(_timeline(key, entry_id, receipt, shipped, mine))
     return dict(requests=sorted(timelines, key=lambda t: (t["requestedAt"], t["request"])),
+                unmatched=[dict(route=a["route"], sequence=a["sequence"], stage=a["stage"], outcome=a["outcome"],
+                                reason=a["reason"], start=_iso(a["start"]), end=_iso(a["end"]))
+                           for a in attempts if a["attempt"] not in used],
                 attemptsWithoutRequest=sum(a["attempt"] not in used for a in attempts),
                 releasesWithoutRequest=len(set(shipped) - {entry for _, entry, _ in cases}),
                 issues=dict(sorted(issues.items())))

@@ -2181,6 +2181,8 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
         try:
             # A plain ticket refresh after a failed --recheck is another queue attempt.
             state, msg = _observed_preflight(cwd, attempt_entry=eid,
+                                   attempt_route="recheck" if recheck else "ticket",
+                                   retry=bool(recheck or run0 or e.get("ticket") or e.get("request")),
                                    holder=by, summary=str(e.get("summary") or ""),
                                    app_branch=(parts.get("app") or {}).get("branch", ""),
                                    site_branch=(parts.get("site") or {}).get("branch", ""), gates=gates, change=declared,
@@ -6437,7 +6439,8 @@ def _ship_request_intent(*, holder: str, app_branch: str, site_branch: str, gate
          bool(solo), bool(priority), bool(windowed), bool(urgent), str(change or "").strip().lower()]).encode()).hexdigest()[:16]
 
 
-def _observed_preflight(cwd: Path, *, attempt_entry: str = "", **kwargs) -> tuple[str, str]:
+def _observed_preflight(cwd: Path, *, attempt_entry: str = "", attempt_route: str = "ship",
+                        retry: bool = False, **kwargs) -> tuple[str, str]:
     """Optional local timing for original ship attempts and subsequent queue rechecks.
 
     Only the preflight decides the result. The observation never writes to the
@@ -6445,7 +6448,7 @@ def _observed_preflight(cwd: Path, *, attempt_entry: str = "", **kwargs) -> tupl
     """
     directory = os.environ.get(ATTEMPT_DIR_ENV, "")
     request = kwargs.get("_request_token", "")
-    if not directory or not (request or attempt_entry):
+    if not directory:
         return preflight(cwd, **kwargs)
     try:
         from release_replay.attempts import record
@@ -6458,21 +6461,30 @@ def _observed_preflight(cwd: Path, *, attempt_entry: str = "", **kwargs) -> tupl
     except Exception:  # Best effort even on hosts without the optional reader.
         return preflight(cwd, **kwargs)
 
-    def note(outcome: str) -> None:
+    def note(outcome: str, reason: str = "") -> None:
         try:
-            record(root, request=request, entry=attempt_entry, attempt=attempt,
-                   stage="recheck" if attempt_entry else "preflight", outcome=outcome, at=RL._iso(RL._now()))
+            record(root, request=request or (attempt if not attempt_entry else ""), entry=attempt_entry,
+                   attempt=attempt, route=attempt_route, stage="recheck" if retry else "preflight",
+                   outcome=outcome, reason=reason, at=RL._iso(RL._now()))
         except Exception:  # A failed diagnostic write must never affect release or resume.
             pass
 
     note("START")
-    outcome = "INTERRUPTED"
+    outcome, reason = "INTERRUPTED", ""
     try:
         result = preflight(cwd, **kwargs)
         outcome = result[0]
+        if outcome == "FAILED":
+            reason = "gate_exit" if isinstance(result[1], str) and "failed (exit " in result[1] else "step_error"
         return result
+    except BatchError:
+        outcome, reason = "ERROR", "refused"
+        raise
+    except Exception:
+        outcome = "ERROR"  # reserve INTERRUPTED for cancellation or exit
+        raise
     finally:
-        note(outcome)
+        note(outcome, reason)
 
 
 def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder: str, summary: str, app_branch: str,
@@ -10478,6 +10490,9 @@ def _compute_tier_plan(cwd: Path, batch: dict, scope: dict | None, *, force_full
                 extra_entry_gates.append((spec[0], spec[1]))
     return RT.compute_tier_plan(
         scope,
+        # A full ticket still supplies evidence for a hypothetical narrower
+        # tier. Keep it observational even when that tier is live elsewhere.
+        mode="shadow" if isinstance(scope, dict) and scope.get("fullTicket") else None,
         manifest=manifest,
         release_gates=rel_gates,
         has_shell=bool(batch.get("shell")),
@@ -10648,7 +10663,7 @@ def _compute_batch_scope(cwd: Path, app: Path, batch: dict, *, force_full: bool 
     # mixed batch. Eligibility to reuse passes is still checked by content.
     if any(isinstance(e.get("ticket"), dict) and e["ticket"].get("level") == "full"
            for e in batch.get("entries") or ()):
-        return {**res, "tier": "full", "forcedFull": True, "gates": [], "scopeHash": "",
+        return {**res, "tier": "full", "fullTicket": True, "gates": [], "scopeHash": "",
                 "reason": "full entry ticket" if res.get("tier") == "scoped" else res.get("reason") or "full entry ticket"}
     if res.get("tier") == "scoped":
         for repo_k, rel_k, _interp_k in res.get("gates") or ():
@@ -15294,7 +15309,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.no_keepalive and entry.get("state") == "waiting" and _spawn_keepalive(cwd, entry["id"]):
                 print(f"Background heartbeat active for {entry['id']} (stays fresh past 3 h).")
         elif args.cmd == "preflight":
-            state, msg = preflight(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
+            state, msg = _observed_preflight(cwd, attempt_route="plain", holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                                    site_branch=args.site_branch, gates=args.gate, full=args.full, keep=args.keep,
                                    retries=args.retries, log_note=args.log_note, change=args.change,
                                    priority=args.priority, tools_lane=not args.no_tools_lane)

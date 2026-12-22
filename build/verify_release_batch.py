@@ -713,6 +713,25 @@ def _request_line():
 
 
 def _check_attempt_observer():
+    from collections import Counter
+    from release_replay.attempts import load_attempts
+    tests = subprocess.run([sys.executable, "-B", str(BUILD / "release_replay" / "test_attempts.py")],
+                           capture_output=True, text=True, timeout=60)
+    check(tests.returncode == 0, "attempt reader offline tests" + (tests.stderr if tests.returncode else ""))
+    with _request_line() as q, patch.dict(os.environ, {RB.ATTEMPT_DIR_ENV: str(q.root / "attempts")}):
+        issues = Counter()
+        q.req()
+        recorded = load_attempts(q.root / "attempts", issues)
+        check(not issues and [(r["route"], r["stage"], r["outcome"], r["reason"]) for r in recorded]
+              == [("ship", "preflight", "PASSED", "checks_passed")], "attempts: real ship hook reaches reader")
+        q.pf.side_effect = lambda *a, **kw: ("FAILED", "fixture failed (exit 1)")
+        RB._observed_preflight(q.site, attempt_route="plain")
+        RB._observed_preflight(q.site, attempt_route="ticket", attempt_entry="first")
+        recorded = load_attempts(q.root / "attempts", issues)
+        check(not issues and len(recorded) == 3 and
+              {r["route"] for r in recorded if r["reason"] == "gate_exit" and r["stage"] == "preflight"}
+              == {"plain", "ticket"}, "attempts: standalone and initial ticket failures are first checks")
+
     events = Mock()
     module = types.SimpleNamespace(record=events)
     with patch.dict(sys.modules, {"release_replay.attempts": module}), _request_line() as q:
@@ -732,11 +751,11 @@ def _check_attempt_observer():
             events.reset_mock()
             q.pf.side_effect = RuntimeError("cut off")
             try:
-                RB._observed_preflight(q.site, attempt_entry="fixture")
+                RB._observed_preflight(q.site, attempt_entry="fixture", attempt_route="recheck", retry=True)
             except RuntimeError as exc:
                 check(str(exc) == "cut off" and [c.kwargs["outcome"] for c in events.call_args_list]
-                      == ["START", "INTERRUPTED"] and events.call_args.kwargs["stage"] == "recheck",
-                      "attempts: interrupted recheck keeps the original error")
+                      == ["START", "ERROR"] and events.call_args.kwargs["stage"] == "recheck",
+                      "attempts: faulted recheck keeps the original error")
             else:
                 check(False, "attempts: swallowed preflight error")
             events.side_effect = OSError("disk full")
@@ -773,7 +792,8 @@ def _check_request_authorized():
               "request timing: asked, preflight start and end, join planned and joined, in order (UTC); the place in line "
               "is the join's, not the request's")
         # A scoped file match must not replace an entry's full verification contract at take.
-        scoped = {"tier": "scoped", "scopeHash": "css", "gates": [], "footprint": {"kind": "cosmetic"}}
+        scoped = {"tier": "scoped", "scopeHash": "css", "gates": [],
+                  "footprint": {"kind": "cosmetic", "industries": "all", "views": "all"}}
         with patch.object(RB.RS, "fast_track_enabled", return_value=True), \
                 patch.dict(os.environ, {RB.FULL_GATES_ENV: ""}), \
                 patch.object(RB, "_sync_gate_sets_for_lead", return_value=(set(), set())), \
@@ -788,10 +808,19 @@ def _check_request_authorized():
                     units = RB._lead_units(q.site, q.app, batch, scope=choice)
                 keys = {u["key"] for u in units}
                 sync = next(u for u in units if u["key"] == "sync")
-                check(choice.get("tier") == "full" and choice.get("forcedFull")
+                check(choice.get("tier") == "full" and choice.get("fullTicket")
                       and {"main:desktop", "main:mobile", "main:boot"} <= keys
                       and "--scoped-fast-track" not in sync["argv"] and "tier_plan" not in sync,
                       f"full ticket stays full in the {case} batch and its lead commands")
+            with patch.object(RB.RS, "tiers_mode", return_value="on"), \
+                    patch.object(RB.RT, "compute_tier_plan", wraps=RB.RT.compute_tier_plan) as plan:
+                tier = RB._compute_tier_plan(q.site, batch, choice)
+                check(plan.call_args.kwargs["mode"] == "shadow" and not plan.call_args.kwargs["force_full"]
+                      and choice["footprint"] == scoped["footprint"] and tier["mode"] == "shadow"
+                      and tier["releaseTier"] == "cosmetic" and not tier["runAll"]
+                      and RB.RT.evaluate_shadow_miss(tier, failed_gate="isabi-app/build/verify_mfg.mjs")[0]
+                      and not RB._tier_narrows(tier, choice, batch, q.site),
+                      "full ticket keeps the shadow comparison even with live tiers")
             check(RB._compute_batch_scope(q.site, q.app, {"entries": [narrow]}) == scoped,
                   "scoped-only batch keeps its eligible route")
         # The same request again, and a new one for the same commits: nothing is checked or joined a second time.
