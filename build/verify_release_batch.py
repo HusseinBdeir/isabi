@@ -36,6 +36,8 @@ if sys.argv[1:] not in (["--pre-lock-refresh"], ["--release-continuity"]):
 import release_batch as RB  # noqa: E402
 import release_lock as RL  # noqa: E402
 
+os.environ.pop(RB.ATTEMPT_DIR_ENV, None)  # fixture attempts never belong in an operator's log
+
 # The record of gates set aside (build/gates_set_aside.py) lives in the home folder. The checks of the release line
 # (this file and the ones that import it) read and write a throwaway one, never this PC's own.
 os.environ[RB.GSA.SET_ASIDE_PATH_ENV] = os.path.join(tempfile.gettempdir(), f"isabi-gates-set-aside-test-{os.getpid()}.json")
@@ -710,6 +712,46 @@ def _request_line():
         yield q
 
 
+def _check_attempt_observer():
+    events = Mock()
+    module = types.SimpleNamespace(record=events)
+    with patch.dict(sys.modules, {"release_replay.attempts": module}), _request_line() as q:
+        folder = q.root / "attempts"
+        with patch.dict(os.environ, {RB.ATTEMPT_DIR_ENV: str(folder)}):
+            check(RB.ATTEMPT_DIR_ENV not in RB._lead_env("fixture"), "attempts: nested gates cannot pollute the timeline")
+            q.pf.side_effect = lambda *a, **kw: ("SLOT_TIMEOUT", "fixture")
+            first, token = q.req(), q.token()
+            q.pf.side_effect = q.passed
+            second = q.req(request=token)
+            rows = [call.kwargs for call in events.call_args_list]
+            check(first == second == "WAITING" and q.pf.call_count == 2 and len(q.rows) == 1
+                  and [r["outcome"] for r in rows] == ["START", "SLOT_TIMEOUT", "START", "PASSED"]
+                  and rows[0]["attempt"] == rows[1]["attempt"] != rows[2]["attempt"] == rows[3]["attempt"]
+                  and all(r["request"] == token and r["stage"] == "preflight" for r in rows)
+                  and "attempt" not in q.receipt(), "attempts: retry history stays outside the one authoritative receipt")
+            events.reset_mock()
+            q.pf.side_effect = RuntimeError("cut off")
+            try:
+                RB._observed_preflight(q.site, attempt_entry="fixture")
+            except RuntimeError as exc:
+                check(str(exc) == "cut off" and [c.kwargs["outcome"] for c in events.call_args_list]
+                      == ["START", "INTERRUPTED"] and events.call_args.kwargs["stage"] == "recheck",
+                      "attempts: interrupted recheck keeps the original error")
+            else:
+                check(False, "attempts: swallowed preflight error")
+            events.side_effect = OSError("disk full")
+            q.pf.side_effect = lambda *a, **kw: ("FAILED", "fixture")
+            check(RB._observed_preflight(q.site, attempt_entry="fixture") == ("FAILED", "fixture"),
+                  "attempts: failed diagnostics preserve the failing result")
+            events.reset_mock()
+            os.environ[RB.ATTEMPT_DIR_ENV] = str(q.root / "requests" / token)
+            RB._observed_preflight(q.site, attempt_entry="fixture")
+            check(not events.called, "attempts: protect custom receipt directories from diagnostic files")
+            os.environ[RB.ATTEMPT_DIR_ENV] = ""
+            RB._observed_preflight(q.site, attempt_entry="fixture")
+            check(not events.called, "attempts: disabled by default")
+
+
 def _check_request_authorized():
     with _request_line() as q:
         state = q.req()
@@ -1248,6 +1290,7 @@ def check_release_continuity() -> None:
 def check_pre_lock_refresh() -> None:
     check_release_continuity()
     _check_request_boundaries()
+    _check_attempt_observer()
     _check_request_authorized()
     _check_request_branch_moves()
     _check_request_failures()

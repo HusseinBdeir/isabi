@@ -87,6 +87,58 @@ to latency. A small sample, a missing event, a new attempt or a combined batch
 can bias these numbers. Compare equivalent workloads and check the full batch
 log for reruns, queue age and throughput before changing scheduling.
 
+## Timing every attempt
+
+A receipt keeps only its latest check. When a check is cut off and resumed, the
+earlier start time is overwritten. `attempts.py` records each start and result
+in a separate folder and joins them to receipts and completed batches.
+
+Recording is off by default. For an isolated pilot, set
+`ISABI_RELEASE_ATTEMPT_DIR` to an absolute local directory outside the receipt
+store, Git and sync. Unset it to stop recording. It covers the full preflight
+of a ship request and subsequent queue checks, including a plain ticket retry.
+The reader takes this directory, the request store and the batch log as inputs.
+
+```sh
+python -B build/release_replay/attempts.py --attempts DIR --receipts DIR --batch-log FILE
+python -B build/release_replay/test_attempts.py
+```
+
+`record()` writes one file per attempt. It has no default folder, so nothing is
+written unless the release runner passes one. Use a folder on a local disk. It
+refuses folders inside the receipt store, where an extra file would stop old
+receipts from being cleared. It raises on bad input or a failed write. The
+caller must ignore that error, because a missing record must never affect a
+release. A row holds hashed request and entry IDs, the stage, the outcome and a
+UTC time. It has no names, branches, commits or messages. The hashes are for
+matching, not secrecy: anyone with the original IDs can recompute them.
+
+The report only reads its three sources. Every second from the request to the
+finish gets one label. Overlapping checks count once and time under the release
+lock comes first. `unknown` means nothing covers that time. `unknown, preflight
+never ended` means a check started and no result was written. `shipped` marks a
+unique passing attempt covering the entire final ticket interval. An ambiguous
+match stays unmarked. Failed and open requests are
+listed separately. Releases without a request are only counted. Damaged or
+contradictory records are counted under `issues`, and the rest is still used.
+
+Limits to remember when comparing releases:
+
+- A killed process writes no result. Its actual stop time stays unknown.
+- Each check is one interval. Waiting for a browser or host slot is inside it.
+- Receipts can be cleared after 3 days. A shipped request can still be matched
+  through its batch row. A failed or open request then only counts under
+  `attemptsWithoutRequest`. Run the report within 3 days or copy the receipts.
+- A request that adopted an entry already in line can only be matched through
+  its receipt.
+- Without recorded attempts, a failed recheck shows as time in line. Only the
+  check behind the final ticket appears in the batch row.
+- Times come from the computer's clock. A result dated before its start is
+  counted as contradictory and treated as unfinished.
+- Two requests that share one entry each show its full time. Do not add them.
+- Nothing deletes attempt files. Each is under 1 KB. Remove the folder when the
+  trial ends. Receipts, tickets and resumed requests do not depend on it.
+
 ## Owner priority comparison
 
 The separate priority_overlap scenario compares the same workload with an

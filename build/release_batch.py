@@ -2179,7 +2179,9 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
 
     try:
         try:
-            state, msg = preflight(cwd, holder=by, summary=str(e.get("summary") or ""),
+            # A plain ticket refresh after a failed --recheck is another queue attempt.
+            state, msg = _observed_preflight(cwd, attempt_entry=eid,
+                                   holder=by, summary=str(e.get("summary") or ""),
                                    app_branch=(parts.get("app") or {}).get("branch", ""),
                                    site_branch=(parts.get("site") or {}).get("branch", ""), gates=gates, change=declared,
                                    priority=bool(_priority(e)), quiet=quiet, _queued=e, _lease=lease_held,
@@ -6292,6 +6294,7 @@ def abort_by_hand(cwd: Path = ISABI_ROOT) -> None:
 #     other commits of the branch, or a left-out entry is a refusal, where a plain join would replace it.
 #   - Use plain ship for release tools and checks. A retry must never enter the separate tools push path.
 SHIP_REQUEST_DIR_ENV = "ISABI_SHIP_REQUEST_DIR"   # where requests keep their receipts (default ~/.theo/isabi-ship-requests)
+ATTEMPT_DIR_ENV = "ISABI_RELEASE_ATTEMPT_DIR"    # optional local observations, separate from request receipts
 SHIP_REQUEST_RECEIPT = "receipt.json"
 SHIP_REQUEST_MAX_AGE_H = 24      # a request is carried on with its token this long (a ticket's own age at a join)
 SHIP_REQUEST_KEEP_DAYS = 3       # receipts older than this are cleared when a new request starts
@@ -6434,6 +6437,44 @@ def _ship_request_intent(*, holder: str, app_branch: str, site_branch: str, gate
          bool(solo), bool(priority), bool(windowed), bool(urgent), str(change or "").strip().lower()]).encode()).hexdigest()[:16]
 
 
+def _observed_preflight(cwd: Path, *, attempt_entry: str = "", **kwargs) -> tuple[str, str]:
+    """Optional local timing for original ship attempts and subsequent queue rechecks.
+
+    Only the preflight decides the result. The observation never writes to the
+    receipt, ticket or queue, even if interrupted between the two events.
+    """
+    directory = os.environ.get(ATTEMPT_DIR_ENV, "")
+    request = kwargs.get("_request_token", "")
+    if not directory or not (request or attempt_entry):
+        return preflight(cwd, **kwargs)
+    try:
+        from release_replay.attempts import record
+
+        root = Path(directory)
+        receipts = _store_dir(SHIP_REQUEST_DIR_ENV, "isabi-ship-requests")
+        if not root.is_absolute() or root.resolve().is_relative_to(receipts.resolve()):
+            raise ValueError("attempts need a separate absolute directory")
+        attempt = uuid.uuid4().hex
+    except Exception:  # Best effort even on hosts without the optional reader.
+        return preflight(cwd, **kwargs)
+
+    def note(outcome: str) -> None:
+        try:
+            record(root, request=request, entry=attempt_entry, attempt=attempt,
+                   stage="recheck" if attempt_entry else "preflight", outcome=outcome, at=RL._iso(RL._now()))
+        except Exception:  # A failed diagnostic write must never affect release or resume.
+            pass
+
+    note("START")
+    outcome = "INTERRUPTED"
+    try:
+        result = preflight(cwd, **kwargs)
+        outcome = result[0]
+        return result
+    finally:
+        note(outcome)
+
+
 def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder: str, summary: str, app_branch: str,
                       site_branch: str, gates: tuple[str, ...] | list[str], solo: bool, log_note: str, change: str,
                       windowed: bool, urgent: bool, priority: bool, quiet: bool,
@@ -6545,7 +6586,7 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
     if not (t_have.get("v") == STORE_V and _request_ticket(t_have, token, rc.get("preflightStartAt"))
             and all(str(t_have.get(k) or "") == str((want.get(k) or {}).get("sha") or "") for k in ("app", "site"))):
         keep(stage="PREFLIGHT", preflightStartAt=iso(), preflightEndAt=None, preflight=None)
-        state, msg = preflight(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch,
+        state, msg = _observed_preflight(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch,
                                gates=gates, full=True, quiet=quiet, log_note=log_note, change=change, priority=priority,
                                tools_lane=False, _request_token=token)
         keep(preflightEndAt=iso(), preflight=state)
@@ -11612,6 +11653,7 @@ def _lead_env(holder: str) -> dict:
     # outer lead/preflight coordinates. Detached leads and rechecks inherit
     # the operator's mode through their own launchers.
     env["ISABI_RELEASE_RESERVATION"] = "off"
+    env.pop(ATTEMPT_DIR_ENV, None)  # offline fixture attempts must not leak into this host's timeline
     env.pop("ISABI_RESERVATION_FLEET_READY", None)
     env.pop("ISABI_GATE_INDUSTRIES", None)
     env.pop("ISABI_GATE_VIEWS", None)
