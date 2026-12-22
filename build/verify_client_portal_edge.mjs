@@ -4,6 +4,8 @@
 // Zero network calls, zero Wrangler port contention, zero writes outside memory. Run: node build/verify_client_portal_edge.mjs
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
+import { DEPLOYED_SHELL_VER } from '../functions/_lib/deployed_shell.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1265,6 +1267,77 @@ check(
 
 const rSubOk = await callSubMw('alpha-co', '/');
 const subOkHtml = await rSubOk.text();
+
+// Use actual middleware responses so that wrong cache headers and a stale shell
+// version fail even if the HTML builder alone would produce the right output.
+function checkPortalShell(response, html, name, iconRoot) {
+  const tags = html.replace(/<!--[\s\S]*?-->/g, '').match(/<(?:link|script)\b[^>]*>/gi) || [];
+  const attr = (tag, key) => tag.match(new RegExp('\\s' + key + '\\s*=\\s*(["\'])(.*?)\\1', 'i'))?.[2];
+  const expected = files => files.map(file => `/app/${file}?v=${DEPLOYED_SHELL_VER}`);
+  const scripts = tags.filter(tag => /^<script\b/i.test(tag) && attr(tag, 'src'));
+  const styles = tags.filter(tag => attr(tag, 'rel') === 'stylesheet');
+  const exact = (actual, files) => JSON.stringify(actual) === JSON.stringify(expected(files));
+  check(response.status === 200 && /(?:^|,)\s*no-store\s*(?:,|$)/i.test(response.headers.get('Cache-Control') || ''),
+    name + ' forbids storing portal HTML');
+  check(exact(styles.map(tag => attr(tag, 'href')),
+    ['css/form_craft.css', 'css/client_portal.css', 'css/client_operating.css']), name + ' versioned styles in order');
+  check(scripts.every(tag => /\sdefer(?:\s|=|>)/i.test(tag) && !/\sasync(?:\s|=|>)/i.test(tag)) &&
+    exact(scripts.map(tag => attr(tag, 'src')), ['js/icons.js', 'js/i18n.js', 'js/client_diagnosis.js',
+      'js/client_margin.js', 'js/client_operating.js', 'js/client_portal.js']), name + ' versioned deferred scripts in order');
+  for (const theme of ['dark', 'light']) {
+    const file = theme === 'dark' ? 'favicon-dark.ico' : 'favicon.ico';
+    check(tags.some(tag => attr(tag, 'rel') === 'icon' && attr(tag, 'media') === `(prefers-color-scheme: ${theme})`
+      && attr(tag, 'href') === `${iconRoot}${file}?v=${DEPLOYED_SHELL_VER}`), name + ' ' + theme + ' icon');
+  }
+}
+checkPortalShell(rPicker, pickerHtml, 'Picker', '/app/');
+checkPortalShell(rAlphaShell, alphaHtml, 'Tenant', '/app/');
+checkPortalShell(rSubOk, subOkHtml, 'Subdomain', '/');
+
+// Exercise the checked-out worker's fetch listeners. A pending response keeps
+// cache contents, disk and network out of this synchronous routing probe.
+function checkPortalBypass(source) {
+  const handlers = [];
+  const location = new URL('https://example.invalid/app/sw.js');
+  const pending = () => new Promise(() => {});
+  const self = { location, addEventListener(type, fn) { if (type === 'fetch') handlers.push(fn); } };
+  runInNewContext(source, { self, URL, Request, caches: { open: pending, match: pending }, fetch: pending }, { timeout: 5000 });
+  function intercepts(route, mode) {
+    let intercepted = false;
+    const request = { method: 'GET', url: new URL(route, location).href, mode, cache: 'default' };
+    for (const listener of handlers) listener({ request, respondWith() { intercepted = true; } });
+    return intercepted;
+  }
+  check(intercepts('./', 'navigate') && intercepts('./js/icons.js?v=1', 'same-origin'),
+    'Worker handles ordinary navigations and versioned assets');
+  for (const route of ['/app/client', '/app/client/', '/app/client/tenant_alpha?lang=ar', '/client/tenant_alpha/']) {
+    check(!intercepts(route, 'navigate') && !intercepts(route + (route.includes('?') ? '&' : '?') + 'v=1', 'same-origin'),
+      'Worker bypasses portal ' + route);
+  }
+}
+
+// The translation catalog audit does not see literal helper arguments.
+function checkPortalLabels(source) {
+  const literal = /('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/.source;
+  const calls = new RegExp(String.raw`\b(?:label|deliveryText|opText|profitCashLabel|t)\s*\(\s*` +
+    [literal, literal, literal].join(String.raw`\s*,\s*`) + String.raw`\s*,?\s*\)`, 'g');
+  let count = 0;
+  const bad = [];
+  for (const match of source.matchAll(calls)) {
+    const [en, ar, fr] = match.slice(1).map(value => value.slice(1, -1).trim());
+    count++;
+    if (!en || !ar || !fr || (/[a-z]{4}/i.test(en) && !/\p{Script=Arabic}/u.test(ar))) {
+      bad.push(source.slice(0, match.index).split('\n').length);
+    }
+  }
+  check(count >= 200 && bad.length === 0, 'Inline portal translations have English, Arabic and French',
+    `${count} literal calls, invalid lines: ${bad.slice(0, 8).join(', ')}`);
+}
+if (!APP_SRC) throw new Error('Portal verification requires the paired ISABI app source (ISABI_APP_SRC)');
+checkPortalBypass(fs.readFileSync(path.join(APP_SRC, 'sw.js'), 'utf8'));
+checkPortalLabels(fs.readFileSync(path.join(APP_SRC, 'js', 'client_portal.js'), 'utf8'));
+
+
 const rSubManifest = await callSubMw('alpha-co', '/manifest.json');
 const subManifestJson = await rSubManifest.json();
 const rSubRedir = await callSubMw('alpha-co', '/app/client/alpha-co');
