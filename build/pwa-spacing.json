@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "app": "isabi",
+  "themes": {
+    "light": {
+      "localStorage": {
+        "isabi.theme.v2": "light"
+      }
+    },
+    "dark": {
+      "localStorage": {
+        "isabi.theme.v2": "dark"
+      }
+    }
+  },
+  "screens": [
+    {
+      "id": "home",
+      "kind": "long",
+      "header": ".d-hdr-in",
+      "controls": ".d-lang .lang-pill,#theme-toggle-btn,#hdr-signin-btn",
+      "steps": [],
+      "blocking": [],
+      "last": ".d-foot-bottom > *"
+    },
+    {
+      "id": "questions",
+      "kind": "short",
+      "header": ".d-hdr-in",
+      "controls": "#ai-inline-input,#ai-inline-form button[type=submit]",
+      "steps": [
+        {
+          "click": "#ai-inline-reset"
+        },
+        {
+          "eval": "document.getElementById('ai-inline-form').scrollIntoView({block:'center',behavior:'instant'})"
+        }
+      ],
+      "blocking": [
+        "#ai-inline-form",
+        "#site-toast"
+      ],
+      "scroller": "#ai-inline-thread",
+      "last": "#ai-inline-thread > *"
+    },
+    {
+      "id": "tour",
+      "kind": "fixed",
+      "header": null,
+      "controls": "#close-tour-modal",
+      "steps": [
+        {
+          "wait": "#close-tour-modal"
+        }
+      ],
+      "blocking": [
+        "#tour-modal-backdrop"
+      ],
+      "start": "./#tour",
+      "noHeader": "The video and close button are in a centred dialog."
+    }
+  ]
+}

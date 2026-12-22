@@ -333,7 +333,7 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-height: 40px;
+  min-height: 44px;
   padding: 0 11px;
   border-radius: 8px;
   border: 1px solid transparent;
@@ -372,8 +372,8 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
   flex: none;
 }
 .d-lang .lang-pill {
-  min-height: 42px;
-  min-width: 42px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0 10px;
   display: inline-flex;
   align-items: center;
@@ -420,7 +420,7 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
   overflow-x: auto;
   scrollbar-width: none;
   border-top: 1px solid var(--d-line);
-  padding: 0 12px;
+  padding: 0 max(12px, env(safe-area-inset-right, 0px)) 0 max(12px, env(safe-area-inset-left, 0px));
   gap: 2px;
   align-items: center;
 }
@@ -974,7 +974,7 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
 }
 
 /* ---------- Footer ---------- */
-.d-foot { padding: 22px 0 26px; font-size: 14px; line-height: 1.5; color: var(--d-muted); background: var(--d-bg); }
+.d-foot { padding: 24px 0 calc(16px + env(safe-area-inset-bottom, 0px)); font-size: 14px; line-height: 1.5; color: var(--d-muted); background: var(--d-bg); }
 .d-foot a:hover span, .d-foot-links a:hover { text-decoration: underline; }
 .d-foot-top {
   display: flex;
@@ -1032,7 +1032,7 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
 
 /* Drawer and toast keep their structure; align the shape language */
 .ai-drawer { font-size: 15px; }
-.toast { border-radius: 10px; }
+.toast { right: max(16px, env(safe-area-inset-right, 0px)); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); border-radius: 10px; }
 
 /* ---------- Short desktop screens (for example 1366 x 768): tighten so each page fits ---------- */
 @media (min-width: 1081px) and (max-height: 840px) {
@@ -1216,13 +1216,13 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
 }
 @media (max-width: 720px) {
   :root, :root[data-theme="light"], :root[data-theme="dark"] { --hdr-h: 56px; }
-  .d-wrap, .d-hdr-in { padding-left: 16px; padding-right: 16px; }
+  .d-wrap, .d-hdr-in { padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
   .d-hdr-in { gap: 6px; }
   .d-brand { gap: 6px; }
   .d-brand .brand-badge { width: 28px; height: 28px; }
   .d-brand .brand-wordmark { height: 24px; }
   .d-hdr-acts { gap: 6px; }
-  .d-lang .lang-pill { min-width: 36px; padding: 0 7px; font-size: 13px; }
+  .d-lang .lang-pill { padding: 0 4px; font-size: 13px; }
   .d-signin span { display: none; }
   .d-signin { width: 44px; justify-content: center; border: 1px solid var(--d-line2); border-radius: 10px; background: var(--d-card); padding: 0; }
   .d-page { padding: 44px 0; }
@@ -1277,7 +1277,6 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
 .d-tour-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .d-tour-modal button:focus-visible, .d-tour-modal a:focus-visible, .d-tour-modal video:focus-visible { outline: 2px solid var(--d-brass); outline-offset: 2px; }
 @media (max-width: 640px) {
-  .d-tour-backdrop { padding: 10px; }
   .d-tour-hdr { padding: 12px 14px; }
   .d-tour-stage { padding: 10px 12px; }
   .d-tour-ftr { padding: 10px 12px 14px; }
@@ -1290,6 +1289,26 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
 @media print {
   .d-header, .d-foot-more, .d-strip, .d-tour-backdrop, .pwa-status-bar-surface { display: none !important; }
   .d-page { min-height: 0; break-inside: avoid; }
+}
+/* Let the backdrop fill the cutout. Keep the dialog and its actions inside. */
+.drawer-backdrop {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+.d-tour-backdrop {
+  padding: max(12px, var(--ios-pwa-top-clear, env(safe-area-inset-top, 0px)))
+    max(12px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px))
+    max(12px, env(safe-area-inset-left, 0px));
+}
+.d-tour-modal { max-height: 100%; }
+.d-tour-modal > * { flex-shrink: 0; }
+.d-tour-modal .d-btn, #close-ai-drawer, .ai-drawer-ftr > *, #ind-tabs .ind-tab { min-height: 44px; }
+.ai-drawer-body, #ai-inline-thread { padding-bottom: 16px; }
+#ai-inline-form > * { min-width: 44px; min-height: 44px; }
+.ai-drawer-ftr { padding-block: 8px calc(4px + env(safe-area-inset-bottom, 0px)); }
+@media (orientation: landscape) and (max-height: 499px) {
+  .d-hdr-in { height: 56px; }
+  .d-tour-hdr { position: sticky; top: 0; z-index: 1; }
 }
 .pwa-status-bar-surface { display: none; }
 @supports (-webkit-touch-callout: none) and (background-clip: text) {
@@ -1311,17 +1330,18 @@ html[dir="rtl"] .d-flip { transform: scaleX(-1); }
 }
 @supports (-webkit-touch-callout: none) {
   html.ios-standalone {
-    --ios-pwa-top-clear: calc(max(env(safe-area-inset-top, 0px), 52px) + 28px);
+    --pwa-inset-top: env(safe-area-inset-top, 0px);
+    --ios-pwa-top-clear: calc(env(safe-area-inset-top, 52px) + clamp(4px, var(--pwa-inset-top) * 0.32, 18px));
     scroll-padding-top: calc(var(--ios-pwa-top-clear) + 74px);
   }
   @media (min-width: 744px) {
     html.ios-standalone {
-      --ios-pwa-top-clear: calc(max(env(safe-area-inset-top, 0px), 24px) + 20px);
+      --ios-pwa-top-clear: calc(env(safe-area-inset-top, 24px) + 8px);
     }
   }
   @media (orientation: landscape) and (max-height: 499px) {
     html.ios-standalone {
-      --ios-pwa-top-clear: calc(env(safe-area-inset-top, 0px) + 8px);
+      --ios-pwa-top-clear: calc(env(safe-area-inset-top, 0px) + 4px);
     }
   }
   html.ios-standalone .d-header,
