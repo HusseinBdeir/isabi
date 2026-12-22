@@ -1319,19 +1319,35 @@ function checkPortalBypass(source) {
 // The translation catalog audit does not see literal helper arguments.
 function checkPortalLabels(source) {
   const literal = /('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/.source;
-  const calls = new RegExp(String.raw`\b(?:label|deliveryText|opText|profitCashLabel|t)\s*\(\s*` +
-    [literal, literal, literal].join(String.raw`\s*,\s*`) + String.raw`\s*,?\s*\)`, 'g');
-  let count = 0;
+  const triple = [literal, literal, literal].join(String.raw`\s*,\s*`);
+  const calls = new RegExp(String.raw`\b(?:label|deliveryText|opText|profitCashLabel|pick|t)\s*\(\s*` +
+    triple + String.raw`\s*,?\s*\)`, 'g');
   const bad = [];
-  for (const match of source.matchAll(calls)) {
-    const [en, ar, fr] = match.slice(1).map(value => value.slice(1, -1).trim());
-    count++;
+  function validate(match, index) {
+    const [en, ar, fr] = match.slice(-3).map(value => value.slice(1, -1).trim());
     if (!en || !ar || !fr || (/[a-z]{4}/i.test(en) && !/\p{Script=Arabic}/u.test(ar))) {
-      bad.push(source.slice(0, match.index).split('\n').length);
+      bad.push(source.slice(0, index).split('\n').length);
     }
   }
-  check(count >= 200 && bad.length === 0, 'Inline portal translations have English, Arabic and French',
-    `${count} literal calls, invalid lines: ${bad.slice(0, 8).join(', ')}`);
+  const helpers = [...source.matchAll(calls)];
+  for (const match of helpers) validate(match, match.index);
+
+  // These tables feed their translations to the helpers indirectly. Require
+  // all rows to parse, including rows with a missing argument or empty slot.
+  function table(pattern, keyed, minimum) {
+    const block = pattern.exec(source);
+    if (!block) return false;
+    const row = new RegExp(String.raw`\[\s*` + (keyed ? literal + String.raw`\s*,\s*` : '') +
+      triple + String.raw`\s*,?\s*\]`, 'g');
+    const rows = [...block[1].matchAll(row)];
+    for (const match of rows) validate(match, block.index + block[0].indexOf(block[1]) + match.index);
+    return rows.length >= minimum && rows.length === (block[1].match(/\[/g) || []).length;
+  }
+  const units = table(/const units\s*=\s*\{([\s\S]*?)\};/, false, 3);
+  const cash = table(/const PROFIT_CASH_FIELDS\s*=\s*\[([\s\S]*?)\];/, true, 8);
+  check(helpers.length >= 200 && units && cash && bad.length === 0,
+    'Inline portal translations have English, Arabic and French',
+    `${helpers.length} literal calls, unit table: ${units}, cash table: ${cash}, invalid lines: ${bad.slice(0, 8).join(', ')}`);
 }
 if (!APP_SRC) throw new Error('Portal verification requires the paired ISABI app source (ISABI_APP_SRC)');
 checkPortalBypass(fs.readFileSync(path.join(APP_SRC, 'sw.js'), 'utf8'));

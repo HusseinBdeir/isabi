@@ -23,6 +23,11 @@ FAULTS = [
     ("sw.js", BYPASS, "", "Worker bypasses portal"),
     (LABELS, "'صافي تكلفة التوصيل'", "''", "Inline portal translations"),
     (LABELS, "'صافي تكلفة التوصيل'", "'Net delivery cost'", "Inline portal translations"),
+    (LABELS, "'Copied', 'منسوخ'", "'Copied', ''", "Inline portal translations"),
+    (LABELS, "'Floor', 'طابق'", "'Floor', ''", "Inline portal translations"),
+    (LABELS, "'مقبوضات المبيعات المباشرة والبطاقات'", "''", "Inline portal translations"),
+    (HTML, 'defer src="${assetBase}js/icons.js', 'src="${assetBase}js/icons.js', "versioned deferred scripts"),
+    (HTML, 'favicon.ico?v=${ver}" sizes=', 'other.ico?v=${ver}" sizes=', "light icon"),
 ]
 
 
@@ -66,6 +71,10 @@ def main():
             path.write_bytes(original)
         path = site / HTML
         original = path.read_bytes()
+        first = b"css/form_craft.css"
+        second = b"css/client_operating.css"
+        path.write_bytes(original.replace(first, b"placeholder.css").replace(second, first).replace(b"placeholder.css", second))
+        run(site, app, "versioned styles")
         a, b = b"js/client_diagnosis.js", b"js/client_portal.js"
         if original.count(a) != 1 or original.count(b) != 1:
             raise ValueError("Expected one script tag per portal module")
