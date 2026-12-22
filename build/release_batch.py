@@ -10602,6 +10602,13 @@ def _compute_batch_scope(cwd: Path, app: Path, batch: dict, *, force_full: bool 
         entry_gates=all_entry_gates,
         known_release_gates=known_rel,
     )
+    # The final diff can be narrower than an entry's preflight (including an
+    # explicit full request). Keep the full route even on a new base or in a
+    # mixed batch. Eligibility to reuse passes is still checked by content.
+    if any(isinstance(e.get("ticket"), dict) and e["ticket"].get("level") == "full"
+           for e in batch.get("entries") or ()):
+        return {**res, "tier": "full", "forcedFull": True, "gates": [], "scopeHash": "",
+                "reason": "full entry ticket" if res.get("tier") == "scoped" else res.get("reason") or "full entry ticket"}
     if res.get("tier") == "scoped":
         for repo_k, rel_k, _interp_k in res.get("gates") or ():
             target = cwd if repo_k == "isabi" else app

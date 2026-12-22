@@ -730,6 +730,28 @@ def _check_request_authorized():
                       and r.get("runner") == RB.RUNNER_HASH for r in log),
               "request timing: asked, preflight start and end, join planned and joined, in order (UTC); the place in line "
               "is the join's, not the request's")
+        # A scoped file match must not replace an entry's full verification contract at take.
+        scoped = {"tier": "scoped", "scopeHash": "css", "gates": [], "footprint": {"kind": "cosmetic"}}
+        with patch.object(RB.RS, "fast_track_enabled", return_value=True), \
+                patch.dict(os.environ, {RB.FULL_GATES_ENV: ""}), \
+                patch.object(RB, "_sync_gate_sets_for_lead", return_value=(set(), set())), \
+                patch.object(RB, "classify_release_scope", return_value=scoped):
+            current = RB._pub(row)
+            stale = dict(current, ticket=dict(current["ticket"], main={"app": "c" * 40, "site": "d" * 40}))
+            narrow = dict(current, id="css", ticket={"level": "scoped", "scopeHash": "css"})
+            for case, entries in (("exact", [current]), ("stale", [stale]), ("mixed", [narrow, current])):
+                batch = {"entries": entries, "base": current["ticket"]["main"], "shell": "19.6.101"}
+                choice = RB._compute_batch_scope(q.site, q.app, batch)
+                with patch.object(RB, "_sync_takes_scoped_fast_track", return_value=True):
+                    units = RB._lead_units(q.site, q.app, batch, scope=choice)
+                keys = {u["key"] for u in units}
+                sync = next(u for u in units if u["key"] == "sync")
+                check(choice.get("tier") == "full" and choice.get("forcedFull")
+                      and {"main:desktop", "main:mobile", "main:boot"} <= keys
+                      and "--scoped-fast-track" not in sync["argv"] and "tier_plan" not in sync,
+                      f"full ticket stays full in the {case} batch and its lead commands")
+            check(RB._compute_batch_scope(q.site, q.app, {"entries": [narrow]}) == scoped,
+                  "scoped-only batch keeps its eligible route")
         # The same request again, and a new one for the same commits: nothing is checked or joined a second time.
         before = deepcopy(q.rows)
         again, fresh = q.req(request=token), q.req()
