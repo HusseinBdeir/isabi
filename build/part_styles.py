@@ -3473,15 +3473,6 @@ table.m-grid tr.total td {
   }
 }
 @media (max-width: 720px) {
-  html.ios-standalone .site-header {
-    padding-top: max(env(safe-area-inset-top, 0px), 48px);
-  }
-  html.ios-standalone .ai-drawer-hdr {
-    padding-top: calc(12px + max(env(safe-area-inset-top, 0px), 48px));
-  }
-  html.ios-standalone .mobile-dock {
-    padding-bottom: calc(8px + max(env(safe-area-inset-bottom, 0px), 20px));
-  }
   .wrap {
     padding-left: max(14px, env(safe-area-inset-left, 14px));
     padding-right: max(14px, env(safe-area-inset-right, 14px));

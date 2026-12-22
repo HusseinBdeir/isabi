@@ -1349,7 +1349,10 @@ document.addEventListener('DOMContentLoaded', async function() {
         d_td = run_side_probe('_diag_tourdeep.html', tour_deep_script, 'tdeep-json', '#tour', win_w=1366, win_h=768, budget=3000)
         assert 'error' not in d_td and d_td['openedOnLoad'] and d_td['stillOnPage'] and d_td['closedOnClose'] and d_td['hashAfter'] == '' and d_td['lenEnd'] == d_td['lenStart'], f"Shared link #tour probe failed: {d_td}"
         assert d_td['surfCount'] == 1 and d_td['surfDisp'] == 'none', f"Non-iOS status-bar surface isolation failed: {d_td}"
-        assert '--ios-pwa-top-clear' in base_html and 'isabi-systems-pwa-v6.42' in open(os.path.join(repo_root, 'sw.js'), 'r', encoding='utf-8').read(), "Missing v6.42 or --ios-pwa-top-clear parity"
+        with open(os.path.join(repo_root, 'sw.js'), encoding='utf-8') as sw_file:
+            cache = re.search(r"const CACHE_NAME\s*=\s*'isabi-systems-pwa-v([0-9.]+)'", sw_file.read())
+        assert cache and f'manifest.json?v={cache.group(1)}"' in base_html, "Legacy manifest and cache versions differ"
+        assert '--ios-pwa-top-clear' in base_html and 'apple-mobile-web-app-status-bar-style" content="default"' in base_html, "Missing adaptive status bar"
         print('[DEEP-LINK] Shared link #tour opens walkthrough modal & closes without leaving page')
 
         d_desk = probe_viewport(1366, 768, 'DESK')
