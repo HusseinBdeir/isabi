@@ -246,6 +246,55 @@
       "costSecs": 2.55,
       "supportsFilter": false
     },
+    "isabi/build/verify_ask_access.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_investigation.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_ask_investigation.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_ask_report_bridge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_ask_budget.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_ask_provider.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_ask_connection.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2,
+      "supportsFilter": false
+    },
     "isabi/build/verify_seat_ai_mask_edge.mjs": {
       "covers": "all",
       "views": "all",

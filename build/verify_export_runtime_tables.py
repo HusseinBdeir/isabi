@@ -22,6 +22,11 @@ import export_d1_seed as eds  # noqa: E402
 import release_data_only as rdo  # noqa: E402
 
 RUNTIME = sorted(eds.EDGE_RUNTIME_TABLES)
+ASK_TABLES = {
+    "ask_budget_requests": ("request_key",),
+    "ask_budget_ledger": ("attempt_id",),
+    "ask_budget_daily": ("day_key", "provider"),
+}
 STMT_RE = re.compile(r"^\s*(INSERT OR REPLACE INTO|INSERT INTO|DELETE FROM)\s+\"?([A-Za-z0-9_]+)\"?", re.I)
 
 passed = 0
@@ -91,6 +96,13 @@ try:
     ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey, totp, statutory seal & client portal tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit", "statutory_filing_seals", *client_tables} <= set(rdo.EDGE_OWNED))
     dbp = tmp / "local.db"
     conn = sqlite3.connect(str(dbp))
+    for table, columns in ASK_TABLES.items():
+        ok(f"{table} is protected in both release paths",
+           table in schema_cols and table in RUNTIME and table in rdo.EDGE_OWNED)
+        fields = ", ".join(f"{col} TEXT" for col in columns)
+        conn.execute(f"CREATE TABLE {table} ({fields}, PRIMARY KEY ({', '.join(columns)}))")
+        conn.execute(f"INSERT INTO {table} VALUES ({', '.join('?' for _ in columns)})",
+                     tuple(f"local-{col}" for col in columns))
     conn.execute("CREATE TABLE customers (id TEXT PRIMARY KEY, name TEXT)")
     conn.execute("CREATE TABLE override_requests (id TEXT PRIMARY KEY, status TEXT, caller_user_id TEXT)")
     conn.execute("CREATE TABLE saved_views (id TEXT PRIMARY KEY, user_id TEXT, table_key TEXT)")
@@ -169,6 +181,8 @@ try:
 
     man = tmp / "manifest.json"
     prev = dict(meta["row_hashes"])
+    for table, columns in ASK_TABLES.items():
+        prev[eds.encode_row_key(table, tuple(f"live-{col}" for col in columns))] = "0" * 64
     for t, pk in (("override_audit", "ova-live-1"), ("override_requests", "ovr-live-1"), ("saved_views", "sv-live-1"), ("geo_audit_log", "ga-live-1"), ("geo_gate_suggestions", "gs-live-1"), ("push_subscriptions", "ps-live-1"), ("user_passkeys", "pk-live-1"), ("passkey_challenges", "pkc-live-1"), ("user_totp", "u1"), ("kiosk_totp_audit", "kta-live-1"), ("statutory_filing_seals", "wtc:2026-10-01:2026-10-31"), ("client_tenants", "tenant_alpha"), ("client_users", "cu-live-1"), ("client_sessions", "cs-live-1"), ("client_invoices", "inv-live-1"), ("client_payments", "pay-live-1"), ("client_payment_events", "ev-live-1"), ("client_retainer_schedules", "ret-live-1"), ("billing_bridge_tickets", "bbt-hash-1"), ("client_user_passkeys", "cpk-live-1"), ("client_auth_challenges", "cach-live-1"), ("customers", "c-vanished")):
         prev[eds.encode_row_key(t, (pk,))] = "0" * 64
     prev[eds.encode_row_key("kiosk_totp", ("launa", "pos", "sup1"))] = "0" * 64
