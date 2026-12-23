@@ -1283,7 +1283,8 @@ function checkPortalShell(response, html, name, iconRoot) {
     ['css/form_craft.css', 'css/client_portal.css', 'css/client_operating.css']), name + ' versioned styles in order');
   check(scripts.every(tag => /\sdefer(?:\s|=|>)/i.test(tag) && !/\sasync(?:\s|=|>)/i.test(tag)) &&
     exact(scripts.map(tag => attr(tag, 'src')), ['js/icons.js', 'js/i18n.js', 'js/client_diagnosis.js',
-      'js/client_margin.js', 'js/client_operating.js', 'js/client_portal.js']), name + ' versioned deferred scripts in order');
+      'js/client_margin.js', 'js/client_operating.js', 'js/client_comparison.js', 'js/client_home.js',
+      'js/client_branches.js', 'js/client_delivery.js', 'js/client_portal.js']), name + ' versioned deferred scripts in order');
   for (const theme of ['dark', 'light']) {
     const file = theme === 'dark' ? 'favicon-dark.ico' : 'favicon.ico';
     check(tags.some(tag => attr(tag, 'rel') === 'icon' && attr(tag, 'media') === `(prefers-color-scheme: ${theme})`

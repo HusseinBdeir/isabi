@@ -315,6 +315,10 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
   <script defer src="${assetBase}js/client_diagnosis.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_margin.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_operating.js?v=${ver}"></script>
+  <script defer src="${assetBase}js/client_comparison.js?v=${ver}"></script>
+  <script defer src="${assetBase}js/client_home.js?v=${ver}"></script>
+  <script defer src="${assetBase}js/client_branches.js?v=${ver}"></script>
+  <script defer src="${assetBase}js/client_delivery.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_portal.js?v=${ver}"></script>
 </head>
 <body class="cp-body">
