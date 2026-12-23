@@ -197,6 +197,10 @@ if Path(__file__).with_name("release_reservation.py").is_file():
     import release_reservation as RR
 else:
     RR = None
+try:
+    import release_overlap as RO   # diagnostics only, called through _overlap_note
+except Exception:  # noqa: BLE001 - missing or broken, a release runs without it
+    RO = None
 
 classify_release_scope = RS.classify_release_scope
 
@@ -8318,6 +8322,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         slot; the caller takes the slot and resumes it. It returns (state, message) at its end, or at once on a CLASH
         or a static check that failed: those never wait for the slot (see "quick part first" below). With
         `slot_held` (started again inside the slot) it never pauses."""
+        nonlocal pf_run
         _preflight_cleanup(cwd, app, root, keep_claim=True)
         # The ticket these commits had is void from here: a preflight that now fails, or clashes with a main that has
         # moved, must not leave the older pass standing. (After the claim: never under a preflight that is running.)
@@ -8367,6 +8372,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 shell = ver
             kept_floor = []
             _ensure_min_sync_shell_window(wt_site, wt_app, shell or base_ver, notes, kept_out=kept_floor)
+        if slot_held:   # begun again on a newer main: the very one it merged onto
+            pf_run = _overlap_note(lambda: RO.preflight_started(main, pf_run)) or pf_run
         batch = {"lockId": f"preflight-{slug}", "holder": holder, "shell": shell, "entries": [entry], "base": main}
         scope = _compute_batch_scope(wt_site, wt_app, batch, force_full=full)
         is_scoped = (not full) and scope.get("tier") == "scoped" and _sync_takes_scoped_fast_track(wt_site)
@@ -8750,7 +8757,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 return done.value
 
     def attempt():
-        nonlocal ver, steps, merged_on
+        nonlocal ver, steps, merged_on, pf_run
         try:
             merged_on = next(steps)
         except StopIteration as done:   # CLASH, a static check failed, or nothing left that needs the slot
@@ -8778,6 +8785,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                             raise
                         say(f"[preflight] note: the shell number is kept as v{ver} ({str(exc).splitlines()[0]})")
                     steps = run(slot_held=True)
+                else:
+                    pf_run = _overlap_note(lambda: RO.preflight_started(now_main, pf_run)) or pf_run
                 for rebuild in range(3):
                     try:
                         state, msg = finish(steps)
@@ -8795,6 +8804,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
 
     steps = run()
     merged_on = None
+    pf_run = ""   # this preflight in release_overlap.py's log, once it holds the host slot
+    pf_state = "ERROR"
     try:
         if reservation:
             ids = [e["id"] for e in ([_queued] if _queued else line_now)
@@ -8820,12 +8831,16 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             reservation.received(parts, ids)
             steps = run()
             state, msg = attempt()
+        pf_state = state
     finally:
         if reservation:
             reservation.close()
         steps.close()
-        if not keep:
-            _preflight_cleanup(cwd, app, root)
+        try:
+            _overlap_note(lambda: RO.preflight_ended(pf_run, pf_state))
+        finally:
+            if not keep:
+                _preflight_cleanup(cwd, app, root)
     if state == "FAILED" and _lease is None:
         # A queued run voids its entry with its own ownership check in ticket_entry.
         msg += _void_entry_tickets(cwd, parts, by=holder, why=msg)
@@ -10192,6 +10207,9 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                     + f": {len(units)} check{'s' if len(units) != 1 else ''}; logs in {logs}"
                     + (f" ({len(long_ones)} of them the release's own gates or CI's tests, which take minutes: run this "
                        "command in the background)" if long_ones and not named_gates else ""))
+                heads_up = _overlap_note(lambda: RO.notice(_preflights_now(mains))) if push and not checked else ""
+                if heads_up:
+                    say(f"[tools lane] {heads_up}")
                 state, msg = _tools_lane_checks(units, logs=logs, tag=tag, env=env, wt_site=wts["site"], wt_app=wts["app"],
                                                 retries=retries, say=say, hold_until=deadline if push else None)
                 if state == "FAILED":
@@ -10266,6 +10284,7 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
             if moved:
                 say("[tools lane] a main moved while this waited: building main plus this change again")
                 continue
+            met = _preflights_now(mains)   # for the batch log; nothing below reads it
             # The branch, read again on the remote right before the push: a session that pushed a fix meanwhile (or ran
             # this command again for it) must never see main get the commits its branch replaced.
             now_tips = {k: _tools_lane_remote_tip(repos[k], parts[k]["branch"]) for k in tips}
@@ -10300,7 +10319,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 _log_batch({"at": RL._iso(RL._now()), "event": "tools_lane", "holder": holder, "pc": socket.gethostname(),
                             "pushed": dict(pushed), "branches": {k: p["branch"] for k, p in parts.items()},
                             "checks": n_checks, "secs": secs, "waitedSecs": round(waited_s, 1), "under": under,
-                            **({"replayed": sorted(replayed)} if replayed else {}), **lane_extra})
+                            **({"replayed": sorted(replayed)} if replayed else {}), **lane_extra,
+                            **({"overlap": met} if met else {})})
                 return "SHIPPED", (
                     f"{what}: release tools and checks only, pushed to main directly ("
                     + ", ".join(f"{_TOOLS_LANE_LABEL[k]} {s[:7]}" for k, s in pushed.items())
@@ -11540,6 +11560,43 @@ def _batch_log_path() -> Path:
     return Path(os.environ.get(BATCH_LOG_ENV, "").strip() or (Path.home() / ".theo" / "isabi-release-batches.log"))
 
 
+def _overlap_note(ask, default=None):
+    """What `ask` reads or records through release_overlap.py: what a release reused, and which tools pushes met a
+    running preflight. It decides nothing, so with the notes off, or whatever goes wrong inside `ask` (its arguments are
+    worked out there too), the command goes on with `default`."""
+    try:
+        return ask() if RO is not None and RO.on() else default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _preflights_now(mains: dict) -> dict | None:
+    """The preflights that run on this PC now, counted by the main they check (release_overlap.overlap)."""
+    return _overlap_note(lambda: RO.overlap(_store_dir(PREFLIGHT_DIR_ENV, "isabi-preflight") / PREFLIGHT_HOST_SLOTS_DIRNAME,
+                                            mains, pid_alive=_pid_alive, stale_ms=PREFLIGHT_HOST_SLOT_STALE_MS))
+
+
+def _sync_uncounted(cwd: Path, st: dict) -> object:
+    """Just before a sync starts: what the runs before it were counted as, for _sync_reuse. The record on disk says
+    `uncounted` until this run has been counted, so one that is cut off (the PC stops, Ctrl+C, a lost lease) leaves this
+    release's counts unknown instead of being left out of them."""
+    prev, st["passReuse"] = st.get("passReuse"), {"uncounted": True}
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        _write_local_json(cwd, LEAD_FILE, st)
+    return prev
+
+
+def _sync_reuse(batch: dict, lock: dict, prev: object, *, telemetry: Path, offered: int, passes_out: Path | None,
+                began: dt.datetime, whole: bool) -> dict:
+    """release_overlap.sync_counts for a sync that has just ended, beside the passes its one change's preflight kept."""
+    entries = batch.get("entries") or []
+    ticket = entries[0].get("ticket") if len(entries) == 1 else None
+    key = str(ticket.get("key") or "") if isinstance(ticket, dict) else ""
+    return RO.sync_counts(prev, telemetry=telemetry, offered=offered, passes_out=passes_out, now=began, whole=whole,
+                          preflight_passes=_gate_passes_path(key) if re.fullmatch(r"[0-9a-f]{40,64}", key) else None,
+                          before=str(batch.get("takenAt") or lock.get("acquiredAt") or ""))
+
+
 def _log_batch(rec: dict) -> None:
     """One line per batch that went live (who, what, how long each step took), so "why is the line slow?" is read from
     a file, not rebuilt from session logs. Best effort."""
@@ -12197,6 +12254,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             st.pop("syncGateQueuedSecs", None)
             st.pop("slotHolderQueuedSecs", None)
             secs_map.pop("sync", None)
+            if first > LEAD_STEPS.index("sync"):   # the sync that ships was run by hand: an earlier one's counts are not its
+                st.pop("passReuse", None)
         step_q_map = st.setdefault("stepQueuedSecs", {})
         for u in units:
             if LEAD_STEPS.index(u["step"]) >= first:
@@ -12680,6 +12739,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             gates_offered = 0   # kept gate passes sync_app.py was told of for this run
             unit_env = env
             if key == "sync":
+                sync_began, reuse_before = RL._now(), _sync_uncounted(cwd, st)
                 sync_tel = logs / f"{tag}-{i:02d}-sync-telemetry.json"
                 try:
                     sync_tel.unlink(missing_ok=True)
@@ -12809,6 +12869,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 if tp_file is not None:
                     tp_file.unlink(missing_ok=True)
             if sync_tel is not None:
+                # Counted here, before the telemetry and the list of this run's passes are read and removed.
+                st["passReuse"] = _overlap_note(lambda: _sync_reuse(
+                    batch, lock, reuse_before, telemetry=sync_tel, offered=gates_offered, passes_out=gate_passes_out,
+                    began=sync_began, whole=bool(unit.get("gates_reused"))),
+                    default={"uncounted": True})   # from here on this release's counts are unknown, not the other runs'
                 s_notes = _read_sync_notes(sync_tel)
                 s_kept = _read_sync_kept(sync_tel)
                 sync_extra = _read_sync_extra(sync_tel)
@@ -13068,6 +13133,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             rec[note_key] = st[note_key]
     if st.get("caughtUp"):   # commits of checks that reached a main while this batch was led, merged without a rerun
         rec["caughtUp"] = [{k: c.get(k) for k in ("repo", "to", "tip", "commits", "paths", "before", "at")} for c in st["caughtUp"]]
+    reuse_note = _overlap_note(lambda: RO.release_reuse(batch, st, {"site": cwd, "app": app}))
+    if reuse_note:   # a count of 0 is written as 0 here; `keptGates` above is left out when it is 0
+        rec["passReuse"] = reuse_note
     _log_batch(rec)
     if lead_tier_plan is not None:
         RT.append_shadow_record(

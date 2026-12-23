@@ -25,6 +25,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -2940,6 +2941,316 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               and "lane = None if args.no_tools_lane else _tools_lane(cwd, holder=args.holder" in src_rb
               and src_rb.count("_add_tools_lane_arg(") == 3,
               "18 the commands ask for the lane by themselves: ship, preflight and join, each with --no-tools-lane")
+
+        # ------------------------------------------------------------------ 19. the overlap notes decide nothing
+        # release_overlap.py writes down what a release reused and which tools pushes met a running preflight (owner
+        # 2026-12-23). Each command here runs with the notes on, off, failing in every call, and missing: it must do the
+        # same thing in the same order, and only the notice, `overlap` and `passReuse` may differ.
+        RO = RB.RO
+        notes = batch_log.with_name("isabi-release-overlap.jsonl")
+        check(RO is not None and RO.log_path() == notes, f"19 the notes' own log stays beside the batch log a test names [{RO and RO.log_path()}]")
+        slots19 = pf_store / RB.PREFLIGHT_HOST_SLOTS_DIRNAME
+        slots19.mkdir(parents=True, exist_ok=True)
+        slot19 = slots19 / f"{os.getpid()}-19.json"
+
+        class _Broken:
+            """Notes that are on and fail whatever is asked of them."""
+            def __getattr__(self, name: str):
+                if name == "on":
+                    return lambda: True
+                raise RuntimeError(f"broken notes: {name}")
+
+        MODES = {"on": RO, "off": RO, "failing": _Broken(), "missing": None}
+        slept: list[float] = []
+        sleep19 = RB._sleep
+
+        def counted_sleep(secs: float) -> None:
+            slept.append(secs)
+            sleep19(secs)
+
+        def noted(mode: str, fn):
+            """fn() with the notes in `mode`: its answer, how often it slept, and every file it left in the stores."""
+            RB.RO, RB._sleep = MODES[mode], counted_sleep
+            if mode == "off":
+                os.environ[RO.ENV_OFF] = "off"
+            del slept[:]
+            try:
+                return fn(), len(slept)
+            finally:
+                RB.RO, RB._sleep = RO, sleep19
+                os.environ.pop(RO.ENV_OFF, None)
+
+        def plain(value: str, *names: str) -> str:
+            for n in names:
+                value = value.replace(n, "~")
+            return re.sub(r"\b[0-9a-f]{7,64}\b", "~", value)
+
+        # the tools lane, while a preflight holds the host slot on this same main
+        lanes19: dict[str, tuple] = {}
+        for mode in MODES:
+            app19, site19 = mains()
+            run19 = RO.preflight_started({"app": app19, "site": site19})
+            put(slot19, json.dumps({"token": "t19", "pid": os.getpid(), "state": "running", "committed": True}))
+            br = f"wt/t19-{mode}"
+            tip19 = V.feature(S, br, {f"build/tool19_{mode}.py": "x = 19\n"})
+            slot_was, line_was = slot19.read_bytes(), line_ids()
+            (state, msg, out, ks), naps = noted(mode, lambda: lane_ship(site_branch=br, gates=[GATE_Y], wait_s=0))
+            rec = log_recs()[-1]
+            lanes19[mode] = (state, plain(msg, br), ks, naps, mains() == (app19, tip19), line_ids() == line_was, lock_free(),
+                             slot19.read_bytes() == slot_was, sandboxes(), sorted(set(rec) - {"overlap"}),
+                             plain("\n".join(ln for ln in out.splitlines() if "note: a preflight" not in ln), br))
+            if mode == "on":
+                check(rec.get("overlap") == {"state": "read", "same": 1, "other": 0, "unclear": 0}
+                      and out.count("a preflight is running on this same main") == 1 and "Nothing waits for it" in out
+                      and out.index("a preflight is running") < out.rindex("pushed to main"),
+                      f"19 a tools push while a preflight checks this main: said once, before the push, and on its row [{rec.get('overlap')}]")
+            else:
+                check("overlap" not in rec and "a preflight is running" not in out, f"19 notes {mode}: no notice and nothing on the row")
+            RO.preflight_ended(run19, "PASSED")
+        check(lanes19["on"][:9] == ("SHIPPED", lanes19["on"][1], ["static:syntax:site", f"gates:{GATE_Y}"], 0, True, True, True, True, []),
+              f"19 it is pushed at once: no sleep, no place in line, no lock, and the slot as it was {lanes19['on'][:9]}")
+        for mode in ("off", "failing", "missing"):
+            check(lanes19[mode] == lanes19["on"], f"19 the tools lane does the same with the notes {mode} "
+                  f"[{[a for a, b in zip(lanes19[mode], lanes19['on']) if a != b]}]")
+        # join never waits for a preflight either
+        V.feature(S, "wt/t19-join", {"build/tool19_join.py": "x = 1\n"})
+        run19 = RO.preflight_started(dict(zip(("app", "site"), mains())))
+        joined19, naps = noted("on", lambda: said(RB._tools_lane, S, holder="session 1", site_branch="wt/t19-join", push=True, wait_s=0))
+        check(joined19[0][0] == "SHIPPED" and naps == 0, f"19 join's own way into the lane (no --wait) does not wait for it [{joined19[0]}]")
+        RO.preflight_ended(run19, "PASSED")
+        slot19.unlink()
+
+        # a release: the sync that kept nothing says 0, not nothing
+        real19 = RB._lead_exec
+
+        def sync19(kept: int | None, ran: list[str]):
+            def run(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+                rc = real19(unit, log, env, cwd)
+                if unit["key"] == "sync":
+                    if kept is not None:
+                        put(pathlib.Path(env[RB.SYNC_TELEMETRY_ENV]), json.dumps({"syncTiers": {}, **({"keptGates": kept} if kept else {})}))
+                    if ran and env.get(RB.GATE_PASSES_OUT_ENV):
+                        put(pathlib.Path(env[RB.GATE_PASSES_OUT_ENV]), json.dumps({"v": 1, "clean": True, "gates": {
+                            k: {"at": RL._iso(RL._now()), "secs": 1.0} for k in ran}}))
+                return rc
+            return run
+
+        leads19: dict[str, tuple] = {}
+        for mode in MODES:
+            e19 = join(f"c19{mode}")
+            RB._lead_exec = sync19(0, ["isabi/build/verify_y.py", "isabi-app/build/verify_a.mjs"])
+            try:
+                (state, msg, out, ks), naps = noted(mode, lambda: lead(holder="driver"))
+            finally:
+                RB._lead_exec = real19
+            rec = log_recs()[-1]
+            leads19[mode] = (state, ks, naps, V.entry(S, e19["id"]).get("state"), lock_free(), sorted(set(rec) - {"passReuse"}),
+                             re.sub(r"\d+(\.\d+)*", "#", plain(msg, f"c19{mode}")))
+            pr = rec.get("passReuse")
+            if mode == "on":
+                check(isinstance(pr, dict) and "keptGates" not in rec and pr["kept"] == 0 and pr["offered"] == 0 and pr["sync"] == "ran"
+                      and pr["syncRuns"] == 1 and pr["steps"]["main"] == {"kept": 0, "ran": 3},
+                      f"19 a release that reused nothing says so in numbers, where the row used to leave the count out [{pr}]")
+                check(pr["repeated"] is None and pr["repeatedFresh"] is None and pr["reason"] in RO.REASONS,
+                      f"19 with no preflight of its own on record, what ran again is unknown and not 0 [{pr}]")
+                check(not any(w in json.dumps(pr) for w in ("session 1", "driver", "wt/", "c19on", str(tmp))),
+                      "19 no holder, branch, title or path of this PC on it")
+            else:
+                check("passReuse" not in rec, f"19 notes {mode}: nothing added to the release's row")
+        check(leads19["on"][0] == "SHIPPED" and leads19["on"][1] == FULL, f"19 the release itself went as ever {leads19['on'][:5]}")
+        for mode in ("off", "failing", "missing"):
+            check(leads19[mode] == leads19["on"], f"19 lead does the same with the notes {mode} "
+                  f"[{[(a, b) for a, b in zip(leads19[mode], leads19['on']) if a != b]}]")
+        join("c19unread")
+        RB._lead_exec = sync19(None, [])
+        try:
+            state, msg, out, ks = lead(holder="driver")
+        finally:
+            RB._lead_exec = real19
+        pr = log_recs()[-1].get("passReuse") or {}
+        check(state == "SHIPPED" and "kept" in pr and pr["kept"] is None and pr["ran"] is None and pr["sync"] == "ran",
+              f"19 a sync that left no telemetry: unknown, never a zero [{pr}]")
+
+        # two runs of the sync under one lock; one the notes could not count; one that was then run by hand
+        two19: dict[str, dict] = {}
+        for how in ("again", "uncounted", "by hand"):
+            if how == "by hand":   # the site alone: a sync run by hand leaves nothing to commit, so lead's record stays
+                V.feature(S, "wt/c19-byhand", {"functions/c19hand.js": "// site only\n"})
+                tick()
+                quiet(RB.join, S, holder="session 1", summary="c19 by hand", site_branch="wt/c19-byhand")
+            else:
+                join(f"c19-{how}")
+            RB._lead_exec = sync19(0, ["isabi/build/verify_y.py"])
+            fail["sync"] = 1
+            RB.RO = MODES["failing"] if how == "uncounted" else RO
+            try:
+                st1 = lead(holder="driver", retries=0)[0]
+                RB.RO = RO
+                state = lead(**({"from_step": "deploy"} if how == "by hand" else {}))[0]
+            finally:
+                RB._lead_exec, RB.RO = real19, RO
+                fail.clear()
+            two19[how] = {"st": (st1, state), **(log_recs()[-1].get("passReuse") or {})}
+        nums = ("syncRuns", "offered", "kept", "ran", "repeated", "repeatedFresh")
+        check(two19["again"]["st"] == ("FAILED", "SHIPPED") and [two19["again"].get(k) for k in nums[:3]] == [2, None, None]
+              and two19["again"]["sync"] == "ran", f"19 a sync that ran twice under one lock is counted as two runs, and what "
+              f"the second one kept is not called reused [{two19['again']}]")
+        check(two19["uncounted"]["st"] == ("FAILED", "SHIPPED") and two19["uncounted"]["sync"] == "unknown"
+              and [two19["uncounted"].get(k) for k in nums] == [None] * 6,
+              f"19 one of two runs was not counted: what ran is unknown, not the other run's number [{two19['uncounted']}]")
+        check(two19["by hand"]["st"] == ("FAILED", "SHIPPED") and two19["by hand"]["sync"] == "unknown"
+              and [two19["by hand"].get(k) for k in nums] == [None] * 6,
+              f"19 the sync that shipped was run by hand: the failed one before it is not reported in its place [{two19['by hand']}]")
+
+        # 19.15.1 again, small: a full preflight passes three gates, then (second round) a tools push edits one of them
+        G19 = ["isabi/build/verify_y.py", "isabi-app/build/verify_a.mjs", "isabi-app/build/verify_b.mjs"]
+
+        def as_sync(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+            """The sync stand-in, keeping and running gates by the two files sync_app.py is given."""
+            rc = real19(unit, log, env, cwd)
+            if unit["key"] == "sync":
+                have = (RB._read_json_file(pathlib.Path(env.get(RB.GATE_PASSES_IN_ENV) or tmp / "none")).get("gates") or {})
+                ran = [g for g in G19 if g not in have]
+                put(pathlib.Path(env[RB.SYNC_TELEMETRY_ENV]), json.dumps({
+                    "syncTiers": {}, "gateSecsTop": dict.fromkeys([*ran, *sorted(RO.POST_SYNC)], 1.0),
+                    **({"keptGates": 3 - len(ran)} if len(ran) < 3 else {})}))
+                if ran:   # sync_app.py writes no list at all when it kept every gate
+                    put(pathlib.Path(env[RB.GATE_PASSES_OUT_ENV]), json.dumps({"v": 1, "clean": True, "gates": {
+                        g: {"at": RL._iso(RL._now()), "secs": 1.0} for g in ran}}))
+            return rc
+
+        env19 = {RB.TICKETS_ENV: "on", RB.PASSES_ENV: "on", RB.EXACT_FIRST_ENV: "on", RB.PREFLIGHT_FULL_ENV: None}
+        was19 = {k: os.environ.get(k) for k in env19}
+        whole19: list[dict] = []
+        try:
+            for k, v in env19.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+            RB._lead_exec = as_sync
+            for push19 in (False, True, "cut"):
+                br = f"wt/w19-{push19}"
+                V.feature(S_app, br, {f"js/w19{push19}.js": "w\n"})
+                tick()
+                st_p, msg_p = quiet(RB.preflight, S, holder="session 1", summary="w19", app_branch=br)
+                e19 = quiet(RB.join, S, holder="session 1", summary="w19", app_branch=br)
+                if push19 == "cut":   # the PC stops after the sync has passed one gate: only its own list is left behind
+                    V.feature(S, "wt/w19-cut-tool", {"build/verify_y.py": "# gate y, stricter still\n"})
+                    lane_ship(site_branch="wt/w19-cut-tool", wait_s=0)
+                    tick()
+
+                    def cut19(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+                        if unit["key"] != "sync":
+                            return real19(unit, log, env, cwd)
+                        put(pathlib.Path(env[RB.GATE_PASSES_OUT_ENV]), json.dumps({"v": 1, "clean": True, "gates": {
+                            G19[0]: {"at": RL._iso(RL._now()), "secs": 1.0}}}))
+                        raise KeyboardInterrupt
+                    RB._lead_exec = cut19
+                    try:
+                        lead(holder="driver")
+                        cut_how = "no interrupt"
+                    except KeyboardInterrupt:
+                        cut_how = "cut off"
+                    finally:
+                        RB._lead_exec = as_sync
+                elif push19:
+                    V.feature(S, "wt/w19-tool", {"build/verify_y.py": "# gate y, stricter\n"})
+                    lane_ship(site_branch="wt/w19-tool", wait_s=0)
+                tick()
+                state, msg, out, ks = lead(holder="driver")
+                rec = log_recs()[-1]
+                whole19.append({"st": (st_p, state, V.entry(S, e19["id"]).get("state")), **(rec.get("passReuse") or {}), "why": msg_p[:120]})
+        finally:
+            RB._lead_exec = real19
+            for k, v in was19.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        still, moved19, cut = whole19
+        check(cut_how == "cut off" and cut["st"] == ("PASSED", "SHIPPED", "shipped") and cut.get("sync") == "unknown"
+              and [cut.get(k) for k in nums] == [None] * 6 and cut["gained"]["site"]["paths"] == ["build/verify_y.py"],
+              f"19 a sync cut off half way, then lead again: no count of this release is known, though the second run kept what "
+              f"the first one had passed [{cut_how}: {cut}]")
+        check(still["st"] == ("PASSED", "SHIPPED", "shipped") and still.get("reason") == "exact" and still.get("sync") == "ran"
+              and [still.get(k) for k in ("offered", "kept", "ran", "repeated", "repeatedFresh")] == [3, 3, 0, 0, 0]
+              and [still["gained"][k]["kind"] for k in ("site", "app")] == ["none", "none"] and still["steps"]["main"] == {"kept": 3, "ran": 0},
+              f"19 main stood still: three passes offered, three kept, nothing ran again, each a proven number [{still}]")
+        check(moved19["st"] == ("PASSED", "SHIPPED", "shipped") and moved19.get("reason") == "transferred"
+              and [moved19.get(k) for k in ("offered", "kept", "ran", "repeated", "repeatedFresh")] == [2, 2, 1, 1, 1]
+              and moved19["gained"]["site"] == {"kind": "build_only", "files": 1, "paths": ["build/verify_y.py"]}
+              and moved19["gained"]["app"]["kind"] == "none",
+              f"19 a tools push between the preflight and the lock: which file moved, and the one gate that ran again [{moved19}]")
+
+        # a preflight: its window on this main, and the same ticket with or without the notes
+        pfs19: dict[str, tuple] = {}
+        for mode in MODES:
+            br = f"wt/p19-{mode}"
+            tip19 = V.feature(S_app, br, {f"js/p19{mode}.js": "p\n"})
+            n_rows, n0 = len(RO.read_rows()["rows"]), len(calls)
+            before19 = dict(zip(("app", "site"), mains()))
+            tick()
+            ((state, msg), out), naps = noted(mode, lambda: said(RB.preflight, S, holder="session 1", summary="p19", app_branch=br))
+            tk = RB._read_json_file(RB._ticket_path({"app": {"branch": br, "sha": tip19}}))
+            new = RO.read_rows()["rows"][n_rows:]
+            pfs19[mode] = (state, plain(msg, br), calls[n0:], naps, sorted(tk), tk.get("main") == before19, tk.get("level"))
+            if mode == "on":
+                check([r["event"] for r in new] == ["preflight_started", "preflight_ended"] and new[0]["base"] == before19
+                      and new[0]["run"] == new[1]["run"] and new[1]["result"] == state and new[0]["pid"] == os.getpid()
+                      and set(new[0]) == {"v", "event", "run", "pid", "base", "at"} and set(new[1]) == {"v", "event", "run", "result", "at"},
+                      f"19 a preflight writes the main it checks, its start, its end and its result, and nothing else [{state}: {new}]")
+            else:
+                check(not new, f"19 notes {mode}: a preflight writes nothing")
+        for mode in ("off", "failing", "missing"):
+            check(pfs19[mode] == pfs19["on"], f"19 a preflight does the same with the notes {mode} "
+                  f"[{[(a, b) for a, b in zip(pfs19[mode], pfs19['on']) if a != b]}]")
+        n_rows = len(RO.read_rows()["rows"])
+        V.feature(S_app, "wt/p19-red", {"js/p19red.js": "p\n"})
+        fail["main:desktop"] = 2
+        (state, _m), _o = said(RB.preflight, S, holder="session 1", summary="p19 red", app_branch="wt/p19-red")
+        fail.clear()
+        new = RO.read_rows()["rows"][n_rows:]
+        check(state == "FAILED" and [r.get("result") for r in new] == [None, "FAILED"],
+              f"19 a preflight that fails is on record too (a replay of 22 December could not see them) [{state}: {new}]")
+        n_rows = len(RO.read_rows()["rows"])
+        V.feature(S_app, "wt/p19-moved", {"js/p19moved.js": "p\n"})
+        real_acq19, old19 = RB._acquire_host_preflight_slot, dict(zip(("app", "site"), mains()))
+
+        @contextlib.contextmanager
+        def moved_acq19(*a, **k):
+            outside(P, {"build/tool19_moved.py": "m = 1\n"}, "main moves while it waits for the slot")
+            with real_acq19(*a, **k) as got:
+                yield got
+        RB._acquire_host_preflight_slot = moved_acq19
+        try:
+            (state, _m), _o = said(RB.preflight, S, holder="session 1", summary="p19 moved", app_branch="wt/p19-moved")
+        finally:
+            RB._acquire_host_preflight_slot = real_acq19
+        new, now19 = RO.read_rows()["rows"][n_rows:], dict(zip(("app", "site"), mains()))
+        check(state == "PASSED" and now19 != old19 and [r["event"] for r in new] == ["preflight_started", "preflight_ended"]
+              and new[0]["base"] == now19, f"19 main moved while it waited for the host slot: the main it then checked is the one on record [{state}: {new}]")
+        n_rows = len(RO.read_rows()["rows"])
+        V.feature(S_app, "wt/p19-stop", {"js/p19stop.js": "p\n"})
+
+        def stopped19(*_a, **_k):
+            raise KeyboardInterrupt
+        RB._lead_exec = stopped19
+        try:
+            said(RB.preflight, S, holder="session 1", summary="p19 stop", app_branch="wt/p19-stop")
+            stop19 = "no interrupt"
+        except KeyboardInterrupt:
+            stop19 = "interrupted"
+        finally:
+            RB._lead_exec = real19
+        new = RO.read_rows()["rows"][n_rows:]
+        check(stop19 == "interrupted" and [r.get("result") for r in new] in ([None, "ERROR"], []),
+              f"19 a preflight stopped by hand still stops, and its window ends as an error [{stop19}: {new}]")
+
+        # the module's own rules (written from its contract by another session), and nothing that could decide
+        r19 = subprocess.run([sys.executable, "-B", str(BUILD / "verify_release_overlap.py")], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=600, stdin=subprocess.DEVNULL)
+        check(r19.returncode == 0 and "passed" in r19.stdout, f"19 verify_release_overlap.py passes [{(r19.stdout + r19.stderr).strip()[-300:]}]")
+        src_ro = (BUILD / "release_overlap.py").read_text(encoding="utf-8")
+        code_rb = "\n".join(ln.split("  # ")[0] for ln in (BUILD / "release_batch.py").read_text(encoding="utf-8").splitlines())
+        check("release_batch" not in re.findall(r"^\s*(?:import|from) (\w+)", src_ro, re.M)
+              and len(re.findall(r"\bRO\.\w+", code_rb)) == code_rb.count("lambda: RO.") + 2
+              and not re.search(r"\b(?:if|while|elif)\b[^\n]*\b(?:met|reuse_note|pf_run)\b(?! *:)", code_rb.replace("if reuse_note:", "").replace("if met else", "")),
+              "19 every call goes through _overlap_note, and no test of the runner reads what the notes answer")
 
         # ------------------------------------------------------------------ 14. wiring
         wf = (BUILD.parent / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
