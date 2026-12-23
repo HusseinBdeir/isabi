@@ -1,6 +1,6 @@
-const SHELL_CACHE = 'isabi-mfg-v19.15.1';
-/* isabi-sync-src sha256:6bdf5bbb206d9d91759f20a9ee65659781fc0520eea3e45e08a42f3dfb403a41 */
-const KNOWN_HASHED_ASSETS = ["./css/ai_edge.cc3b56c913.css","./css/app.df50176ffa.css","./css/ask_isabi.feca8ff175.css","./css/client_operating.9f1dfa5cdf.css","./css/client_portal.39056539e8.css","./css/command_palette.15c514909e.css","./css/daily_ops.fc3010833a.css","./css/date_picker.877a5692ce.css","./css/doc_scanner.b58efe0caa.css","./css/fleet_pnl.64ab87f89a.css","./css/form_craft.b7cac99833.css","./css/geo_dispatch.7d41933e21.css","./css/owner_billing.e6d7b59d51.css","./css/smart_scan.2f4adc86e3.css","./css/step_up_auth.7c2cb21614.css","./css/telematics.d3da9e3ee3.css","./css/trading_review.f02c0fe8a8.css","./css/workflow.f37a23e6f9.css","./js/a11y_dialog.d8f1979a9a.js","./js/ai_edge.c6c34c1a05.js","./js/app.51b1dc89a3.js","./js/approvals.e021f46d47.js","./js/ask_isabi.f252d3e4b5.js","./js/client_diagnosis.e01e80d5a1.js","./js/client_margin.c5abdf0fde.js","./js/client_operating.63a4c5bdb2.js","./js/client_portal.a2bcd137c6.js","./js/command_palette.79bf46c13b.js","./js/daily_ops.1e79f15d19.js","./js/date_picker.8edd3d7cca.js","./js/demo_workspace.4c18a5932b.js","./js/doc_scanner.5496238c58.js","./js/endpoints.04594d2017.js","./js/face.5ad139373a.js","./js/fleet_pnl.aacdc7c4b7.js","./js/forms_engine.09190e64f3.js","./js/geo_dispatch.0b9382e69f.js","./js/i18n.de689bfdbe.js","./js/i18n_ar.a6bc8c5823.js","./js/i18n_fr.2af75847be.js","./js/icons.e5beee6099.js","./js/kiosk_print.f7c593aac0.js","./js/owner_billing.32bcd2482d.js","./js/passkeys.319950ec6b.js","./js/pbi_pages.069cac522d.js","./js/rdl_reports.c262e6850e.js","./js/saved_views.762ab5c075.js","./js/smart_scan.695581d8d3.js","./js/step_up_auth.bda3a253e2.js","./js/table_columns.6f66e008d6.js","./js/telematics.db969d6a07.js","./js/totp_auth.9008040a48.js","./js/trading_collections.7fde755d60.js","./js/trading_compare.98534d25dd.js","./js/trading_followup.00765fc71e.js","./js/trading_inventory.0f4371c13f.js","./js/trading_margin.d3523d045c.js","./js/trading_parts.912784dc38.js","./js/trading_review.ae9d93a871.js","./js/trading_review_ui.5af101a0ae.js","./js/trading_vehicles.0d3422a446.js","./js/void_log.3c1c800dad.js"];
+const SHELL_CACHE = 'isabi-mfg-v19.16.0';
+/* isabi-sync-src sha256:21bb71c4176c85f907017d349d5daae49654495721ae0e8be477234542cf7585 */
+const KNOWN_HASHED_ASSETS = ["./css/ai_edge.cc3b56c913.css","./css/app.df50176ffa.css","./css/ask_isabi.feca8ff175.css","./css/client_operating.9f1dfa5cdf.css","./css/client_portal.13e7035387.css","./css/command_palette.15c514909e.css","./css/daily_ops.fc3010833a.css","./css/date_picker.877a5692ce.css","./css/doc_scanner.b58efe0caa.css","./css/fleet_pnl.64ab87f89a.css","./css/form_craft.b7cac99833.css","./css/geo_dispatch.7d41933e21.css","./css/owner_billing.e6d7b59d51.css","./css/smart_scan.2f4adc86e3.css","./css/step_up_auth.7c2cb21614.css","./css/telematics.d3da9e3ee3.css","./css/trading_review.f02c0fe8a8.css","./css/workflow.f37a23e6f9.css","./js/a11y_dialog.d8f1979a9a.js","./js/ai_edge.c6c34c1a05.js","./js/app.51b1dc89a3.js","./js/approvals.e021f46d47.js","./js/ask_isabi.f252d3e4b5.js","./js/client_branches.549b0fea24.js","./js/client_comparison.4ed9824325.js","./js/client_delivery.10159bf184.js","./js/client_diagnosis.e01e80d5a1.js","./js/client_home.2d9b4567cd.js","./js/client_margin.c5abdf0fde.js","./js/client_operating.63a4c5bdb2.js","./js/client_portal.8897c4820e.js","./js/command_palette.79bf46c13b.js","./js/daily_ops.1e79f15d19.js","./js/date_picker.8edd3d7cca.js","./js/demo_workspace.4c18a5932b.js","./js/doc_scanner.5496238c58.js","./js/endpoints.04594d2017.js","./js/face.5ad139373a.js","./js/fleet_pnl.aacdc7c4b7.js","./js/forms_engine.09190e64f3.js","./js/geo_dispatch.0b9382e69f.js","./js/i18n.de689bfdbe.js","./js/i18n_ar.a6bc8c5823.js","./js/i18n_fr.2af75847be.js","./js/icons.e5beee6099.js","./js/kiosk_print.f7c593aac0.js","./js/owner_billing.32bcd2482d.js","./js/passkeys.319950ec6b.js","./js/pbi_pages.069cac522d.js","./js/rdl_reports.c262e6850e.js","./js/saved_views.762ab5c075.js","./js/smart_scan.695581d8d3.js","./js/step_up_auth.bda3a253e2.js","./js/table_columns.6f66e008d6.js","./js/telematics.db969d6a07.js","./js/totp_auth.9008040a48.js","./js/trading_collections.7fde755d60.js","./js/trading_compare.98534d25dd.js","./js/trading_followup.00765fc71e.js","./js/trading_inventory.0f4371c13f.js","./js/trading_margin.d3523d045c.js","./js/trading_parts.912784dc38.js","./js/trading_review.ae9d93a871.js","./js/trading_review_ui.5af101a0ae.js","./js/trading_vehicles.0d3422a446.js","./js/void_log.3c1c800dad.js"];
 const SHELL_VER = SHELL_CACHE.replace(/^isabi-mfg-v/, '');
 const DATA_CACHE = 'isabi-mfg-data-v3';
 const SHELL_DIR = new URL('./', self.location.href).pathname;
@@ -26,7 +26,7 @@ const SHELL_ASSETS = [
   './css/workflow.f37a23e6f9.css',
   './js/face.5ad139373a.js',
   './js/endpoints.04594d2017.js',
-  './js/seed_manifest.js?v=19.15.1',
+  './js/seed_manifest.js?v=19.16.0',
   './js/icons.e5beee6099.js',
   './js/forms_engine.09190e64f3.js',
   './js/kiosk_print.f7c593aac0.js',
@@ -35,7 +35,7 @@ const SHELL_ASSETS = [
   './js/i18n.de689bfdbe.js',
   './js/doc_scanner.5496238c58.js',
   './js/telematics.db969d6a07.js',
-  './js/local_dev_roster.js?v=19.15.1',
+  './js/local_dev_roster.js?v=19.16.0',
   './js/step_up_auth.bda3a253e2.js',
   './js/passkeys.319950ec6b.js',
   './js/totp_auth.9008040a48.js',
@@ -45,15 +45,15 @@ const SHELL_ASSETS = [
   './js/void_log.3c1c800dad.js',
   './js/saved_views.762ab5c075.js',
   './js/app.51b1dc89a3.js',
-  './manifest.json?v=19.15.1',
-  './favicon.ico?v=19.15.1',
-  './favicon-dark.ico?v=19.15.1',
-  './icon.svg?v=19.15.1',
-  './icon-dark.svg?v=19.15.1',
-  './icon-180.png?v=19.15.1',
-  './icon-192.png?v=19.15.1',
-  './icon-512.png?v=19.15.1',
-  './icon-512-maskable.png?v=19.15.1'
+  './manifest.json?v=19.16.0',
+  './favicon.ico?v=19.16.0',
+  './favicon-dark.ico?v=19.16.0',
+  './icon.svg?v=19.16.0',
+  './icon-dark.svg?v=19.16.0',
+  './icon-180.png?v=19.16.0',
+  './icon-192.png?v=19.16.0',
+  './icon-512.png?v=19.16.0',
+  './icon-512-maskable.png?v=19.16.0'
 ];
 
 // Face ID engine + weights (about 13.7 MB): warmed for offline use only on a device that uses Face ID
