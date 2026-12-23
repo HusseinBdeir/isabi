@@ -93,6 +93,8 @@ def joined():
         q.remote_heads = q.main()
         q.dirty, q.outside = "", ""
         q.actions = []
+        q.refuse = lambda key: False
+        q.exit_code = lambda key: 0
         q.lock = dict(lockId="driver", deployed=[])
         q.after = lambda key: None
         units = [dict(key=k, step=k.split(":")[0], label=k) for k in
@@ -108,13 +110,15 @@ def joined():
             assert c.rb.RL.TOOLS_DEPLOY_ENV not in env
             key = unit["key"]
             q.actions.append(key)
+            if q.refuse(key):
+                return 1
             if key == "deploy":
                 q.lock["deployed"].append(dict(sha=q.heads["site"]))
             if key.startswith("push:"):
                 kind = key.split(":")[1]
                 q.remote_heads[kind] = q.heads[kind]
             q.after(key)
-            return 0
+            return q.exit_code(key)
 
         def lead(start=""):
             return v.quiet(c.rb._lead, q.site, holder="driver", version="", max_changes=None, from_step=start,
@@ -240,6 +244,28 @@ class Continuity(unittest.TestCase):
             q.pf.assert_called_once()
             self.assertEqual(q.only()["request"]["token"], token)
 
+    def test_wake_before_join(self):
+        with fixture() as q:
+            token = admitted()
+            owner = c.read(c.directory(token) / "supervisor.json")
+
+            def passed(*args, **kwargs):
+                result = v._passes_now(q)(*args, **kwargs)
+                v._later(q, 180)
+                return result
+
+            def restore(seconds):
+                self.assertFalse(q.rows)
+                v._later(q, seconds)
+                if q.t >= 310:
+                    heartbeat(token, worker=owner["worker"])
+
+            q.pf.side_effect = passed
+            with patch.multiple(c.rb, _mono=lambda: q.t, _sleep=restore):
+                c.run(token, launcher_pid=42)
+            q.pf.assert_called_once()
+            self.assertEqual(q.only()["request"]["token"], token)
+
     def test_join_wait_stops(self):
         for cause in ("timeout", "blocked", "cancel", "off", "expired", "replaced", "stale", "wrong", "moved"):
             with self.subTest(cause=cause), fixture() as q:
@@ -280,7 +306,7 @@ class Continuity(unittest.TestCase):
                 q.pf.side_effect = passed
                 with patch.multiple(c.rb, _mono=lambda: q.t, _sleep=stop), self.assertRaises(c.rb.BatchError):
                     c.run(token)
-                self.assertEqual(q.t, 180 if cause == "timeout" else 62)
+                self.assertEqual(q.t, 180 if cause in ("timeout", "stale") else 62)
                 q.pf.assert_called_once()
                 self.assertFalse(q.rows)
                 self.assertNotIn("entryId", c.read(d / "receipt.json"))
@@ -578,6 +604,68 @@ class Continuity(unittest.TestCase):
                     with self.assertRaises(c.rb.BatchError):
                         q.lead()
                     self.assertEqual(q.actions, expected)
+
+    def test_rejected_then_resumed(self):
+        for step in ("deploy", "push:app", "push:site"):
+            with self.subTest(step=step), joined() as q:
+                q.refuse = lambda k: k == step and q.actions.count(k) == 1
+                self.assertEqual(q.lead()[0], "FAILED")
+                q.lead()
+                self.assertEqual(q.actions.count(step), 2)
+                self.assertEqual(q.actions.count("deploy"), 2 if step == "deploy" else 1)
+                self.assertEqual(q.actions[-1], "done")
+                self.assertEqual(q.remote_heads, q.heads)
+                self.assertFalse((c.directory(q.token_id) / c.PUBLICATION_HOLD).exists())
+
+    def test_publication_failure_hold(self):
+        for step in ("deploy", "push:app", "push:site"):
+            with self.subTest(step=step), joined() as q:
+                q.refuse = lambda k: k == step
+                for _ in range(2):
+                    self.assertEqual(q.lead()[0], "FAILED")
+                with self.assertRaises(c.rb.BatchError):
+                    q.lead()
+                self.assertEqual(q.actions.count(step), 2)
+                self.assertEqual(c.read(c.directory(q.token_id) / c.PUBLICATION_HOLD)["reason"],
+                                 step.split(":")[0] + "_failed")
+                self.assertFalse(c.status(q.token_id)["pickupConfirmed"])
+                if step == "deploy":
+                    self.assertNotIn("deployStarted", c.rb._local_json(q.site, c.rb.LEAD_FILE))
+                    other = q.add("d")
+                    self.assertEqual([e["id"] for e in c.rb._hold_pick(q.site, q.app, q.line())], [other])
+
+    def test_claimed_failure_and_lost_push_ack(self):
+        for step in ("deploy", "push:app", "push:site"):
+            with self.subTest(step=step), joined() as q:
+                q.exit_code = lambda k: int(k == step)
+                q.lead()
+                if step == "deploy":
+                    self.assertEqual(c.read(c.directory(q.token_id) / c.PUBLICATION_HOLD)["reason"], "deploy_uncertain")
+                    with self.assertRaises(c.rb.BatchError):
+                        q.lead()
+                else:
+                    self.assertEqual(q.actions[-1], "done")
+                    self.assertEqual(q.remote_heads, q.heads)
+                self.assertEqual(q.actions.count(step), 1)
+
+    def test_tree_hold_and_shared_ancestor(self):
+        with joined() as q:
+            q.assembled = "e" * 40
+            with patch.object(c.rb, "_trees_key", return_value=(q.assembled, {})), self.assertRaises(c.rb.BatchError):
+                q.lead()
+            self.assertEqual(c.read(c.directory(q.token_id) / c.PUBLICATION_HOLD)["reason"], "trees")
+            other = q.add("d")
+            self.assertEqual([e["id"] for e in c.rb._hold_pick(q.site, q.app, q.line())], [other])
+        with joined() as q:
+            row = q.only()
+            del row["batch"]
+            other = q.add("d")
+            ancestor = q.rows[other]["app"]["sha"]
+            with patch.object(c.rb, "_unreleased", side_effect=lambda repo, sha, main: {ancestor, sha}):
+                for when in (60, 86400):
+                    q.at(when)
+                    self.assertEqual([e["id"] for e in c.rb._hold_pick(q.site, q.app, q.line(), record_holds=True)], [other])
+                    self.assertEqual(c.read(c.directory(q.token_id) / c.PUBLICATION_HOLD)["reason"], "shared")
 
     def test_publication_time_budget(self):
         for cause in ("expired", "short", "off"):

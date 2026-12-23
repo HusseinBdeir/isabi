@@ -316,8 +316,8 @@ def _record_hold(d, entry_id, reason):
         tmp.unlink(missing_ok=True)
 
 
-def check_publication(entry, *, mains=None, record_hold=False, deployed=False, remaining_ms=0):
-    """Only a known local request may receive a hold. Acknowledged deploys can only finish their pushes."""
+def _publication_identity(entry):
+    """Only a known local request can receive a driver hold."""
     request = entry.get("request")
     require(isinstance(request, dict) and isinstance(request.get("token"), str), "Missing supervised request identity.")
     d = directory(request["token"])
@@ -328,6 +328,17 @@ def check_publication(entry, *, mains=None, record_hold=False, deployed=False, r
             and rc.get("entryId") and rc["entryId"] == entry.get("id")
             and THREAD.fullmatch(str(job.get("threadId"))) and rc.get("ownerThread") == job["threadId"],
             "Unknown supervised release identity.")
+    return d, job, rc, evidence
+
+
+def publication_stopped(entry, reason):
+    d, _, _, _ = _publication_identity(entry)
+    _record_hold(d, entry["id"], reason)
+
+
+def check_publication(entry, *, mains=None, record_hold=False, deployed=False, remaining_ms=0):
+    """Acknowledged deployments can only finish their matching pushes."""
+    d, job, rc, evidence = _publication_identity(entry)
     require(not (d / PUBLICATION_HOLD).exists(), "Publication held for parent reconciliation.")
     reason = "evidence"
     try:
@@ -460,20 +471,22 @@ def run(token, *, launcher_pid=None):
             require(matching_owner(manifest, owner) and not owner.get("probeSince")
                     and type(stamp) is int and manifest["createdAt"] <= stamp <= now,
                     "Host stopped or ownership lost.")
-            if owner.get("state") == "checking":
+            checking = owner.get("state") == "checking"
+            if checking:
                 require(not owner.get("launching") and not owner.get("unconfirmedWatch")
-                        and now - stamp <= 120000 and checker_recorded(manifest, owner, now)
+                        and checker_recorded(manifest, owner, now)
                         and (launcher_pid is None or owner["worker"]["pid"] == launcher_pid)
                         and (worker is None or owner["worker"] == worker), "Host stopped or ownership lost.")
                 worker = owner["worker"]
-                return
+                if now - stamp <= 120000:
+                    return
             # A launch is sufficient to start checks. Joining always needs the matching acknowledged worker.
             if starting and not joining and worker is None and now - stamp <= 120000:
                 return
             room = owner.get("state") == "waiting" and owner.get("reason") in (
                 "Release room unavailable. Waiting for fresh evidence.",
                 "Release room unreachable. Check host network and relay.")
-            require(joining and not entry_id and (room or starting), "Host stopped or ownership lost.")
+            require(joining and not entry_id and (room or starting or checking), "Host stopped or ownership lost.")
             # One shared wait budget before planning the write. The Hub alone can restore ownership.
             if deadline is None:
                 deadline = rb._mono() + 120

@@ -4277,11 +4277,18 @@ def _hold_pick_core(cwd: Path, app: Path, waiting: list[dict], *, company: list[
             except (RL.LockError, OSError, ValueError, RuntimeError):
                 # Local proof failures affect only this request and changes built on it.
                 refused.add(entry["id"])
-        # Ordinary --solo may include other entries sharing a commit. Keep such a group behind together,
-        # allowing unrelated sessions to lead normally.
-        tied = {e["id"] for group in _share_groups(cwd, app, waiting, fetch=fetch)
-                if len(group) > 1 and any(_supervised(x) for x in group) for e in group}
-        waiting = [e for e in waiting if e["id"] not in tied]
+        # A solo review cannot carry another entry. Hold only the supervised request.
+        # _built_on below still protects its exact commits and dependents, but lets an
+        # independent ancestor ship. Never hide that ancestor behind a refused approval.
+        eligible = [e for e in waiting if e["id"] not in refused]
+        for group in _share_groups(cwd, app, eligible, fetch=fetch):
+            if len(group) < 2:
+                continue
+            for entry in group:
+                if _supervised(entry):
+                    refused.add(entry["id"])
+                    if record_holds and fetch and not (active_lock and active_lock == (entry.get("batch") or {}).get("lockId")):
+                        continuity.publication_stopped(entry, "shared")
     no_ticket = [e for e in waiting if e["id"] in refused or not _has_ticket(e)]
     no_ids = {e["id"] for e in no_ticket}
     order = _hold_order([e for e in waiting if e["id"] not in no_ids], company=company, now=snap_now)
@@ -11884,6 +11891,54 @@ def _lead_claim(cwd: Path) -> Path:
     raise BatchError(f"could not write {p}")
 
 
+def _publication_stop(batch, reason):
+    import release_continuity as continuity
+
+    if len(batch["entries"]) == 1 and _supervised(batch["entries"][0]):
+        continuity.publication_stopped(batch["entries"][0], reason)
+
+
+def _publication_failure(cwd, app, batch, st, key, rc):
+    """Reconcile a returned failure under the original lock. Never replay an interrupted command."""
+    reason = "deploy_uncertain" if key == "deploy" else "push_uncertain"
+    try:
+        current, fresh = _leading(cwd)
+        if (current["lockId"] != batch["lockId"] or fresh.get("lockId") != batch["lockId"]
+                or rc < 0 or RL.minutes_left(fresh) <= 0):
+            raise BatchError("Cannot establish publication outcome.")
+        if key == "deploy":
+            if fresh.get("deployed") != []:
+                raise BatchError("Deployment may already have been claimed.")
+            # deploy_cloudflare must claim this lock before upload. A normal exit
+            # without that claim is the only safe case to clear the launch fence.
+            st.pop("deployStarted")
+            reason = "deploy_failed"
+        else:
+            kind = key.split(":")[1]
+            repo = app if kind == "app" else cwd
+            _fetch_main(repo)
+            remote = _main_shas(cwd, app)[kind]
+            if remote == _head(repo):
+                # Even if the transport lost the response, the exact head arrived.
+                # The normal success path clears pendingPush with the done marker.
+                return 0
+            if remote != batch["base"][kind]:
+                raise BatchError("Remote main moved during push.")
+            st.pop("pendingPush")
+            reason = "push_failed"
+        # The existing driver resumes once. Keep the bound across driver restarts.
+        retried = st.setdefault("publicationRetries", [])
+        if key not in retried:
+            retried.append(key)
+            _write_json_atomic(RL.git_dir(cwd) / LEAD_FILE, st)
+            return rc
+        _write_json_atomic(RL.git_dir(cwd) / LEAD_FILE, st)
+    except (RL.LockError, OSError, ValueError, KeyError, RuntimeError):
+        pass
+    _publication_stop(batch, reason)
+    return rc
+
+
 def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False, journal=None, lock=None) -> None:
     """A solo group can still share commits. Require exactly one approved entry and the full preflight trees.
     Only sync's generated site commit and this driver's own acknowledged pushes can advance those heads."""
@@ -11905,6 +11960,7 @@ def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False,
             or st.get("deployedRequest") != entry.get("request")
             or [step for step in done_steps if step in ("commit", "deploy", "push:app", "push:site")] not in (
                 ["commit", "deploy"], ["commit", "deploy", "push:app"], ["commit", "deploy", "push:app", "push:site"]))):
+        _publication_stop(batch, "push_uncertain" if st.get("pendingPush") else "deploy_uncertain")
         raise BatchError("Unconfirmed supervised publication. Reconcile the lock, live release and pushes.")
     token = (entry.get("request") or {}).get("token")
     matches = [e for e in read_line(cwd) if e["id"] == entry["id"] or (e.get("request") or {}).get("token") == token]
@@ -11929,6 +11985,7 @@ def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False,
     heads = {"site": _head(cwd), "app": _head(app)}
     if "commit" not in done_steps:
         if _trees_key(cwd, app)[0] != current["ticket"]["key"]:
+            continuity.publication_stopped(current, "trees")
             raise BatchError("Supervised batch differs from its full preflight trees.")
         if capture:
             batch["reviewedHeads"] = heads
@@ -12051,6 +12108,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         finishing = "deploy" in prior.get("done", [])
         if (from_step or prior.get("byHand") or prior.get("caughtUp")
                 or ((prior.get("deployStarted") or RL.last_deploy(lock)) and not finishing)):
+            if not finishing and (prior.get("deployStarted") or RL.last_deploy(lock)):
+                _publication_stop(batch, "deploy_uncertain")
             raise BatchError("Supervised publication cannot skip checks or repeat an uncertain deploy. Reconcile first.")
         _check_supervised_batch(cwd, app, batch, journal=prior, lock=lock)
         if finishing:
@@ -12663,7 +12722,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                             rc = _lead_exec(run_unit, log, unit_env, cwd)
                             if (supervised and key in ("deploy", "push:app", "push:site")
                                     and _local_json(cwd, LEAD_FILE) != json.loads(json.dumps(st))):
+                                _publication_stop(batch, "deploy_uncertain" if key == "deploy" else "push_uncertain")
                                 raise BatchError("Supervised journal changed during publication. Reconcile first.")
+                            if supervised and rc != 0 and key in ("deploy", "push:app", "push:site"):
+                                rc = _publication_failure(cwd, app, batch, st, key, rc)
                         if enforce:
                             reservation.check()
                         on_bat = pw.seen and unit["step"] in POWER_STEPS
@@ -13947,6 +14009,8 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     if ("deploy" in led_done or deploy_tried) and "push:site" not in led_done:
                         # Deployed and not (all) pushed. Once push:site is done everything is on main and only `done`
                         # was missing: that record is safe to clear.
+                        if lost.get("reviewedHeads"):
+                            _publication_stop(lost, "push_uncertain" if "deploy" in led_done else "deploy_uncertain")
                         return "FAILED", (f"this worktree has batch {lost_name} on record, deployed from here and not pushed, "
                                           "and its release lock is gone: live may be ahead of main. Check live against main "
                                           f"(release_lock.py status), push or deploy again as needed, then run abort here. {tally()}.")
