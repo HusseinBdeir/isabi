@@ -121,8 +121,8 @@ Commands
   python build/release_batch.py ship --holder "<session>" --summary "<what ships>" [--app-branch wt/x]
                                      [--site-branch wt/y] [--gate "isabi-app: node build/verify_x.mjs"]... [--wait 540]
                                      [--solo] [--change breaking|feat|fix] [--priority] [--no-lead]
-                                     [--preflight-first [--request <token>]]  (check, then ship, in one command; only on
-                                      this flag, for the exact commits read at its start: see "preflight first")
+                                     [--preflight-first [--attended | --request <token>]]  (new THEO requests register
+                                      with the host by default; exit 4 means registration only, check pickup)
   python build/release_continuity.py submit --thread <uuid> --holder "<session>" --app-branch wt/x --summary "<what ships>"
                                      --change fix [--gate "isabi-app: node build/verify_x.mjs"]...
                                      (unattended release: the same check-then-ship request, recorded before anything
@@ -837,6 +837,11 @@ def _batch_change(cwd: Path, app: Path, entries: list[dict]) -> tuple[str, str, 
 
 def _pub(entry: dict) -> dict:
     return {k: v for k, v in entry.items() if not k.startswith("_")}
+
+
+def _supervised(entry: dict) -> bool:
+    return ((isinstance(entry.get("request"), dict) and "review" in entry["request"])
+            or (isinstance(entry.get("ticket"), dict) and "supervised" in entry["ticket"]))
 
 
 def _entry_commit(entry: dict, cwd: Path, parent: str = "") -> str:
@@ -1659,6 +1664,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         ticket = _ticket_for_join(cwd, parts, cleaned_gates, no_ticket)   # raises when the change has none
     except BatchError as exc:
         no_ticket_err = exc   # raised below, unless this change already waits in line with the ticket it joined with
+    if ticket and "supervised" in ticket and not (_intent and _intent.get("before_write")):
+        raise BatchError("This ticket belongs to a supervised request. Reconcile it with the host.")
     if _intent is not None and _tickets_on():
         if no_ticket_err is not None:
             raise no_ticket_err   # its own preflight just ran: an entry's older ticket is no stand-in for it
@@ -1686,6 +1693,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         same = [k for k in parts if (old.get(k) or {}).get("branch") == parts[k]["branch"]]
         if not same:
             continue
+        if _supervised(old) and old.get("state") == "waiting":
+            raise BatchError("A supervised release already owns this branch. Reconcile its request before replacing it.")
         if old.get("state") in ("waiting", "left_out") and old["id"] not in joined_here and old.get("holder") != holder and not force:
             # The same rule as leave: refreshing or replacing another session's entry would ship its commits behind
             # its back (a quiet one) or put failed commits back in line (a left-out one).
@@ -1817,7 +1826,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         if old.get("state") in ("waiting", "left_out"):
             # The sessions that joined the change before keep its pill, like --solo (a shipped entry's start clean).
             carried_sessions.extend(_entry_sessions(old))
-        _delete_entry(cwd, old)  # an older entry for the same branch (left out, or other commits): replaced
+        if _intent is None or not _intent.get("before_write"):
+            _delete_entry(cwd, old)  # a supervised request never deletes a prior release's evidence
     if no_ticket_err is not None:
         raise no_ticket_err
     now = RL._now()
@@ -1879,6 +1889,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         # the entry that is there instead of adding one.
         entry["id"] = str(_intent["entryId"])
         entry["request"] = {"token": str(_intent.get("token") or ""), "at": str(_intent.get("requestedAt") or "")}
+        if _intent.get("before_write"):
+            entry["ticket"]["supervised"] = True
+            entry["request"]["review"] = _intent["before_write"](entry)
         _intent["writing"] = True   # from here on a failure may have written the line: the request only reads it again
         try:
             entry = _create_entry(cwd, entry)
@@ -1886,6 +1899,7 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             there = _find(read_line(cwd), entry["id"])
             if not (there is not None and there.get("state") == "waiting"
                     and (there.get("request") or {}).get("token") == entry["request"]["token"]
+                    and (not _intent.get("before_write") or there.get("request") == entry["request"])
                     and not _intent_parts_moved(parts, {k: there[k] for k in ("app", "site") if isinstance(there.get(k), dict)})):
                 raise
             entry = there
@@ -2081,6 +2095,8 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False,
     if _has_ticket(e) and not recheck:
         say(f"{eid} has its entry ticket already: nothing to run.")
         return "ALREADY", f"{eid} has its entry ticket already."
+    if _supervised(e):
+        raise BatchError("A supervised ticket cannot be replaced. Review the current base before resubmitting.")
     if recheck and isinstance(e.get("ticket"), dict) and e["ticket"].get("waived"):
         raise BatchError(f"{eid} waits on the owner's --no-ticket word: there is no preflight of it to run again.")
     parts = {k: {"branch": str((e.get(k) or {}).get("branch") or ""), "sha": str((e.get(k) or {}).get("sha") or "")}
@@ -3713,6 +3729,8 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
     `plan` (_version_plan: floor and --version): the number is chosen once the merged changes are known, at the level
     the highest of them needs (_batch_change); `ver` is only the number entries are marked with while the batch forms.
     Without a plan (a batch file written by older tooling) `ver` is kept as it is."""
+    if any(_supervised(e) for e in cands) and (len(cands) != 1 or not _has_ticket(cands[0])):
+        raise BatchError("The supervised request needs a valid solo ticket. Reconcile before assembly.")
     branch = _batch_branch(lock)
     # app/ in isabi is sync_app.py output. Files it copied for an earlier or dropped batch are untracked, survive a
     # checkout or reset, and the deploy stages app/ from disk: clear them (ignored seed files are kept).
@@ -3743,6 +3761,8 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
         prev_taken = str(prev_batch.get("takenAt") or "") if prev_batch.get("lockId") == lock["lockId"] else ""
         entry_taken = prev_taken or (stamp["at"] if exclude else taken_iso)
         cur = _set_fields(cwd, eid, {"batch": dict(stamp, takenAt=entry_taken)}, only_if=lambda x: x.get("state") == "waiting")
+        if cur and (_supervised(cur) or _supervised(e)) and cur.get("request") != e.get("request"):
+            raise BatchError("Supervised release changed during assembly. Reconcile the queue.")
         if cur is None:
             withdrawn.add(eid)
             left.append({"id": eid, "holder": e.get("holder"), "summary": e.get("summary"),
@@ -3970,6 +3990,8 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
         out_batch["minShellKept"] = kept_floor[-1]
     if plan:
         out_batch["plan"] = dict(plan)
+    if any(_supervised(e) for e in merged):
+        _check_supervised_batch(cwd, app, out_batch, capture=True)
     return out_batch
 
 
@@ -4231,7 +4253,20 @@ def _hold_pick_core(cwd: Path, app: Path, waiting: list[dict], *, company: list[
     # No entry ticket: it waits where it is until its session has one, and so does a change built on it (its commits
     # would go live through that one, its own gates never run). The change it is built on, and a sibling, do not wait.
     snap_now = now if now is not None else RL._now()
-    no_ticket = [e for e in waiting if not _has_ticket(e)]
+    # Treat an expired or displaced approval like a missing ticket. A dependent change cannot carry it either.
+    mains = None
+    if any(_supervised(e) for e in waiting):
+        if fetch:
+            for repo in (cwd, app):
+                _fetch_main(repo)
+        mains = _main_shas(cwd, app)
+        # Ordinary --solo may include other entries sharing a commit. Keep such a group behind together,
+        # allowing unrelated sessions to lead normally.
+        tied = {e["id"] for group in _share_groups(cwd, app, waiting, fetch=fetch)
+                if len(group) > 1 and any(_supervised(x) for x in group) for e in group}
+        waiting = [e for e in waiting if e["id"] not in tied]
+    no_ticket = [e for e in waiting if not _has_ticket(e) or
+                 (_supervised(e) and mains is not None and e["request"]["review"].get("main") != mains)]
     no_ids = {e["id"] for e in no_ticket}
     order = _hold_order([e for e in waiting if e["id"] not in no_ids], company=company, now=snap_now)
     if not order:
@@ -6276,9 +6311,8 @@ def abort_by_hand(cwd: Path = ISABI_ROOT) -> None:
 # ------------------------------------------------------------------------------------------------------ preflight first
 #
 # Owner 2026-12-19. `ship --preflight-first` is one command for "check this change, and ship it if it passes": the
-# session's own ship runs the change's full preflight (the existing one, nothing new) and then its usual join. Only on
-# that flag. A plain `preflight` still only checks and writes a ticket; nothing here watches for tickets, and there is
-# no job that joins a change later on its own.
+# host runs new THEO requests unless explicitly attended. Both routes use the same full preflight and join.
+# A plain `preflight` still only checks and writes a ticket. No job watches for standalone tickets.
 #   - What was asked for is exact commits. The request reads each branch on the remote before it starts and keeps the
 #     commits in its receipt; it reads them again after the preflight, and join reads them a third time itself
 #     (_intent): another commit, a branch that reached main meanwhile, or one more branch is a refusal, whatever
@@ -6302,6 +6336,17 @@ SHIP_REQUEST_MAX_AGE_H = 24      # a request is carried on with its token this l
 SHIP_REQUEST_KEEP_DAYS = 3       # receipts older than this are cleared when a new request starts
 _SHIP_REQUEST_RE = re.compile(r"^(\d{8}T\d{6}Z)-([0-9a-f]{8,32})$")
 _LAST_SHIP_REQUEST: list[str] = [""]   # the token of the last ship --preflight-first (the command prints it)
+SHIP_THREAD_ENV = ("THEO_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")
+
+
+def _ship_thread() -> str:
+    """Never guess a parent from a short holder or choose between conflicting sessions."""
+    ids = {os.environ[k].strip().lower() for k in SHIP_THREAD_ENV if os.environ.get(k)}
+    return ids.pop() if len(ids) == 1 else ""
+
+
+def _theo_ship() -> bool:
+    return any(k in os.environ for k in (*SHIP_THREAD_ENV, "THEO_SESSION_PROVIDER", "CODEX_SESSION_ID"))
 
 
 def _ship_request_parts(cwd: Path, app: Path, app_branch: str, site_branch: str) -> dict[str, dict]:
@@ -6403,7 +6448,9 @@ def _ship_preflight_first(cwd: Path, app: Path, *, holder: str, summary: str, ap
                          "and start a new request (the same command without --request).")
     store = _store_dir(SHIP_REQUEST_DIR_ENV, "isabi-ship-requests")
     req_dir = store / token
-    if given and before_join is None and (req_dir / "supervise.json").exists():
+    if given and before_join is None and ((req_dir / "supervise.json").exists()
+                                          or (req_dir / "review.json").exists()
+                                          or _read_json_file(req_dir / SHIP_REQUEST_RECEIPT).get("commandDigest")):
         raise BatchError("The host owns this request. Check release_continuity.py status before any further action.")
     if given and not _read_json_file(req_dir / SHIP_REQUEST_RECEIPT):
         raise BatchError(f"request {token} has no readable receipt on this PC. Check the original checkout and queue.")
@@ -6569,7 +6616,9 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
         if _tools_lane_by_name(cwd, parts_now):
             raise BatchError("For a tools-only change use plain ship. The tools lane checks it before pushing.")
         waits = _ship_request_in_line(cwd, parts_now, holder)
-        keep(v=1, token=token, intent=intent, requestedAt=iso(), parts=parts_now, stage="AUTHORIZED")
+        owner = _ship_thread()
+        keep(v=1, token=token, intent=intent, requestedAt=iso(), parts=parts_now, stage="AUTHORIZED",
+             ownerThread=owner if re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", owner) else None)
         say(f"REQUEST: {token} (" + "; ".join(f"{'isabi-app' if k == 'app' else 'isabi'} {p['branch']} at {p['sha'][:7]}"
                                               for k, p in parts_now.items())
             + f"). If this command is cut off, run it again with --request {token}: the same request carries on.")
@@ -6581,6 +6630,8 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
         waits = _ship_request_in_line(cwd, rc["parts"], holder)
     want = rc["parts"]
     if waits is not None:
+        if before_join:
+            raise BatchError("Another entry owns this change. Reconcile it before requesting a release.")
         if (_intent_parts_moved(want, waits)
                 or set(_validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))) - set(waits.get("gates") or [])
                 or (solo and not waits.get("solo")) or (priority and not _priority(waits))
@@ -6600,7 +6651,7 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
         keep(stage="PREFLIGHT", preflightStartAt=iso(), preflightEndAt=None, preflight=None)
         state, msg = _observed_preflight(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch,
                                gates=gates, full=True, quiet=quiet, log_note=log_note, change=change, priority=priority,
-                               tools_lane=False, _request_token=token)
+                               tools_lane=False, _request_token=token, **({"_host_request": True} if before_join else {}))
         keep(preflightEndAt=iso(), preflight=state)
         if state == "BATTERY":
             return "WAITING", f"{msg} Nothing was joined. On AC, run the same command with --request {token}.", None
@@ -6624,8 +6675,15 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
 
     # 6. The join, under the request's own id, planned in the receipt before the line is written. A supervised request
     # (release_continuity.py) plans and writes it inside its caller's before_join, which may stop it there.
-    with (before_join() if before_join else contextlib.nullcontext()):
+    with (before_join() if before_join else contextlib.nullcontext()) as before_write:
+        def bind(entry):
+            # A process can die between the queue CAS and JOINED. Persist the expected row first, under join.lock.
+            review = before_write(entry)
+            keep(publication=review)
+            return review
+
         plan = {"token": token, "requestedAt": str(rc.get("requestedAt") or ""), "parts": want,
+                "before_write": bind if before_write else None,
                 "preflightStartAt": rc["preflightStartAt"],
                 "entryId": f"{RL._now().strftime('%Y%m%dT%H%M%SZ')}-{hashlib.sha256(token.encode()).hexdigest()[:12]}"}
         keep(stage="JOINING", entryId=plan["entryId"], joinPlannedAt=iso())
@@ -6635,7 +6693,7 @@ def _ship_request_run(cwd: Path, app: Path, token: str, receipt: Path, *, holder
                          priority=priority, _intent=plan)
         except RL.LockError:
             if not plan.get("writing"):   # refused before the line was written: the plan is taken back, nothing is in doubt
-                keep(stage="TICKET", entryId=None, joinPlannedAt=None)
+                keep(stage="TICKET", entryId=None, joinPlannedAt=None, publication=None)
             raise
         keep(stage="JOINED", entryId=entry["id"], joinedAt=iso(),
              adopted=True if (entry.get("request") or {}).get("token") != token else None)
@@ -6650,7 +6708,7 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
          quiet: bool = False, force: bool = False, max_changes: int | None = None,
          solo: bool = False, log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False,
          priority: bool = False, tools_lane: bool = False, preflight_first: bool = False,
-         request: str = "") -> tuple[str, str, dict | None]:
+         request: str = "", attended: bool = False) -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
     steps; the ship command starts lead for them, this function never does: see "ship leads what it takes"),
@@ -6666,6 +6724,10 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
         raise BatchError("--windowed and --priority cannot be combined")
     if request and not preflight_first:
         raise BatchError("--request carries on a --preflight-first request: give both.")
+    if request and not request.strip():
+        raise BatchError("A non-empty request token is required.")
+    if attended and (not preflight_first or request):
+        raise BatchError("--attended is for a new foreground --preflight-first request only.")
     if preflight_first and not _tickets_on():
         raise BatchError("--preflight-first requires entry tickets.")
     if preflight_first and (force or str(no_ticket or "").strip()):
@@ -6680,6 +6742,18 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
     _LAST_SHIP_TOOLS_LANE[0] = False
     _LAST_SHIP_TOOK[0] = False
     _LAST_SHIP_REQUEST[0] = ""
+    if preflight_first and not request and not attended and _theo_ship():
+        # Decide before looking for a local leader. Registration can never take a lock or start a lead.
+        import release_continuity as continuity
+
+        if version or max_changes is not None or cwd.resolve() != continuity.ROOT.resolve():
+            raise BatchError("Unsupported supervised checkout or leader overrides. Nothing started.")
+        command = dict(holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch,
+                       change=change, gates=list(gates), solo=solo, log_note=log_note, priority=priority,
+                       urgent=urgent, windowed=windowed)
+        token = continuity.submit(_ship_thread(), command)
+        _LAST_SHIP_REQUEST[0] = token
+        return "REGISTERED", continuity.registration_message(token), None
     own = _own_batch(cwd, *RL.read_remote_lock(cwd))
     if own:
         return own[0], own[1], (_local_json(cwd, BATCH_FILE) or None) if own[0] == "LEADER" else None
@@ -7251,6 +7325,13 @@ def _void_text(void: dict) -> str:
 
 
 def _has_ticket(e: dict) -> bool:
+    if _supervised(e):
+        request = e.get("request")
+        review = request.get("review") if isinstance(request, dict) else None
+        return bool(isinstance(review, dict) and review.get("host") == socket.gethostname()
+                    and type(review.get("expiresAt")) is int and RL._now().timestamp() * 1000 < review["expiresAt"]
+                    and e.get("solo") is True and _ticket_full(e.get("ticket")) and not e["ticket"].get("waived")
+                    and e["ticket"].get("supervised") is True)
     return not _tickets_on() or bool(e.get("ticket"))
 
 
@@ -7374,6 +7455,8 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
                   "main": {k: str(main.get(k) or "") for k in ("app", "site")}, "level": str(t.get("level") or "")}
     if t.get("shipRequest"):
         out_ticket["shipRequest"] = str(t["shipRequest"])
+    if "supervised" in t:
+        out_ticket["supervised"] = t["supervised"]
     if t.get("scopeHash"):
         out_ticket["scopeHash"] = str(t["scopeHash"])
     if isinstance(t.get("startedAt"), str) and RL._parse_iso(t["startedAt"]) is not None:
@@ -8079,7 +8162,8 @@ def _check_preflight_change(cwd: Path, app: Path, parts: dict) -> None:
 def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_branch: str = "", site_branch: str = "",
               gates: tuple[str, ...] | list[str] = (), full: bool | None = None, retries: int = 1, keep: bool = False,
               quiet: bool = False, log_note: str = "", change: str = "", priority: bool = False,
-              tools_lane: bool = False, _queued: dict | None = None, _lease=None, _request_token: str = "") -> tuple[str, str]:
+              tools_lane: bool = False, _queued: dict | None = None, _lease=None, _request_token: str = "",
+              _host_request: bool = False) -> tuple[str, str]:
     """The entry ticket of one change (see "entry tickets" above). `_lease` (ticket_entry: is the check run marked on
     the entry in line still this one?): asked inside the host slot and before the ticket is written; a run that lost
     its mark to another one writes no ticket. `priority`: the owner put this change first in line
@@ -8606,6 +8690,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                   **({"shipRequest": _request_token} if _request_token else {}),
                   "gates": cleaned_gates, "startedAt": pf_started_at, "at": RL._iso(RL._now()), "by": holder,
                   "pc": socket.gethostname()}
+        if _host_request:
+            ticket["supervised"] = True
         if reservation and not in_slot:   # even an all-static ticket needs a current fence
             reservation.claim(DEFAULT_PREFLIGHT_SLOT_WAIT_S)
         validate(final=True)
@@ -11405,7 +11491,7 @@ def _lock_extra(cwd: Path, batch: dict) -> dict:
     """What a leader writes into the lock about its batch (take, drop, _peel): descriptive fields only."""
     return {"version": f"v{batch['shell']}" if batch.get("shell") else "no shell change",
             "purpose": f"batch release of {len(batch['entries'])}", "batch": [e["id"] for e in batch["entries"]],
-            "carry": _carry_info(cwd, batch)}
+            "carry": None if any(_supervised(e) for e in batch["entries"]) else _carry_info(cwd, batch)}
 
 
 def _site_tip_is_deploy_plus_tools(cwd: Path, deployed: str, tip: str) -> bool:
@@ -11778,6 +11864,57 @@ def _lead_claim(cwd: Path) -> Path:
     raise BatchError(f"could not write {p}")
 
 
+def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False, journal=None) -> None:
+    """A solo group can still share commits. Require exactly one approved entry and the full preflight trees.
+    Only sync's generated site commit and this driver's own acknowledged pushes can advance those heads."""
+    import release_continuity as continuity
+
+    entries = batch["entries"]
+    if len(entries) != 1 or not _supervised(entries[0]):
+        raise BatchError("A supervised request must ship alone. Review the combined candidate first.")
+    entry = entries[0]
+    token = (entry.get("request") or {}).get("token")
+    matches = [e for e in read_line(cwd) if e["id"] == entry["id"] or (e.get("request") or {}).get("token") == token]
+    current = matches[0] if len(matches) == 1 and matches[0]["id"] == entry["id"] else None
+    if (not current or current.get("state") != "waiting" or _held(current) or not _has_ticket(current)
+            or (current.get("batch") or {}).get("lockId") != batch["lockId"]
+            or any(current.get(k) != entry.get(k) for k in ("request", "app", "site", "ticket", "solo", "gates", "change"))):
+        raise BatchError("Supervised queue entry changed or expired. Reconcile the release before continuing.")
+    continuity.check_publication(current)
+    main = current["request"]["review"]["main"]
+    if batch.get("base") != main or not _pass_env_clean(app):
+        raise BatchError("Supervised batch base or verification environment changed.")
+    st = journal or {}
+    done_steps = st.get("done", [])
+    expected = dict(main)
+    for kind, repo in (("app", app), ("site", cwd)):
+        _fetch_main(repo)
+        if "push:" + kind in done_steps:
+            expected[kind] = _head(repo)
+    if _main_shas(cwd, app) != expected:
+        raise BatchError("Main moved outside this supervised release. Stop and reconcile. A new base needs review.")
+    heads = {"site": _head(cwd), "app": _head(app)}
+    if "commit" not in done_steps:
+        if _trees_key(cwd, app)[0] != current["ticket"]["key"]:
+            raise BatchError("Supervised batch differs from its full preflight trees.")
+        if capture:
+            batch["reviewedHeads"] = heads
+    elif (st.get("heads") != batch.get("reviewedHeads") or st.get("entries") != [entry["id"]]
+          or any(_out(["status", "--porcelain", "--untracked-files=normal"], repo) for repo in (app, cwd))):
+        raise BatchError("The supervised bundle or driver journal changed. Reconcile before publication.")
+    approved = dict(batch.get("reviewedHeads") or {})
+    if "commit" in done_steps:
+        approved["site"] = st.get("siteAfterCommit")
+        parent = batch["reviewedHeads"]["site"]
+        if approved["site"] != parent and (
+                _out(["rev-list", "--parents", "-1", "HEAD"], cwd).split() != [approved["site"], parent]
+                or _out(["diff", "--name-only", "--no-renames", parent, "HEAD", "--", ".",
+                         f":(exclude){SITE_GENERATED_DIR}/", f":(exclude){SITE_GENERATED_FILE}"], cwd)):
+            raise BatchError("Only the sync bundle may change after the reviewed trees were checked.")
+    if heads != approved or not _has_ticket(current):
+        raise BatchError("Supervised heads changed or review expired. Nothing further is authorized.")
+
+
 def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from_step: str, retries: int, quiet: bool,
           result: dict, flush_window: bool = False, full_gates: bool = False,
           scoped_first: bool | None = None, reservation=None) -> tuple[str, str]:
@@ -11872,6 +12009,13 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     # What an earlier run of lead already did for this very batch. Anything else (another lock, a drop, a commit made
     # by hand on the batch branch) starts again from the gates: a pass says nothing about a batch that changed.
     st = _local_json(cwd, LEAD_FILE)
+    supervised = bool(batch.get("reviewedHeads")) or any(_supervised(e) for e in batch["entries"])
+    if supervised:
+        prior = st if st.get("lockId") == batch["lockId"] else {}
+        if (from_step or prior.get("byHand") or prior.get("caughtUp")
+                or ((prior.get("deployStarted") or RL.last_deploy(lock)) and "deploy" not in prior.get("done", []))):
+            raise BatchError("Supervised publication cannot skip checks or repeat an uncertain deploy. Reconcile first.")
+        _check_supervised_batch(cwd, app, batch, journal=prior)
     enforce = bool(reservation and reservation.enforced)
     if reservation:
         if enforce and (from_step == "push" or RL.last_deploy(lock)
@@ -11972,6 +12116,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             pass
     tag = (shell or batch["lockId"][:8]).replace(".", "_")
     env = _lead_env(str(batch.get("holder") or holder or ""))
+    if supervised:
+        env.pop(RL.TOOLS_DEPLOY_ENV, None)
     if batch.get("minShellKept"):   # the batch kept MIN_SYNC_SHELL_VER uncounted: sync_app.py notes it, never stops on it
         env[MIN_SHELL_KEPT_ENV] = str(batch["minShellKept"])
     say(f"[lead] batch {name}: {len(ids)} change{'s' if len(ids) != 1 else ''}, {len(units)} steps"
@@ -12045,7 +12191,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         "a main that moved while the batch was being led")? ("go", "", "") = run the step; ("stop", why, what to do)
         = the step is not started; ("skip", why, "") = the step has nothing left to do (isabi main holds the batch)."""
         carry.clear()
-        if not _catch_up_on():
+        if supervised or not _catch_up_on():
             return "go", "", ""
         deployed = bool(RL.last_deploy(lock))   # written by the deploy command right before its upload
         # isabi first: it can only stop the batch, and a batch about to stop is not merged into.
@@ -12176,6 +12322,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             idx += 1
             continue
         batch, lock = _leading(cwd)  # still this batch's lock? (raises when it was lost or taken over)
+        if supervised != (bool(batch.get("reviewedHeads")) or any(_supervised(e) for e in batch["entries"])):
+            raise BatchError("Supervised batch identity changed under the driver.")
+        if supervised and not _has_ticket(batch["entries"][0]):
+            raise BatchError("Supervised review is no longer valid. Stop and reconcile.")
         if unit["step"] == "static" and ("commit" in st["done"] or RL.last_deploy(lock)):
             # A record written by a lead from before the static step, resumed after its commit or deploy: these checks
             # belong before the commit only. Run now, a failure would stop a batch that may be live, at a step that
@@ -12356,6 +12506,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             except OSError:
                 pass
         elif key == "commit":
+            if supervised:
+                _check_supervised_batch(cwd, app, batch, journal=st)
             ok, note = _lead_commit(cwd, app, batch)
             if ok:
                 st["siteAfterCommit"] = _head(cwd)
@@ -12411,6 +12563,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     if shell and batch_version(cwd, app, asked=(batch.get("plan") or {}).get("asked", ""),
                                                level=batch.get("level") or "fix") != shell:
                         raise BatchError("Release version changed before publication. Rebuild this batch.")
+                if supervised:
+                    _check_supervised_batch(cwd, app, batch, journal=st)
                 if reservation:
                     reservation.publish()
                 # Written before the deploy command starts: from here on the bundle may be live, whether the step
@@ -12418,7 +12572,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 # lock is lost: such a record is never cleared as "before it deployed").
                 st["deployStarted"] = RL._iso(RL._now())
                 _write_local_json(cwd, LEAD_FILE, st)
-                if RL.tools_carry_on() and _catch_up_on():
+                if not supervised and RL.tools_carry_on() and _catch_up_on():
                     # Every deploy of a leader, not only one main_moved found main ahead for: release tools may reach
                     # isabi main while the deploy command itself runs (its seed and schema steps take minutes before
                     # its claim in the lock). The word changes nothing by itself: the deploy command and the claim
@@ -12445,11 +12599,13 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                         if enforce and key != "deploy":
                             reservation.check()
                         with _PowerWatch() as pw:
+                            if supervised and key in ("deploy", "push:app", "push:site"):
+                                _check_supervised_batch(cwd, app, batch, journal=st)
                             rc = _lead_exec(run_unit, log, unit_env, cwd)
                         if enforce:
                             reservation.check()
                         on_bat = pw.seen and unit["step"] in POWER_STEPS
-                        if rc != 0 and key == "push:app" and _catch_up_on() and carry_tries < 2:   # noqa: PLR2004
+                        if rc != 0 and key == "push:app" and not supervised and _catch_up_on() and carry_tries < 2:   # noqa: PLR2004
                             carry_tries += 1
                             head_before = _head(app)
                             again = main_moved(key, lock)
@@ -13544,6 +13700,8 @@ def _exact_drive_step(cwd: Path, app: Path, waiting: list[dict], *, holder: str,
         head = _find(line_now, head["id"]) or {}   # as the line has it now: a mark is written on this very reading
         if head.get("state") != "waiting":
             return "lead"
+        if _supervised(head):
+            return "lead"  # the driver checks the original proof and trees. Never replace the ticket on a new main.
         t = head.get("ticket")
         if not isinstance(t, dict) or t.get("waived"):
             return "lead"   # the owner's --no-ticket word: there is no preflight to run again
@@ -13769,6 +13927,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     _sleep(max(0, poll_s))
                     continue
                 if not _hold_pick(cwd, app, waiting, flush_window=flush_window):
+                    if any(_supervised(e) and not _held(e) and not is_window_held(e) for e in waiting):
+                        return "HELD", ("Supervised release held. Check the original host, review expiry, main revisions "
+                                        "and shared commits. Reconcile before resubmitting.")
                     windowed_held = [e for e in waiting if _has_ticket(e) and is_window_held(e)]
                     if windowed_held and not any(_has_ticket(e) and not _held(e) and not is_window_held(e) for e in waiting):
                         earliest = min((str(e.get("windowAfter") or "") for e in windowed_held if e.get("windowAfter")), default="?")
@@ -15069,7 +15230,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("status", help="the release lock and the line")
     s.add_argument("--json", action="store_true")
-    sh = sub.add_parser("ship", help="join the line; lead the batch when nothing is releasing, else wait for your batch")
+    sh = sub.add_parser("ship", allow_abbrev=False, help="join the line; lead the batch when nothing is releasing, else wait for your batch")
     _add_ship_args(sh)
     sh.add_argument("--version", default="", help="shell version for the batch if you lead it (default: one step above live "
                                                   "and main at the level its changes need; never lower than that)")
@@ -15083,13 +15244,10 @@ def main(argv: list[str] | None = None) -> int:
     sh.add_argument("--no-keepalive", action="store_true",
                     help="legacy no-op (waiting entries stay eligible up to 7 days without heartbeats)")
     sh.add_argument("--preflight-first", action="store_true",
-                    help="check, then ship, in this one command: run this change's full preflight here first and, only if "
-                         "it passes, join the line with exactly the commits that were checked (the branches are read "
-                         "before, after, and by the join itself; a branch that moved is refused, nothing in line is "
-                         "replaced). It prints REQUEST: <token>. Not with --force or --no-ticket. Without this flag "
-                         "nothing changes. Use plain ship for the guarded tools lane. For an unattended release (the "
-                         "session may end before it joins) submit it instead: python build/release_continuity.py submit "
-                         "--thread <uuid> --holder ... --app-branch ... --summary ... --change fix [--gate ...]")
+                    help="full checks before joining. New THEO requests register with the host (THEO_REVIEW_PACKET "
+                         "required). Confirm pickup with release_continuity.py status TOKEN. Use plain ship for tools.")
+    sh.add_argument("--attended", action="store_true",
+                    help="stay here for a new --preflight-first shipment, without host supervision")
     sh.add_argument("--request", default="", metavar="TOKEN",
                     help="with --preflight-first: the token an earlier run of this same command printed, to carry that "
                          f"request on after it was cut off instead of starting a second one (kept {SHIP_REQUEST_MAX_AGE_H} "
@@ -15256,7 +15414,7 @@ def main(argv: list[str] | None = None) -> int:
                                           no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
                                           windowed=args.windowed, urgent=args.urgent, priority=args.priority,
                                           tools_lane=not args.no_tools_lane, preflight_first=args.preflight_first,
-                                          request=args.request)
+                                          request=args.request, **({"attended": True} if args.attended else {}))
             finally:
                 _SHIP_WILL_LEAD[0] = False
             if state == "LEADER" and not _LAST_SHIP_TOOLS_LANE[0]:
@@ -15271,6 +15429,8 @@ def main(argv: list[str] | None = None) -> int:
                 if lead_note:
                     msg = f"{msg} {lead_note}"
             print(f"RESULT: {state}: {msg}")
+            if state == "REGISTERED":
+                return 4  # ownership is a separate status check, never infer it from submission
             if _LAST_SHIP_TOOLS_LANE[0]:   # never in the line: no entry to keep alive, no batch to lead
                 if state == "WAITING":
                     print("Run the same ship command again to keep waiting (nothing is held meanwhile).")
