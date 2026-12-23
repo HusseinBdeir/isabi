@@ -667,6 +667,85 @@ class Continuity(unittest.TestCase):
                     self.assertEqual([e["id"] for e in c.rb._hold_pick(q.site, q.app, q.line(), record_holds=True)], [other])
                     self.assertEqual(c.read(c.directory(q.token_id) / c.PUBLICATION_HOLD)["reason"], "shared")
 
+    def test_driver_releases_predeploy_hold(self):
+        for reason in ("deploy_failed", "disabled", "evidence", "main_moved", "trees"):
+            for expired in (False, True):
+                with self.subTest(reason=reason, expired=expired), joined() as q:
+                    if reason == "deploy_failed":
+                        q.refuse = lambda k: k == "deploy"
+                        q.lead()
+                        q.lead()
+                    else:
+                        c.publication_stopped(q.only(), reason)
+                    other = q.add("d")
+                    active = [True]
+                    q.lock["expiresAt"] = "2026-12-18T18:00:00Z" if expired else "2099-01-01T00:00:00Z"
+
+                    def release(*args, **kwargs):
+                        active[0] = False
+
+                    def lead(*args, **kwargs):
+                        self.assertFalse(active[0])
+                        picked = c.rb._hold_pick(q.site, q.app, q.line(), record_holds=True)
+                        self.assertEqual([e["id"] for e in picked], [other])
+                        return dict(state="SHIPPED", entries=[other])
+
+                    with patch.multiple(c.rb.RL, held_by_me=lambda *a: True, release=Mock(side_effect=release),
+                                        read_remote_lock=lambda cwd: ("sha", q.lock) if active[0] else ("", {})), patch.multiple(
+                            c.rb, _unmark=Mock(), _reset_batch_worktrees=Mock(), _spawn_lead=Mock(side_effect=lead),
+                            _recheck_gates_set_aside=Mock(), _main_red_note=Mock(return_value="")):
+                        state, _ = c.rb.drive(q.site, holder="driver", batches=1, quiet=True, exact_first=False, auto_drop=True)
+                        self.assertEqual(state, "DONE")
+                        c.rb.RL.release.assert_called_once()
+                        c.rb._spawn_lead.assert_called_once()
+                        self.assertFalse(c.rb._local_json(q.site, c.rb.BATCH_FILE))
+
+    def test_driver_preserves_possible_deployment(self):
+        for cause in ("started", "deployed", "claim", "busy"):
+            with self.subTest(cause=cause), joined() as q:
+                c.publication_stopped(q.only(), "disabled")
+                journal = dict(lockId="driver", done=["deploy"] if cause == "deployed" else [])
+                if cause == "started":
+                    journal["deployStarted"] = "unknown"
+                if cause == "claim":
+                    q.lock["deployed"].append(dict(sha=q.heads["site"]))
+                c.rb._write_local_json(q.site, c.rb.LEAD_FILE, journal)
+                busy = patch.object(c.rb, "_lead_claim", side_effect=c.rb.BatchError("busy")) if cause == "busy" else contextlib.nullcontext()
+                with busy, patch.multiple(c.rb.RL, held_by_me=lambda *a: True, read_remote_lock=lambda cwd: ("sha", q.lock)), patch.multiple(
+                        c.rb, abort=Mock(side_effect=AssertionError("unsafe handback")), _auto_recover=Mock(return_value=None),
+                        _cap_lock_ttl_on_predeploy_fail=Mock(return_value=None), _spawn_lead=Mock(return_value=dict(state="FAILED"))):
+                    state, _ = c.rb.drive(q.site, holder="driver", batches=1, quiet=True, exact_first=False, auto_drop=True)
+                    self.assertEqual(state, "FAILED")
+                    self.assertEqual(c.rb._local_json(q.site, c.rb.LEAD_FILE), journal)
+
+    def test_offline_push_readback(self):
+        for step in ("push:app", "push:site"):
+            for cause in ("arrived", "refused", "still_offline", "moved"):
+                with self.subTest(step=step, cause=cause), joined() as q:
+                    q.refuse = lambda k: k == step and cause != "arrived" and q.actions.count(step) == 1
+                    q.exit_code = lambda k: int(k == step and cause == "arrived")
+
+                    def fetch(repo):
+                        if q.actions and q.actions[-1] == step:
+                            raise c.rb.BatchError("offline")
+
+                    with patch.object(c.rb, "_fetch_main", fetch):
+                        self.assertEqual(q.lead()[0], "FAILED")
+                    self.assertEqual(c.rb._local_json(q.site, c.rb.LEAD_FILE)["readBackPush"], step)
+                    if cause in ("still_offline", "moved"):
+                        if cause == "moved":
+                            q.remote_heads[step.split(":")[1]] = "f" * 40
+                        offline = patch.object(c.rb, "_fetch_main", fetch) if cause == "still_offline" else contextlib.nullcontext()
+                        with offline, self.assertRaises(c.rb.BatchError):
+                            q.lead()
+                        self.assertEqual(c.read(c.directory(q.token_id) / c.PUBLICATION_HOLD)["reason"], "push_uncertain")
+                    else:
+                        q.lead()
+                        self.assertEqual(q.actions[-1], "done")
+                        self.assertEqual(q.remote_heads, q.heads)
+                    self.assertEqual(q.actions.count(step), 2 if cause == "refused" else 1)
+                    self.assertEqual(q.actions.count("deploy"), 1)
+
     def test_publication_time_budget(self):
         for cause in ("expired", "short", "off"):
             with self.subTest(cause=cause), joined() as q:

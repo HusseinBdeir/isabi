@@ -11901,8 +11901,10 @@ def _publication_stop(batch, reason):
 def _publication_failure(cwd, app, batch, st, key, rc):
     """Reconcile a returned failure under the original lock. Never replay an interrupted command."""
     reason = "deploy_uncertain" if key == "deploy" else "push_uncertain"
+    reading = key != "deploy" and rc > 0
     try:
         current, fresh = _leading(cwd)
+        reading = False
         if (current["lockId"] != batch["lockId"] or fresh.get("lockId") != batch["lockId"]
                 or rc < 0 or RL.minutes_left(fresh) <= 0):
             raise BatchError("Cannot establish publication outcome.")
@@ -11916,8 +11918,10 @@ def _publication_failure(cwd, app, batch, st, key, rc):
         else:
             kind = key.split(":")[1]
             repo = app if kind == "app" else cwd
+            reading = True
             _fetch_main(repo)
             remote = _main_shas(cwd, app)[kind]
+            reading = False
             if remote == _head(repo):
                 # Even if the transport lost the response, the exact head arrived.
                 # The normal success path clears pendingPush with the done marker.
@@ -11934,9 +11938,44 @@ def _publication_failure(cwd, app, batch, st, key, rc):
             return rc
         _write_json_atomic(RL.git_dir(cwd) / LEAD_FILE, st)
     except (RL.LockError, OSError, ValueError, KeyError, RuntimeError):
-        pass
+        if reading:
+            # A positive exit confirms the command returned. Preserve the fence and
+            # allow one more read on the next lead, never a blind repeat of a write.
+            st["readBackPush"] = key
+            _write_json_atomic(RL.git_dir(cwd) / LEAD_FILE, st)
+            return rc
     _publication_stop(batch, reason)
     return rc
+
+
+def _read_back_push(cwd, app, batch, st, lock):
+    """Resolve a returned push once under the lead claim. A crash without an exit stays fenced."""
+    key = st["readBackPush"]
+    try:
+        expected = "push:site" if "push:app" in st["done"] else "push:app"
+        if (key != expected or key != st.get("pendingPush") or "deploy" not in st["done"]
+                or key in st["done"] or RL.minutes_left(lock) <= 0):
+            raise BatchError("Unexpected push journal.")
+        kind = key.split(":")[1]
+        repo = app if kind == "app" else cwd
+        _fetch_main(repo)
+        remote = _main_shas(cwd, app)[kind]
+        resolved = {k: v for k, v in st.items() if k not in ("pendingPush", "readBackPush")}
+        if remote == _head(repo):
+            resolved["done"] = [*st["done"], key]
+        elif remote == batch["base"][kind] and key not in st.get("publicationRetries", []):
+            resolved["publicationRetries"] = [*st.get("publicationRetries", []), key]
+        else:
+            raise BatchError("Push refused twice or main moved.")
+        _check_supervised_batch(cwd, app, batch, journal=resolved, lock=lock)
+        if _local_json(cwd, LEAD_FILE) != st:
+            raise BatchError("Push journal changed.")
+        _write_json_atomic(RL.git_dir(cwd) / LEAD_FILE, resolved)
+        st.clear()
+        st.update(resolved)
+    except (RL.LockError, OSError, ValueError, KeyError, RuntimeError):
+        _publication_stop(batch, "push_uncertain")
+        raise BatchError("Push still uncertain. Reconcile both mains with the live version.") from None
 
 
 def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False, journal=None, lock=None) -> None:
@@ -12111,6 +12150,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             if not finishing and (prior.get("deployStarted") or RL.last_deploy(lock)):
                 _publication_stop(batch, "deploy_uncertain")
             raise BatchError("Supervised publication cannot skip checks or repeat an uncertain deploy. Reconcile first.")
+        if prior.get("readBackPush"):
+            _read_back_push(cwd, app, batch, prior, lock)
         _check_supervised_batch(cwd, app, batch, journal=prior, lock=lock)
         if finishing:
             units = [u for u in units if u["key"] in ("push:app", "push:site", "done")]
@@ -13451,6 +13492,51 @@ def _moved_back_count(cwd: Path) -> int:
     return count if count >= 0 else MOVED_BACK_MAX
 
 
+def _give_back_held(cwd, *, say):
+    """Yield only a known stopped solo batch, with no evidence publication could have begun."""
+    batch = _local_json(cwd, BATCH_FILE)
+    if not batch.get("reviewedHeads") or len(batch.get("entries") or []) != 1:
+        return False
+    entry = batch["entries"][0]
+    if not _supervised(entry):
+        return False
+    import release_continuity as continuity
+
+    d = continuity.directory(entry["request"]["token"])
+    if not (d / continuity.PUBLICATION_HOLD).exists():
+        return False
+    try:
+        claim = _lead_claim(cwd)
+    except BatchError:
+        return False
+    try:
+        if _local_json(cwd, BATCH_FILE) != batch:
+            return False
+        continuity._publication_identity(entry)
+        hold = continuity.read(d / continuity.PUBLICATION_HOLD)
+        if (hold.get("entryId") != entry["id"] or hold.get("token") != d.name
+                or hold.get("reason") not in ("deploy_failed", "disabled", "evidence", "main_moved", "trees", "shared")):
+            return False
+        journal = _local_json(cwd, LEAD_FILE)
+        if journal.get("lockId") == batch.get("lockId") and (
+                journal.get("deployStarted") or journal.get("pendingPush") or journal.get("deployedRequest")
+                or set(journal.get("done") or []) & {"deploy", "push:app", "push:site", "done"}):
+            return False
+        lock_sha, lock = RL.read_remote_lock(cwd)
+        if (not lock_sha or not batch.get("lockId") or lock.get("lockId") != batch["lockId"]
+                or not RL.held_by_me(lock, cwd) or lock.get("deployed") != []):
+            return False
+        abort(cwd, quiet=True)
+        if _local_json(cwd, BATCH_FILE):
+            raise BatchError("Could not clear the held batch. Reconcile before continuing.")
+        if journal.get("lockId") == batch["lockId"]:
+            _write_local_json(cwd, LEAD_FILE, None)
+        say("[drive] supervised release held before deployment. Returned the batch to the line.")
+        return True
+    finally:
+        claim.unlink(missing_ok=True)
+
+
 def _give_back_moved(cwd: Path, res: dict, *, say) -> tuple[bool, str]:
     """drive --auto-drop, after lead stopped a batch before its deploy because a main moved under it (`main_moved`:
     what main gained was not checks only, or it was isabi main, so lead's carry-on could not take it in). Running any
@@ -13971,6 +14057,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
         try:
             lock_sha, lock = RL.read_remote_lock(cwd)
             own = _own_batch(cwd, lock_sha, lock)
+            if own and own[0] == "LEADER" and auto_drop and _give_back_held(cwd, say=say):
+                post_commit_reruns = auto_drops = 0
+                continue
             if own and own[0] == "LEADER" and auto_drop and _trees_off(_local_json(cwd, BATCH_FILE) or {}):
                 # A command that rewrites the trees was cut off (_trees_off): they are not the batch on record.
                 say(f"[drive] {_trees_off(_local_json(cwd, BATCH_FILE) or {})}: giving the batch back to the line")
@@ -14181,6 +14270,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
         else:
             step = str(res.get("step") or "")
             moved_note = ""
+            if auto_drop and state == "FAILED" and _give_back_held(cwd, say=say):
+                post_commit_reruns = auto_drops = 0
+                continue
             if auto_drop and state == "FAILED" and res.get("main_moved"):
                 # Ahead of the run-on below: a main that moved stays moved, so running the deploy again only meets it
                 # again. Nothing of the batch live: it goes back to the line and the next one is led (_give_back_moved).
