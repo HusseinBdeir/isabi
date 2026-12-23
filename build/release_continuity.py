@@ -33,6 +33,7 @@ STORE = HOME / "isabi-ship-requests"
 HOST = socket.gethostname()
 THREAD = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 TOKEN = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{12}")
+PUBLICATION_HOLD = "publication-hold.json"
 read = rb._read_json_file
 write = rb._write_json_atomic
 
@@ -196,7 +197,8 @@ def submit(thread, command, *, pilot=False):
     require(THREAD.fullmatch(thread), "Use the original full THEO thread ID.")
     require(not rb._theo_ship() or rb._ship_thread() == thread, "Use the original THEO session to submit.")
     require(mode() == "on" or (pilot and mode() == "observe"),
-            "No submission. Host disabled or observing. Use --pilot only for an approved pilot.")
+            "No submission. Host disabled or observing. Use --pilot only for an approved pilot, "
+            "or ship --preflight-first --attended for an explicitly attended release.")
     validate(command)
     parts = rb._ship_request_parts(ROOT, rb.app_root(ROOT), command["app_branch"], command["site_branch"])
     require(parts and not rb._tools_lane_by_name(ROOT, parts), "Nothing eligible. Use plain ship for tools.")
@@ -224,6 +226,7 @@ def submit(thread, command, *, pilot=False):
                         and receipt.get("commandDigest") == command_digest(command) and receipt.get("parts") == parts
                         and receipt.get("intent") == other.get("intent") == intent
                         and other.get("expiresAt") == evidence["expiresAt"]
+                        and not (manifest.parent / PUBLICATION_HOLD).exists()
                         and not (manifest.parent / "cancel.json").exists() and not receipt.get("ended")
                         and read(manifest.parent / "runner.json").get("state") != "blocked"
                         and prior.get("state") not in ("cancelled", "blocked", "verified")
@@ -297,21 +300,61 @@ def publication(entry, manifest):
                 digest=manifest["reviewDigest"], controls=command_digest(controls))
 
 
-def check_publication(entry):
-    """The driver compares the remote row with the private authorization frozen at join."""
-    request = entry["request"]
-    require(isinstance(request.get("token"), str), "Missing supervised request identity.")
+def _record_hold(d, entry_id, reason):
+    """Publish once, even with concurrent drivers. The first signal stays until parent reconciliation."""
+    path = d / PUBLICATION_HOLD
+    if path.exists():
+        return
+    tmp = d / (PUBLICATION_HOLD + "." + uuid.uuid4().hex)
+    try:
+        with tmp.open("x", encoding="utf-8") as f:
+            json.dump(dict(token=d.name, entryId=entry_id, reason=reason, at=ms()), f)
+        os.link(tmp, path)
+    except FileExistsError:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def check_publication(entry, *, mains=None, record_hold=False, deployed=False, remaining_ms=0):
+    """Only a known local request may receive a hold. Acknowledged deploys can only finish their pushes."""
+    request = entry.get("request")
+    require(isinstance(request, dict) and isinstance(request.get("token"), str), "Missing supervised request identity.")
     d = directory(request["token"])
     job, rc, evidence = (read(d / name) for name in ("supervise.json", "receipt.json", "review.json"))
-    require(mode() in ("on", "pilot " + d.name) and job.get("v") == rc.get("v") == 1
-            and job.get("host") == HOST and job.get("token") == rc.get("token") == d.name
-            and rc.get("stage") in ("JOINING", "JOINED") and rc.get("entryId") == entry["id"] and not rc.get("ended")
+    review = request.get("review")
+    require(job.get("host") == HOST and job.get("token") == rc.get("token") == d.name
+            and isinstance(review, dict) and review.get("host") == HOST
+            and rc.get("entryId") and rc["entryId"] == entry.get("id")
+            and THREAD.fullmatch(str(job.get("threadId"))) and rc.get("ownerThread") == job["threadId"],
+            "Unknown supervised release identity.")
+    require(not (d / PUBLICATION_HOLD).exists(), "Publication held for parent reconciliation.")
+    reason = "evidence"
+    try:
+        if not deployed and mode() not in ("on", "pilot " + d.name):
+            reason = "disabled"
+            raise rb.BatchError("Supervised publication disabled.")
+        require(rb._has_ticket(entry, deployed=deployed), "Supervised ticket missing or expired.")
+        _check_evidence(d, entry, job, rc, evidence, deployed, remaining_ms)
+        if mains is not None and mains != evidence["main"]:
+            reason = "main_moved"
+            raise rb.BatchError("Main moved. Rebuild and review the integrated candidate.")
+    except (rb.BatchError, OSError, ValueError, KeyError, TypeError):
+        if record_hold and not deployed:
+            _record_hold(d, entry["id"], reason)
+        raise rb.BatchError("Supervised publication held. Reconcile the original request before proceeding.") from None
+
+
+def _check_evidence(d, entry, job, rc, evidence, deployed, remaining_ms):
+    request = entry["request"]
+    require(job.get("v") == rc.get("v") == 1 and rc.get("stage") in ("JOINING", "JOINED") and not rc.get("ended")
             and request.get("at") == rc.get("requestedAt") and rc.get("intent") == job.get("intent")
             and command_digest(job.get("command")) == rc.get("commandDigest")
-            and rc.get("ownerThread") == job.get("threadId") and not (d / "cancel.json").exists()
+            and not (d / "cancel.json").exists()
             and job.get("reviewDigest") == rc.get("reviewDigest") == command_digest(evidence)
             and type(job.get("createdAt")) is int and type(job.get("expiresAt")) is int
-            and job["expiresAt"] == evidence.get("expiresAt") and job["createdAt"] <= ms() < job["expiresAt"]
+            and job["expiresAt"] == evidence.get("expiresAt") and job["createdAt"] <= ms()
+            and (deployed or ms() + remaining_ms < job["expiresAt"])
             and evidence.get("main") == entry["ticket"].get("main")
             and job.get("parts") == rc.get("parts") == {k: entry[k] for k in ("app", "site") if k in entry}
             and request.get("review") == rc.get("publication") == publication(entry, job),
@@ -342,7 +385,9 @@ def status(token):
     fresh = (matched and type(observed) is int and type(job.get("createdAt")) is int
              and job["createdAt"] <= observed <= now and now - observed <= 120000
              and type(next_at) is int and next_at >= observed)
-    if cancelled:
+    if (d / PUBLICATION_HOLD).exists():
+        phase = "blocked"
+    elif cancelled:
         phase = "cancelled"
     elif not registered:
         phase = "invalid"
@@ -378,25 +423,18 @@ def status(token):
                                 nextAt=next_at if matched and type(next_at) is int else None))
 
 
-def run(token):
+def run(token, *, launcher_pid=None):
     """Host-only adapter. It can check and join, never lead or deploy."""
     d = directory(token)
     manifest = read(d / "supervise.json")
     command = manifest.get("command") or {}
     evidence = read(d / "review.json")
     result = d / "runner.json"
+    worker = None
+    deadline = None
 
-    def guard(entry_id=None):
+    def check_request(entry_id):
         rc = read(d / "receipt.json")
-        owner = read(d / "supervisor.json")
-        # During the host's launch callback observedAt can still refer to a previous check.
-        # launchedAt is a start fence only. Public pickup waits for the host to acknowledge its worker.
-        starting = owner.get("state") == "waiting" and owner.get("launching") is True
-        stamp = owner.get("launchedAt" if starting else "observedAt")
-        require(matching_owner(manifest, owner)
-                and (starting or (owner.get("state") == "checking" and checker_recorded(manifest, owner, ms())))
-                and type(stamp) is int and manifest["createdAt"] <= stamp <= ms() <= stamp + 120000,
-                "Host stopped or ownership lost.")
         require(manifest.get("v") == 1 and manifest.get("token") == token and manifest.get("host") == HOST
                 and manifest.get("cwd") == str(ROOT) and read(d / "supervise.json") == manifest
                 and all(manifest.get(k) == rc.get(k) for k in ("v", "token", "intent", "parts", "reviewDigest"))
@@ -407,28 +445,61 @@ def run(token):
                 and rb._ship_request_intent(**command) == rc.get("intent"), "Request mismatch.")
         require(not rc.get("ended") and rc.get("entryId") == entry_id
                 and (not entry_id or rc.get("stage") == "JOINING"), "Handoff already planned or request ended.")
-        require(not (d / "cancel.json").exists() and mode() in ("on", "pilot " + token)
+        require(not (d / "cancel.json").exists() and not (d / PUBLICATION_HOLD).exists()
+                and mode() in ("on", "pilot " + token)
                 and manifest["createdAt"] <= ms() < manifest["expiresAt"], "Stopped, disabled or expired.")
 
-    def recheck():
-        guard()
+    def guard(entry_id=None, *, joining=False):
+        nonlocal deadline, worker
+        while True:
+            check_request(entry_id)
+            owner = read(d / "supervisor.json")
+            now = ms()
+            starting = owner.get("state") == "waiting" and owner.get("launching") is True
+            stamp = owner.get("launchedAt" if starting else "observedAt")
+            require(matching_owner(manifest, owner) and not owner.get("probeSince")
+                    and type(stamp) is int and manifest["createdAt"] <= stamp <= now,
+                    "Host stopped or ownership lost.")
+            if owner.get("state") == "checking":
+                require(not owner.get("launching") and not owner.get("unconfirmedWatch")
+                        and now - stamp <= 120000 and checker_recorded(manifest, owner, now)
+                        and (launcher_pid is None or owner["worker"]["pid"] == launcher_pid)
+                        and (worker is None or owner["worker"] == worker), "Host stopped or ownership lost.")
+                worker = owner["worker"]
+                return
+            # A launch is sufficient to start checks. Joining always needs the matching acknowledged worker.
+            if starting and not joining and worker is None and now - stamp <= 120000:
+                return
+            room = owner.get("state") == "waiting" and owner.get("reason") in (
+                "Release room unavailable. Waiting for fresh evidence.",
+                "Release room unreachable. Check host network and relay.")
+            require(joining and not entry_id and (room or starting), "Host stopped or ownership lost.")
+            # One shared wait budget before planning the write. The Hub alone can restore ownership.
+            if deadline is None:
+                deadline = rb._mono() + 120
+            remaining = min(deadline - rb._mono(), (manifest["expiresAt"] - now) / 1000)
+            require(remaining > 0, "Host acknowledgement unavailable. Reconcile before joining.")
+            rb._sleep(min(2, remaining))
+
+    def recheck(*, joining=False):
+        guard(joining=joining)
         validate(command)
         require(verify_review(manifest["threadId"], command, manifest["parts"], evidence["path"]) == evidence,
                 "Review changed. Parent must obtain a fresh verdict.")
-        guard()
+        guard(joining=joining)
 
     def before_write(entry):
         ticket = entry.get("ticket")
         require(ticket and ticket.get("main") == evidence["main"], "Ticket used another base. Review again.")
         final_inputs(command, manifest["parts"], evidence)
-        guard(entry["id"])
+        guard(entry["id"], joining=True)
         return publication(entry, manifest)
 
     @contextlib.contextmanager
     def before_join():
-        recheck()
+        recheck(joining=True)
         with exclusive(d / "join.lock"):
-            guard()
+            guard(joining=True)
             yield before_write
 
     with exclusive(d / "run.lock"):
@@ -487,7 +558,7 @@ def main():
                 and supervisor.get("token") == d.name
                 and (supervisor.get("launching") or supervisor.get("state") == "checking"),
                 "Host launch evidence is missing. Use status to check the request.")
-        run(d.name)
+        run(d.name, launcher_pid=launcher["pid"])
     elif action == "cancel":
         cancel(args["token"])
         print("Stopped before join. An active test may finish.")

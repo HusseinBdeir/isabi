@@ -413,6 +413,8 @@ LEAD_LOG_DIR = "isabi-release-lead-logs"   # in this worktree's git dir: one log
 LEAD_PID_FILE = "isabi-release-lead.pid"   # in this worktree's git dir: the one `lead` running here
 LEAD_RENEW_S = 600      # `lead` renews the release lock this often while a step runs
 LEAD_POLL_S = 15        # ...and looks at the running step this often
+DEPLOY_TIMEOUT_S = 2400
+DEPLOY_REVIEW_MS = (DEPLOY_TIMEOUT_S + LEAD_POLL_S) * 1000
 DRIVE_BUSY_MAX = 30     # `drive` gives up after this many batches in a row that another session took first
 LEAD_RESULT_ENV = "ISABI_LEAD_RESULT_FILE"         # `drive` reads each batch's outcome from this file
 SHIP_LEAD_ENV = "ISABI_SHIP_LEAD"   # "off": a ship that becomes LEADER only takes the lock (as before 2026-12-10; --no-lead)
@@ -4223,11 +4225,11 @@ def _hold_order(waiting: list[dict], *, company: list[str] | tuple[str, ...] = (
 
 def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] | tuple[str, ...] = (),
                fetch: bool = True, flush_window: bool = False, now: dt.datetime | None = None,
-               window_company: bool = False) -> list[dict]:
+               window_company: bool = False, record_holds: bool = False) -> list[dict]:
     """_hold_pick_core plus Asia/Beirut twice-daily release window gating for `--windowed` entries.
     Non-windowed entries always lead ahead of window-held entries; `--solo` window-held entries wait for the window."""
     snap_now = now if now is not None else RL._now()
-    picked = _hold_pick_core(cwd, app, waiting, company=company, fetch=fetch, now=snap_now)
+    picked = _hold_pick_core(cwd, app, waiting, company=company, fetch=fetch, now=snap_now, record_holds=record_holds)
     if not picked or flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1":
         return picked
     solo_win_ids = {e["id"] for e in picked if e.get("solo") and is_window_held(e, now=snap_now)}
@@ -4244,7 +4246,7 @@ def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] 
 
 
 def _hold_pick_core(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] | tuple[str, ...] = (),
-                    fetch: bool = True, now: dt.datetime | None = None) -> list[dict]:
+                    fetch: bool = True, now: dt.datetime | None = None, record_holds: bool = False) -> list[dict]:
     """_hold_order, and what it leaves behind stays behind whole: a change that shares unreleased commits with a held
     change that is not taken (it is --solo, or has no new company) waits with it, or that change's commits would go
     live through it while its own entry is still held. No git work at all while no held change is left behind.
@@ -4254,19 +4256,33 @@ def _hold_pick_core(cwd: Path, app: Path, waiting: list[dict], *, company: list[
     # would go live through that one, its own gates never run). The change it is built on, and a sibling, do not wait.
     snap_now = now if now is not None else RL._now()
     # Treat an expired or displaced approval like a missing ticket. A dependent change cannot carry it either.
-    mains = None
-    if any(_supervised(e) for e in waiting):
+    refused = set()
+    supervised = [e for e in waiting if _supervised(e)]
+    if supervised:
+        import release_continuity as continuity
+
         if fetch:
             for repo in (cwd, app):
                 _fetch_main(repo)
         mains = _main_shas(cwd, app)
+        # A concurrent take must not latch a new hold against the current leader's in-flight deployment.
+        active_lock = None
+        if record_holds and fetch and any(e.get("batch") for e in supervised):
+            active_lock = RL.read_remote_lock(cwd)[1].get("lockId")
+        for entry in supervised:
+            try:
+                active = active_lock and active_lock == (entry.get("batch") or {}).get("lockId")
+                continuity.check_publication(entry, mains=mains, record_hold=record_holds and fetch and not active,
+                                             remaining_ms=DEPLOY_REVIEW_MS)
+            except (RL.LockError, OSError, ValueError, RuntimeError):
+                # Local proof failures affect only this request and changes built on it.
+                refused.add(entry["id"])
         # Ordinary --solo may include other entries sharing a commit. Keep such a group behind together,
         # allowing unrelated sessions to lead normally.
         tied = {e["id"] for group in _share_groups(cwd, app, waiting, fetch=fetch)
                 if len(group) > 1 and any(_supervised(x) for x in group) for e in group}
         waiting = [e for e in waiting if e["id"] not in tied]
-    no_ticket = [e for e in waiting if not _has_ticket(e) or
-                 (_supervised(e) and mains is not None and e["request"]["review"].get("main") != mains)]
+    no_ticket = [e for e in waiting if e["id"] in refused or not _has_ticket(e)]
     no_ids = {e["id"] for e in no_ticket}
     order = _hold_order([e for e in waiting if e["id"] not in no_ids], company=company, now=snap_now)
     if not order:
@@ -5307,7 +5323,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
     pre_now = RL._now()
-    if not _hold_pick(cwd, app, _waiting(read_line(cwd), now=pre_now), flush_window=flush_window, now=pre_now):
+    if not _hold_pick(cwd, app, _waiting(read_line(cwd), now=pre_now), flush_window=flush_window, now=pre_now,
+                      record_holds=True):
         if not quiet:
             print("Nothing is waiting in the line that can be led now (see status for changes that are held, windowed, or that "
                   "wait for their entry ticket: python build/release_batch.py preflight ...).")
@@ -5329,7 +5346,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         for repo in (cwd, app):
             _fetch_main(repo)
         take_now = RL._now()
-        fresh = _hold_pick(cwd, app, _waiting(line, now=take_now), flush_window=flush_window, now=take_now)  # a held change never stands in the way: last, or not at all
+        fresh = _hold_pick(cwd, app, _waiting(line, now=take_now), flush_window=flush_window, now=take_now,
+                           record_holds=True)
         cap = batch_cap(max_changes, len(fresh))
         own_ids = set(_local_json(cwd, JOINED_FILE))
         plan = _version_plan(cwd, app, version)
@@ -5376,7 +5394,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
                     _reset_batch_worktrees(cwd, _batch_branch(lock))
                     line = read_line(cwd)
                     take_now = RL._now()
-                    fresh = _hold_pick(cwd, app, _waiting(line, now=take_now), flush_window=flush_window, now=take_now)
+                    fresh = _hold_pick(cwd, app, _waiting(line, now=take_now), flush_window=flush_window, now=take_now,
+                                       record_holds=True)
                     cap = batch_cap(max_changes, len(fresh))
                     _groups, solo_ids = _solo_group_ids(cwd, app, fresh)
                     pool, solo, solo_notes = _solo_rule(cwd, app, fresh, own_ids)
@@ -5426,7 +5445,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
                 _reset_batch_worktrees(cwd, _batch_branch(lock))
                 line = read_line(cwd)
                 take_now = RL._now()
-                fresh = _hold_pick(cwd, app, _waiting(line, now=take_now), flush_window=flush_window, now=take_now)
+                fresh = _hold_pick(cwd, app, _waiting(line, now=take_now), flush_window=flush_window, now=take_now,
+                                   record_holds=True)
                 cap = batch_cap(max_changes, len(fresh))
                 pool, solo, solo_notes = _solo_rule(cwd, app, fresh, own_ids)
                 prov = SV.highest(str((e.get("change") or {}).get("kind") or "") for e in pool if isinstance(e.get("change"), dict))
@@ -7324,12 +7344,12 @@ def _void_text(void: dict) -> str:
             f"{str(void.get('why') or 'a step failed')[:200]}")
 
 
-def _has_ticket(e: dict) -> bool:
+def _has_ticket(e: dict, *, deployed=False) -> bool:
     if _supervised(e):
         request = e.get("request")
         review = request.get("review") if isinstance(request, dict) else None
         return bool(isinstance(review, dict) and review.get("host") == socket.gethostname()
-                    and type(review.get("expiresAt")) is int and RL._now().timestamp() * 1000 < review["expiresAt"]
+                    and type(review.get("expiresAt")) is int and (deployed or RL._now().timestamp() * 1000 < review["expiresAt"])
                     and e.get("solo") is True and _ticket_full(e.get("ticket")) and not e["ticket"].get("waived")
                     and e["ticket"].get("supervised") is True)
     return not _tickets_on() or bool(e.get("ticket"))
@@ -10908,7 +10928,7 @@ def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None,
         {"step": "commit", "key": "commit", "label": "commit the synced bundle in isabi"},
         # deploy_cloudflare.py writes the deploy into the lock itself: no renewal from here while it runs.
         {"step": "deploy", "key": "deploy", "label": "python build/deploy_cloudflare.py --pages-only", "cwd": cwd,
-         "argv": [sys.executable, "build/deploy_cloudflare.py", "--pages-only"], "timeout": 2400, "no_renew": True},
+         "argv": [sys.executable, "build/deploy_cloudflare.py", "--pages-only"], "timeout": DEPLOY_TIMEOUT_S, "no_renew": True},
         {"step": "push", "key": "push:app", "label": "isabi-app: git push origin HEAD:main", "cwd": app,
          "argv": ["git", "push", "-q", RL.REMOTE, "HEAD:main"], "timeout": 600, "no_renew": True},
         {"step": "push", "key": "push:site", "label": "isabi: git push origin HEAD:main", "cwd": cwd,
@@ -11864,7 +11884,7 @@ def _lead_claim(cwd: Path) -> Path:
     raise BatchError(f"could not write {p}")
 
 
-def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False, journal=None) -> None:
+def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False, journal=None, lock=None) -> None:
     """A solo group can still share commits. Require exactly one approved entry and the full preflight trees.
     Only sync's generated site commit and this driver's own acknowledged pushes can advance those heads."""
     import release_continuity as continuity
@@ -11873,26 +11893,39 @@ def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False,
     if len(entries) != 1 or not _supervised(entries[0]):
         raise BatchError("A supervised request must ship alone. Review the combined candidate first.")
     entry = entries[0]
+    st = journal or {}
+    done_steps = st.get("done", [])
+    deployed = "deploy" in done_steps
+    # The lock records a claim *before* upload. Only the same driver's successful deploy plus that claim
+    # authorizes completion after expiry. Never infer a pass from a claim or retry an unacknowledged push.
+    if st.get("pendingPush") or (deployed and (
+            not st.get("deployStarted") or st.get("lockId") != batch["lockId"]
+            or (lock or {}).get("lockId") != batch["lockId"]
+            or (RL.last_deploy(lock) or {}).get("sha") != st.get("siteAfterCommit")
+            or st.get("deployedRequest") != entry.get("request")
+            or [step for step in done_steps if step in ("commit", "deploy", "push:app", "push:site")] not in (
+                ["commit", "deploy"], ["commit", "deploy", "push:app"], ["commit", "deploy", "push:app", "push:site"]))):
+        raise BatchError("Unconfirmed supervised publication. Reconcile the lock, live release and pushes.")
     token = (entry.get("request") or {}).get("token")
     matches = [e for e in read_line(cwd) if e["id"] == entry["id"] or (e.get("request") or {}).get("token") == token]
     current = matches[0] if len(matches) == 1 and matches[0]["id"] == entry["id"] else None
-    if (not current or current.get("state") != "waiting" or _held(current) or not _has_ticket(current)
+    if (not current or current.get("state") != "waiting" or _held(current)
             or (current.get("batch") or {}).get("lockId") != batch["lockId"]
             or any(current.get(k) != entry.get(k) for k in ("request", "app", "site", "ticket", "solo", "gates", "change"))):
         raise BatchError("Supervised queue entry changed or expired. Reconcile the release before continuing.")
-    continuity.check_publication(current)
-    main = current["request"]["review"]["main"]
-    if batch.get("base") != main or not _pass_env_clean(app):
+    main = batch.get("base")
+    if not isinstance(main, dict) or not _pass_env_clean(app):
         raise BatchError("Supervised batch base or verification environment changed.")
-    st = journal or {}
-    done_steps = st.get("done", [])
     expected = dict(main)
     for kind, repo in (("app", app), ("site", cwd)):
         _fetch_main(repo)
         if "push:" + kind in done_steps:
             expected[kind] = _head(repo)
-    if _main_shas(cwd, app) != expected:
-        raise BatchError("Main moved outside this supervised release. Stop and reconcile. A new base needs review.")
+    mains = _main_shas(cwd, app)
+    if not _has_ticket(current, deployed=deployed) or mains != expected:
+        continuity.check_publication(current, deployed=deployed, mains=None if deployed else mains,
+                                     record_hold=not deployed)
+        raise BatchError("Supervised ticket or mains changed. Reconcile the original request.")
     heads = {"site": _head(cwd), "app": _head(app)}
     if "commit" not in done_steps:
         if _trees_key(cwd, app)[0] != current["ticket"]["key"]:
@@ -11911,8 +11944,10 @@ def _check_supervised_batch(cwd: Path, app: Path, batch: dict, *, capture=False,
                 or _out(["diff", "--name-only", "--no-renames", parent, "HEAD", "--", ".",
                          f":(exclude){SITE_GENERATED_DIR}/", f":(exclude){SITE_GENERATED_FILE}"], cwd)):
             raise BatchError("Only the sync bundle may change after the reviewed trees were checked.")
-    if heads != approved or not _has_ticket(current):
-        raise BatchError("Supervised heads changed or review expired. Nothing further is authorized.")
+    continuity.check_publication(current, deployed=deployed, mains=None if deployed else mains,
+                                 record_hold=not deployed, remaining_ms=DEPLOY_REVIEW_MS)
+    if heads != approved or main != current["request"]["review"]["main"]:
+        raise BatchError("Supervised heads or mains changed. Nothing further is authorized.")
 
 
 def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from_step: str, retries: int, quiet: bool,
@@ -12010,15 +12045,19 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     # by hand on the batch branch) starts again from the gates: a pass says nothing about a batch that changed.
     st = _local_json(cwd, LEAD_FILE)
     supervised = bool(batch.get("reviewedHeads")) or any(_supervised(e) for e in batch["entries"])
+    finishing = False
     if supervised:
         prior = st if st.get("lockId") == batch["lockId"] else {}
+        finishing = "deploy" in prior.get("done", [])
         if (from_step or prior.get("byHand") or prior.get("caughtUp")
-                or ((prior.get("deployStarted") or RL.last_deploy(lock)) and "deploy" not in prior.get("done", []))):
+                or ((prior.get("deployStarted") or RL.last_deploy(lock)) and not finishing)):
             raise BatchError("Supervised publication cannot skip checks or repeat an uncertain deploy. Reconcile first.")
-        _check_supervised_batch(cwd, app, batch, journal=prior)
+        _check_supervised_batch(cwd, app, batch, journal=prior, lock=lock)
+        if finishing:
+            units = [u for u in units if u["key"] in ("push:app", "push:site", "done")]
     enforce = bool(reservation and reservation.enforced)
     if reservation:
-        if enforce and (from_step == "push" or RL.last_deploy(lock)
+        if enforce and not finishing and (from_step == "push" or RL.last_deploy(lock)
                         or (st.get("lockId") == batch["lockId"] and (st.get("deployStarted") or "deploy" in st.get("done", [])))):
             raise BatchError("Publication may already have started. Reconcile live, the lock and both mains before resuming.")
         # Only the executing child with the existing production lock can adopt.
@@ -12030,6 +12069,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     elif same:
         same = (st.get("heads") or {}).get("site") == heads["site"]
     if not same:
+        if finishing:
+            raise BatchError("Supervised journal changed. Reconcile the published release.")
         if st.get("lockId") == batch["lockId"] and st.get("done"):
             say("[lead] the batch changed since the last run here (a drop, or a commit on the batch branch): every step runs again.")
         # A deploy command started under this same lock may have written before it failed (seeds and the schema come
@@ -12324,8 +12365,12 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         batch, lock = _leading(cwd)  # still this batch's lock? (raises when it was lost or taken over)
         if supervised != (bool(batch.get("reviewedHeads")) or any(_supervised(e) for e in batch["entries"])):
             raise BatchError("Supervised batch identity changed under the driver.")
-        if supervised and not _has_ticket(batch["entries"][0]):
-            raise BatchError("Supervised review is no longer valid. Stop and reconcile.")
+        if supervised:
+            if len(batch["entries"]) != 1 or batch["lockId"] != st["lockId"] or batch["entries"][0]["id"] != ids[0]:
+                raise BatchError("Supervised batch changed under the driver.")
+            if "deploy" not in st["done"] and not _has_ticket(batch["entries"][0]):
+                _check_supervised_batch(cwd, app, batch, journal=st, lock=lock)
+                raise BatchError("Supervised review is no longer valid. Stop and reconcile.")
         if unit["step"] == "static" and ("commit" in st["done"] or RL.last_deploy(lock)):
             # A record written by a lead from before the static step, resumed after its commit or deploy: these checks
             # belong before the commit only. Run now, a failure would stop a batch that may be live, at a step that
@@ -12512,6 +12557,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             if ok:
                 st["siteAfterCommit"] = _head(cwd)
         elif key == "done":
+            if supervised:
+                _check_supervised_batch(cwd, app, batch, journal=st, lock=lock)
             done(cwd, quiet=quiet)
             if reservation:
                 # --from push can mark deploy done by hand. A journal entry by
@@ -12570,8 +12617,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 # Written before the deploy command starts: from here on the bundle may be live, whether the step
                 # then passes, fails after its upload, or is cut off with the PC (drive reads it when this batch's
                 # lock is lost: such a record is never cleared as "before it deployed").
-                st["deployStarted"] = RL._iso(RL._now())
-                _write_local_json(cwd, LEAD_FILE, st)
+                if not supervised:
+                    st["deployStarted"] = RL._iso(RL._now())
+                    _write_local_json(cwd, LEAD_FILE, st)
                 if not supervised and RL.tools_carry_on() and _catch_up_on():
                     # Every deploy of a leader, not only one main_moved found main ahead for: release tools may reach
                     # isabi main while the deploy command itself runs (its seed and schema steps take minutes before
@@ -12600,8 +12648,22 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                             reservation.check()
                         with _PowerWatch() as pw:
                             if supervised and key in ("deploy", "push:app", "push:site"):
-                                _check_supervised_batch(cwd, app, batch, journal=st)
+                                _check_supervised_batch(cwd, app, batch, journal=st, lock=lock)
+                                if _local_json(cwd, LEAD_FILE) != json.loads(json.dumps(st)):
+                                    raise BatchError("Supervised journal changed before publication. Reconcile first.")
+                                if key == "deploy":
+                                    if RL.last_deploy(lock) or st.get("deployStarted"):
+                                        raise BatchError("Deployment may have started. Reconcile before proceeding.")
+                                    st["deployStarted"] = RL._iso(RL._now())
+                                else:
+                                    if "deploy" not in st["done"]:
+                                        raise BatchError("No acknowledged deployment for this push.")
+                                    st["pendingPush"] = key
+                                _write_json_atomic(RL.git_dir(cwd) / LEAD_FILE, st)
                             rc = _lead_exec(run_unit, log, unit_env, cwd)
+                            if (supervised and key in ("deploy", "push:app", "push:site")
+                                    and _local_json(cwd, LEAD_FILE) != json.loads(json.dumps(st))):
+                                raise BatchError("Supervised journal changed during publication. Reconcile first.")
                         if enforce:
                             reservation.check()
                         on_bat = pw.seen and unit["step"] in POWER_STEPS
@@ -12741,6 +12803,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                        step=unit["step"], key=key, log=str(log), version=shell, entries=ids,
                        culprit_id=str(e.get("id") or ""), no_start=no_start)
         st["done"].append(key)
+        if supervised and key == "deploy":
+            st["deployedRequest"] = batch["entries"][0]["request"]
+        if supervised and key in ("push:app", "push:site"):
+            st.pop("pendingPush", None)
         st["secs"][key] = secs
         uq = round(float(unit.get("_queued_secs") or 0.0), 1)
         if uq >= 1.0:
@@ -12761,7 +12827,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 say(f"[lead] note: {label} is not kept as a pass (the trees are not as they were when the batch started, "
                     "or a gate is set aside on this PC)")
         if key != "done":
-            _write_local_json(cwd, LEAD_FILE, st)
+            if supervised and "deploy" in st["done"]:
+                _write_json_atomic(RL.git_dir(cwd) / LEAD_FILE, st)
+            else:
+                _write_local_json(cwd, LEAD_FILE, st)
             say(f"[lead] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''}{'; ' + note if note else ''})")
             if answers and (batch.get("probe") or {}).get("peeled"):
                 if tries > 1:  # it failed here too before it passed: this pass singles nobody out
@@ -13926,7 +13995,7 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     say(f"[drive] {len(waiting)} waiting; this PC runs on battery: no batch is taken until it is on AC")
                     _sleep(max(0, poll_s))
                     continue
-                if not _hold_pick(cwd, app, waiting, flush_window=flush_window):
+                if not _hold_pick(cwd, app, waiting, flush_window=flush_window, record_holds=True):
                     if any(_supervised(e) and not _held(e) and not is_window_held(e) for e in waiting):
                         return "HELD", ("Supervised release held. Check the original host, review expiry, main revisions "
                                         "and shared commits. Reconcile before resubmitting.")

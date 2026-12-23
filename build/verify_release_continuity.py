@@ -49,9 +49,22 @@ def fixture():
 
         q.check = Mock(side_effect=check)
         q.heads = dict(q.main(), app=q.head["wt/a"])
+
+        def acknowledge_launch(seconds):
+            # The Hub replay invokes Python synchronously inside its fake launch callback. Simulate the
+            # acknowledgement which a real asynchronous launcher writes while its child is checking.
+            assert c.HOME != home and c.HOME == Path.home() / ".theo"
+            records = [p for p in c.STORE.glob("*/supervisor.json") if c.read(p).get("launching")]
+            assert len(records) == 1
+            path = records[0]
+            owner = c.read(path)
+            owner.pop("launching")
+            owner.pop("unconfirmedWatch", None)
+            c.write(path, dict(owner, state="checking", worker=dict(pid=42, startedAt=c.ms()), observedAt=c.ms()))
+
         with patch.object(Path, "home", return_value=q.root), patch.multiple(
                 c, ROOT=q.site, HOME=home, STORE=home / "isabi-ship-requests", packet_path=packet_path,
-                review_command=q.check, workspace_heads=lambda: q.heads):
+                review_command=q.check, workspace_heads=lambda: q.heads), patch.object(c.rb, "_sleep", acknowledge_launch):
             yield q
 
 
@@ -80,6 +93,7 @@ def joined():
         q.remote_heads = q.main()
         q.dirty, q.outside = "", ""
         q.actions = []
+        q.lock = dict(lockId="driver", deployed=[])
         q.after = lambda key: None
         units = [dict(key=k, step=k.split(":")[0], label=k) for k in
                  ("commit", "deploy", "push:app", "push:site", "done")]
@@ -94,6 +108,8 @@ def joined():
             assert c.rb.RL.TOOLS_DEPLOY_ENV not in env
             key = unit["key"]
             q.actions.append(key)
+            if key == "deploy":
+                q.lock["deployed"].append(dict(sha=q.heads["site"]))
             if key.startswith("push:"):
                 kind = key.split(":")[1]
                 q.remote_heads[kind] = q.heads[kind]
@@ -114,11 +130,11 @@ def joined():
             return q.remote(argv, repo)
 
         q.lead = lead
-        with patch.multiple(c.rb.RL, last_deploy=lambda lock: None, minutes_left=lambda lock: 60), patch.multiple(
+        with patch.multiple(c.rb.RL, minutes_left=lambda lock: 60), patch.multiple(
                 c.rb, _main_shas=lambda *args: q.remote_heads,
                 _head=lambda repo: q.heads["app" if repo == q.app else "site"],
                 _out=git,
-                _leading=lambda cwd: (q.batch, dict(lockId="driver")), _lead_units=Mock(return_value=units),
+                _leading=lambda cwd: (q.batch, q.lock), _lead_units=Mock(return_value=units),
                 _compute_tier_plan=Mock(return_value=None), _synced_shell=Mock(return_value=(True, "")),
                 _lead_commit=commit, _lead_exec=execute, done=lambda *a, **kw: q.actions.append("done"),
                 _catch_up=Mock(side_effect=AssertionError("cannot merge another main")),
@@ -156,7 +172,7 @@ class Continuity(unittest.TestCase):
         with fixture() as q:
             mode = c.HOME / "release-continuity-mode"
             mode.unlink()
-            with self.assertRaises(c.rb.BatchError):
+            with self.assertRaisesRegex(c.rb.BatchError, "--attended"):
                 c.submit(THREAD, COMMAND)
             token = c.submit(THREAD, COMMAND, pilot=True)
             heartbeat(token)
@@ -187,8 +203,88 @@ class Continuity(unittest.TestCase):
             heartbeat(token, state="waiting", worker=None, launching=True, observedAt=previous, launchedAt=c.ms())
             self.assertFalse(c.status(token)["pickupConfirmed"])
             q.pf.side_effect = v._passes_now(q)
-            c.run(token)
+
+            def acknowledge(seconds):
+                self.assertFalse(q.rows)
+                v._later(q, seconds)
+                heartbeat(token)
+
+            with patch.object(c.rb, "_sleep", side_effect=acknowledge) as wait:
+                c.run(token, launcher_pid=42)
+            wait.assert_called_once()
             self.assertEqual(q.only()["request"]["token"], token)
+
+    def test_join_room_recovery(self):
+        with fixture() as q:
+            token = admitted()
+            d = c.directory(token)
+            worker = c.read(d / "supervisor.json")["worker"]
+
+            def passed(*args, **kwargs):
+                result = v._passes_now(q)(*args, **kwargs)
+                heartbeat(token, state="waiting", worker=worker, unconfirmedWatch=dict(obs=1),
+                          reason="Release room unavailable. Waiting for fresh evidence.")
+                return result
+
+            def restore(seconds):
+                self.assertFalse(q.rows)
+                self.assertEqual(c.read(d / "receipt.json")["stage"], "TICKET")
+                v._later(q, seconds)
+                if q.t >= 120:
+                    heartbeat(token, worker=worker)
+
+            q.pf.side_effect = passed
+            with patch.multiple(c.rb, _mono=lambda: q.t, _sleep=restore):
+                c.run(token, launcher_pid=42)
+            self.assertEqual(q.t, 120)
+            q.pf.assert_called_once()
+            self.assertEqual(q.only()["request"]["token"], token)
+
+    def test_join_wait_stops(self):
+        for cause in ("timeout", "blocked", "cancel", "off", "expired", "replaced", "stale", "wrong", "moved"):
+            with self.subTest(cause=cause), fixture() as q:
+                token = admitted()
+                d = c.directory(token)
+                worker = c.read(d / "supervisor.json")["worker"]
+
+                def passed(*args, **kwargs):
+                    result = v._passes_now(q)(*args, **kwargs)
+                    heartbeat(token, state="waiting", worker=worker,
+                              reason="Release room unreachable. Check host network and relay.")
+                    return result
+
+                def stop(seconds):
+                    self.assertFalse(q.rows)
+                    v._later(q, seconds)
+                    if cause == "timeout":
+                        self.assertLessEqual(q.t, 180)
+                    elif cause == "blocked":
+                        heartbeat(token, state="blocked")
+                    elif cause == "cancel":
+                        c.cancel(token)
+                    elif cause == "off":
+                        (c.HOME / "release-continuity-mode").write_text("off")
+                    elif cause == "expired":
+                        q.at(86400)
+                    elif cause == "replaced":
+                        heartbeat(token, worker=dict(worker, pid=43))
+                    elif cause == "stale":
+                        q.at(200)
+                        heartbeat(token, worker=worker, observedAt=c.ms() - 121000)
+                    elif cause == "wrong":
+                        heartbeat(token, worker=worker, binding="other")
+                    elif cause == "moved":
+                        q.base += 1
+                        heartbeat(token, worker=worker)
+
+                q.pf.side_effect = passed
+                with patch.multiple(c.rb, _mono=lambda: q.t, _sleep=stop), self.assertRaises(c.rb.BatchError):
+                    c.run(token)
+                self.assertEqual(q.t, 180 if cause == "timeout" else 62)
+                q.pf.assert_called_once()
+                self.assertFalse(q.rows)
+                self.assertNotIn("entryId", c.read(d / "receipt.json"))
+                self.assertEqual(c.read(d / "runner.json")["state"], "blocked")
 
     def test_no_weaker_resume(self):
         with fixture() as q:
@@ -346,6 +442,69 @@ class Continuity(unittest.TestCase):
             self.assertEqual([e["id"] for e in c.rb._hold_pick(q.site, q.app, q.line())], [other])
             self.assertFalse(c.rb._supervised(q.rows[other]))
 
+    def test_local_publication_hold(self):
+        for cause, reason in (("site", "main_moved"), ("app", "main_moved"), ("off", "disabled"),
+                              ("packet", "evidence"), ("expired", "evidence")):
+            with self.subTest(cause=cause), joined() as q:
+                row = q.only()
+                del row["batch"]
+                c.rb._write_local_json(q.site, c.rb.BATCH_FILE, None)
+                ordinary = q.add("d")
+                d = c.directory(q.token_id)
+                hold = d / "publication-hold.json"
+                mode = c.HOME / "release-continuity-mode"
+                packet = Path(c.packet_path())
+                if cause == "off":
+                    mode.write_text("off")
+                elif cause == "packet":
+                    c.write(packet, dict(q.packet, generation=2))
+                elif cause == "expired":
+                    q.at(86400)
+                else:
+                    q.remote_heads[cause] = "f" * 40
+                before = q.line()
+                for fetch in (True, False):
+                    picked = c.rb._hold_pick(q.site, q.app, q.line(), fetch=fetch)
+                    self.assertEqual([e["id"] for e in picked], [ordinary])
+                    self.assertFalse(hold.exists())
+                # The driver hands the unrelated work to lead. No lock or queue mutation in this fixture.
+                now = c.ms()
+                with patch.object(c.rb, "_spawn_lead", return_value={"state": "SHIPPED", "entries": [ordinary]}):
+                    state, _ = c.rb.drive(q.site, holder="driver", batches=1, quiet=True, exact_first=False)
+                self.assertEqual(state, "DONE")
+                self.assertEqual(q.line(), before)
+                self.assertEqual(c.read(hold), dict(token=q.token_id, entryId=row["id"], reason=reason, at=now))
+                saved = hold.stat().st_mtime_ns
+                mode.write_text("on")
+                c.write(packet, q.packet)
+                q.remote_heads = q.main()
+                q.at(120)
+                heartbeat(q.token_id, state="queued", entryId=row["id"])
+                picked = c.rb._hold_pick(q.site, q.app, q.line(), record_holds=True)
+                self.assertEqual([e["id"] for e in picked], [ordinary])
+                self.assertEqual(hold.stat().st_mtime_ns, saved)
+                self.assertEqual(c.status(q.token_id)["supervisor"]["state"], "blocked")
+                self.assertFalse(c.status(q.token_id)["pickupConfirmed"])
+                with self.assertRaises(c.rb.BatchError):
+                    c.check_publication(row)
+
+    def test_take_hold_identity(self):
+        for unknown in ("foreign", "entry", "token", "known"):
+            with self.subTest(unknown=unknown), joined() as q:
+                row = q.only()
+                del row["batch"]
+                c.rb._write_local_json(q.site, c.rb.BATCH_FILE, None)
+                if unknown == "foreign":
+                    row["request"]["review"]["host"] = "foreign"
+                elif unknown == "entry":
+                    row["id"] = "other"
+                elif unknown == "token":
+                    row["request"]["token"] = "../bad"
+                q.remote_heads = q.main(1)
+                self.assertFalse(c.rb.take(q.site, holder="driver", quiet=True)["entries"])
+                c.rb.RL.acquire.assert_not_called()
+                self.assertEqual((c.directory(q.token_id) / c.PUBLICATION_HOLD).exists(), unknown == "known")
+
     def test_publication_refused(self):
         for cause in ("mixed", "base", "moved", "parts", "trees", "gates", "ticket", "missing", "manual",
                       "expired", "hold", "packet", "cancel", "off", "uncertain", "solo", "host", "duplicate"):
@@ -397,13 +556,15 @@ class Continuity(unittest.TestCase):
     def test_late_publication_refused(self):
         for point, expected in (("commit", ["commit"]), ("deploy", ["commit", "deploy"]),
                                 ("push:app", ["commit", "deploy", "push:app"])):
-            for cause in ("main", "expired", "heads", "dirty", "outside"):
+            for cause in ("main", "heads", "dirty", "outside", "row", "packet"):
                 with self.subTest(point=point, cause=cause), joined() as q:
                     def after(key):
                         if key != point:
                             return
-                        if cause == "expired":
-                            q.at(86400)
+                        if cause == "row":
+                            q.only()["gates"] = ["different"]
+                        elif cause == "packet":
+                            Path(c.packet_path()).unlink()
                         elif cause == "main":
                             q.remote_heads["site"] = "f" * 40
                         elif cause == "heads":
@@ -417,6 +578,81 @@ class Continuity(unittest.TestCase):
                     with self.assertRaises(c.rb.BatchError):
                         q.lead()
                     self.assertEqual(q.actions, expected)
+
+    def test_publication_time_budget(self):
+        for cause in ("expired", "short", "off"):
+            with self.subTest(cause=cause), joined() as q:
+                def stop(key):
+                    if key == "commit":
+                        if cause == "off":
+                            (c.HOME / "release-continuity-mode").write_text("off")
+                        else:
+                            q.at(86400 if cause == "expired" else 86400 - 2400)
+                q.after = stop
+                with self.assertRaises(c.rb.BatchError):
+                    q.lead()
+                self.assertEqual(q.actions, ["commit"])
+                self.assertNotIn("deployStarted", c.rb._local_json(q.site, c.rb.LEAD_FILE))
+
+    def test_finish_acknowledged_deploy(self):
+        for cause in ("expired", "off"):
+            for stop in ("", "deploy", "push:app"):
+                with self.subTest(cause=cause, stop=stop), joined() as q:
+                    def after(key):
+                        if key == "deploy":
+                            if cause == "off":
+                                (c.HOME / "release-continuity-mode").write_text("off")
+                            else:
+                                q.at(86400)
+                            with patch.object(c.rb.RL, "read_remote_lock", return_value=("sha", q.lock)):
+                                self.assertFalse(c.rb._hold_pick(q.site, q.app, q.line(), record_holds=True))
+                            self.assertFalse((c.directory(q.token_id) / c.PUBLICATION_HOLD).exists())
+
+                    def leading(cwd):
+                        if q.actions and q.actions[-1] == stop:
+                            raise KeyboardInterrupt
+                        return q.batch, q.lock
+
+                    q.after = after
+                    if stop:
+                        with patch.object(c.rb, "_leading", leading), self.assertRaises(KeyboardInterrupt):
+                            q.lead()
+                    q.lead()
+                    self.assertEqual(q.actions, ["commit", "deploy", "push:app", "push:site", "done"])
+                    self.assertEqual(q.remote_heads, q.heads)
+
+    def test_changed_deploy_evidence(self):
+        for cause in ("lock", "journal", "claim", "worker"):
+            with self.subTest(cause=cause), joined() as q:
+                def after(key):
+                    if key != "deploy":
+                        return
+                    if cause == "lock":
+                        q.lock["lockId"] = "other"
+                    elif cause == "claim":
+                        q.lock["deployed"][0]["sha"] = "f" * 40
+                    elif cause == "worker":
+                        q.lock["deployed"].clear()
+                    else:
+                        c.rb._write_local_json(q.site, c.rb.LEAD_FILE, dict(lockId="other"))
+                q.after = after
+                with self.assertRaises(c.rb.BatchError):
+                    q.lead()
+                self.assertEqual(q.actions, ["commit", "deploy"])
+
+    def test_ambiguous_write_never_replayed(self):
+        for point in ("deploy", "push:app", "push:site"):
+            with self.subTest(point=point), joined() as q:
+                def interrupted(key):
+                    if key == point:
+                        raise KeyboardInterrupt
+                q.after = interrupted
+                with self.assertRaises(KeyboardInterrupt):
+                    q.lead()
+                actions = list(q.actions)
+                with self.assertRaises(c.rb.BatchError):
+                    q.lead()
+                self.assertEqual(q.actions, actions)
 
     def test_missing_pickup(self):
         with fixture() as q:
