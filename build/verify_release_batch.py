@@ -646,6 +646,7 @@ def _check_refresh_ownership():
 
 
 _REAL_JOIN = RB.join   # the fixture queue stubs join; the request cases below run the real one
+_REAL_PREFLIGHT = RB.preflight
 
 
 @contextlib.contextmanager
@@ -1113,6 +1114,115 @@ def _slot_gave_up(q, *, real_failure=False):
     return run
 
 
+@contextlib.contextmanager
+def _offline_gate(q, *, interrupt=False):
+    """Run the browser-free preflight unit. Fake the trees and gate child, keep the clock, retry and receipt logic."""
+    import sync_app as sync
+
+    def units(site, app, *args, **kw):
+        put(site / "build/sync_app.py", text(BUILD / "sync_app.py"))
+        return []  # preflight inserts its own browser-free unit
+
+    def execute(unit, log, env, site):
+        assert unit["key"] == RB.BROWSER_FREE_KEY and not unit["retry"]
+        limit = int(unit["env"][sync.GATE_TIMEOUT_ENV])
+        assert limit == 1200
+        if interrupt:
+            put(log, "1/123 offline checks complete\n")
+            _later(q, 180)
+            raise KeyboardInterrupt
+
+        # One poll spans the full budget on the fake clock. No child is started or killed.
+        child = Mock()
+
+        def communicate(timeout):
+            if not stopped.called:
+                _later(q, limit)
+                raise subprocess.TimeoutExpired("fixture", timeout)
+            return "", ""
+
+        child.communicate.side_effect = communicate
+        clock = types.SimpleNamespace(monotonic=lambda: getattr(q, "t", 0), time=lambda: RL._now().timestamp())
+        gate = "build/verify_release_data_only.py"
+        with patch.object(sync.GC, "time", clock), patch.object(sync.GC, "kill_tree") as stopped, \
+                patch("subprocess.Popen", return_value=child) as launched:
+            result = sync._exec_gate_retrying("isabi", gate, "python", limit, "")
+        launched.assert_called_once()
+        stopped.assert_called_once_with(child)
+        put(log, "\n".join(result["stderr_lines"]))
+        assert result["no_retry"] and result["timed_out"] and result["waited_secs"] == 0
+        assert RB._unit_failed_gate(unit, log=log) == ("isabi/" + gate, False, True)
+        return result["rc"]
+
+    with patch.object(RL, "_fetch_main"), patch.multiple(
+            RB, _reservation=lambda cwd: None, _can_wsl_merge=Mock(return_value=False), _run=Mock(),
+            _head=lambda repo: q.main()["app" if repo.name == "isabi-app" else "site"],
+            _merge_entry=Mock(return_value=(True, "", [], False)), _bump=Mock(), _ensure_min_sync_shell_window=Mock(),
+            _compute_batch_scope=Mock(return_value={}), _compute_tier_plan=Mock(return_value=None),
+            _trees_key=Mock(return_value=("", {})), _lead_units=units, _lead_exec=execute):
+        previous, q.pf.side_effect = q.pf.side_effect, _REAL_PREFLIGHT
+        try:
+            yield
+        finally:
+            q.pf.side_effect = previous
+
+
+def _check_continuity_stranded():
+    with _request_line() as q:
+        # Synthetic UTC timeline. Only the 1/123 progress and the turn ending three minutes later are incident anchors.
+        q.ship_at = "2026-12-22T19:02:00Z"
+        q.at(0)
+        with _offline_gate(q):
+            state, first = q.req(), q.token()
+        failed = q.receipt(first)
+        check(state == "FAILED" and failed.get("ended", {}).get("state") == "FAILED"
+              and failed.get("preflight") == "FAILED" and not q.rows
+              and q.req(request=first) == "FAILED" and q.pf.call_count == 1,
+              f"foreground: {failed['preflightStartAt']} to {failed['preflightEndAt']} verify_release_data_only.py "
+              "exhausted 1200s: terminal failure, no browser retry or join")
+        _later(q, 60)
+        with _offline_gate(q, interrupt=True):
+            try:
+                q.req()
+            except KeyboardInterrupt:
+                pass
+            else:
+                raise AssertionError("expected interrupted preflight")
+        token, rc = q.token(), q.receipt()
+        interrupted = os.environ[NOW]
+        _later(q, 1200)
+        folder = q.root / "requests" / token
+        check(token != first and q.receipt(first) == failed and rc["parts"] == failed["parts"]
+              and rc["stage"] == "PREFLIGHT" and not {"preflightEndAt", "entryId", "ended", "ownerThread"} & rc.keys()
+              and not any((folder / name).exists() for name in ("supervise.json", "supervisor.json", "runner.json"))
+              and not q.rows and q.receipt(token) == rc and q.pf.call_count == 2,
+              f"foreground: fresh request {rc['preflightStartAt']}, interrupted {interrupted} after 1/123, "
+              f"still PREFLIGHT at {os.environ[NOW]}, no handoff or queue entry")
+
+
+def _check_continuity_routes():
+    import release_continuity as continuity
+
+    thread = "abcd1234-2222-4444-aaaa-012345678901"
+    for key in RB.SHIP_THREAD_ENV:
+        with _request_line() as q, patch.dict(os.environ, {key: thread}), \
+                patch.multiple(continuity, ROOT=q.site, HOME=q.root, STORE=q.root / "requests"):
+            check(q.req(change="fix") == "REFUSED" and not q.pf.called and not q.rows,
+                  f"{key}: unavailable host never falls back to a foreground shipment")
+    with _request_line() as q, patch.dict(os.environ, {"CODEX_THREAD_ID": thread}):
+        q.pf.side_effect = _slot_gave_up(q)
+        state, token = q.req(attended=True), q.token()
+        check(state == "WAITING" and q.receipt()["ownerThread"] == thread and not q.rows
+              and not (q.root / "requests" / token / "supervise.json").exists(),
+              "attended: new foreground receipt names its original thread for reporting only")
+        q.pf.side_effect = _passes_now(q)
+        check(q.req(request=token) == "WAITING" and q.only()["request"]["token"] == token
+              and q.receipt()["ownerThread"] == thread,
+              "attended: --request resumes the original foreground receipt, without submission")
+        check(q.req(request=" ") == "REFUSED" and q.req(attended=True, preflight_first=False) == "REFUSED",
+              "empty continuation or unrelated attended flags do not start work")
+
+
 def _check_continuity_slot_proof():
     with tempfile.TemporaryDirectory(prefix="isabi-slot-proof-") as tmp:
         def proven(body, rc=1, step="main"):
@@ -1309,6 +1419,8 @@ def _check_continuity_intent():
 
 
 def check_release_continuity() -> None:
+    _check_continuity_stranded()
+    _check_continuity_routes()
     _check_continuity_slot_proof()
     _check_continuity_admission()
     _check_continuity_join_window()
