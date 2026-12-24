@@ -56,13 +56,13 @@ def check_isolation(root):
     raise AssertionError("Reinitialization was accepted")
 
 
-def test(root):
+def test(root, scenario):
     check_isolation(root)
     app, a, x = setup(root, "isabi-app")
     site, b, y = setup(root, "isabi")
     assert git(site, "config", "--local", "core.hooksPath") == ".git/hooks"
     assert git(app, "config", "--local", "maintenance.auto") == "false"
-    with patch.object(rb.RL, "ensure_push_guard"), patch.object(rb, "_tools_lane", return_value=None), patch.object(rb, "ship") as ship:
+    with patch.object(rb, "ISABI_ROOT", site), patch.object(rb.RL, "ensure_push_guard"), patch.object(rb, "_tools_lane", return_value=None), patch.object(rb, "ship") as ship:
         assert rb.main(["ship", "--summary", "fixture", "--holder", "test", "--app-branch", "wt/patch",
                         "--exact", a, b, x, b]) == 3
         ship.assert_not_called()
@@ -79,6 +79,31 @@ def test(root):
           patch.object(rb, "_tools_lane_units", return_value=[]),
           patch.object(rb, "_tools_lane_checks", return_value=("", "")) as checks,
           patch.object(rb, "_log_batch")):
+        if scenario == "paired":
+            assert lane()[0] == "SHIPPED"
+            assert rb._tools_lane_remote_tip(app, "main") == x
+            assert rb._tools_lane_remote_tip(site, "main") == y
+            return
+        if scenario == "partial":
+            push = rb._tools_lane_push
+            calls = []
+            git(site, "checkout", "-q", "main")
+            git(site, "commit", "-q", "--allow-empty", "-m", "concurrent change")
+            other = git(site, "rev-parse", "HEAD")
+
+            def after_first(wt, tip, **kw):
+                calls.append(tip)
+                result = push(wt, tip, **kw)
+                if tip == x:
+                    git(site, "push", "-q", "origin", "main")
+                return result
+
+            with patch.object(rb, "_tools_lane_push", side_effect=after_first):
+                status, note = lane()
+            assert status == "MOVED" and x in note and calls == [x], (status, note, calls)
+            assert rb._tools_lane_remote_tip(app, "main") == x
+            assert rb._tools_lane_remote_tip(site, "main") == other
+            return
         assert lane((a, b, y, x))[0] == "MOVED"
         assert lane((a, "0"*40, x, y))[0] == "MOVED"
         checks.assert_not_called()
@@ -101,5 +126,9 @@ def test(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as temp:
-        test(Path(temp))
+    if not __debug__:
+        raise RuntimeError("Assertions required")
+    for scenario in ("paired", "partial", "single"):
+        with tempfile.TemporaryDirectory() as temp:
+            test(Path(temp), scenario)
+        print("PASS", scenario, flush=True)

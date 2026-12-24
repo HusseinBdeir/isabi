@@ -10326,6 +10326,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
             now_tips = {k: _tools_lane_remote_tip(repos[k], parts[k]["branch"]) for k in tips}
             gone = [k for k in tips if now_tips[k] != parts[k]["sha"]]
             if gone:
+                if exact:
+                    return "MOVED", f"{gone[0]} branch changed or unreadable." + on_main_note()
                 k0 = gone[0]
                 how = (f"now points at {now_tips[k0][:7]}: it was pushed again since this command started" if now_tips[k0]
                        else f"could not be read on {RL.REMOTE} (or is gone)")
@@ -10373,7 +10375,7 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 return "MOVED", f"{kind} main moved during push." + on_main_note()
             if res == "error":
                 raise BatchError(f"{_TOOLS_LANE_LABEL[kind]}: the push to main failed: {' '.join(err.split())[:400]}"
-                                 f"{on_main_note()} Run the same command again.")
+                                 f"{on_main_note()}" + ("" if exact else " Run the same command again."))
             if res == "moved":
                 races += 1
                 # Checks of seconds are run again at once; gates that take minutes (named by the change, the release's
@@ -15737,6 +15739,8 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "exact", None):
             if args.no_tools_lane or getattr(args, "request", "") or getattr(args, "preflight_first", False):
                 ap.error("--exact requires a direct tools lane command")
+            _require_clean(cwd, "isabi")
+            _require_clean(app_root(cwd), "isabi-app")
             result = _tools_lane(cwd, holder=args.holder, app_branch=args.app_branch, site_branch=args.site_branch,
                                  gates=args.gate, push=args.cmd != "preflight", wait_s=getattr(args, "wait", 0),
                                  keep=getattr(args, "keep", False), retries=getattr(args, "retries", 1),

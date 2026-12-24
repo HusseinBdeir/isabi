@@ -60,6 +60,9 @@ def main(argv: list[str] | None = None) -> int:
         check(sync_app.RELEASE_GATES.count(gate) == release_scope._CLIENT_PORTAL_GATES.count(gate) == 1
               and manifest["gates"].get(key, {}).get("kind") == kind, f"{name} in both portal routes as {kind}")
 
+    check(sync_app._gate_tier("isabi-app", "build/verify_bazooka_explorer.mjs") == "light_browser",
+          "Explorer uses a light browser seat")
+
     # Core suites must be present and support filtering cleanly
     for suite_key in (
         "isabi-app/build/verify_mfg.mjs",

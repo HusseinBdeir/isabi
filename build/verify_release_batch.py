@@ -4025,6 +4025,9 @@ def main() -> int:  # noqa: PLR0915
                 os.environ[k] = v
         shutil.rmtree(tmp, ignore_errors=True)
 
+    exact = subprocess.run([sys.executable, "-B", str(BUILD / "verify_tools_exact.py")], cwd=BUILD)
+    check(exact.returncode == 0, "exact tools lane publishes only pinned commits and stops on drift")
+
     failed = [n for ok, n in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     for n in failed:
