@@ -20,6 +20,8 @@ ISABI_ROOT = BUILD_DIR.parent
 if str(BUILD_DIR) not in sys.path:
     sys.path.insert(0, str(BUILD_DIR))
 
+from _fixture_git import fixture_command, configure_fixture  # noqa: E402
+
 import deploy_cloudflare as dc  # noqa: E402
 import release_lock as rl  # noqa: E402
 import sync_app as sa  # noqa: E402
@@ -128,7 +130,8 @@ def _git(repo: pathlib.Path, *args: str, env: dict | None = None) -> str:
 
 def _init_git_repo(repo: pathlib.Path, env: dict) -> None:
     repo.mkdir(parents=True, exist_ok=True)
-    _git(repo, "init", "-q", "-b", "main", env=env)
+    _git(repo, *fixture_command("init", repo), "-q", "-b", "main", env=env)
+    configure_fixture(repo)
     _git(repo, "config", "user.name", "Test User", env=env)
     _git(repo, "config", "user.email", "test@isabi.invalid", env=env)
     _git(repo, "config", "core.autocrlf", "false", env=env)
@@ -294,8 +297,8 @@ def _run_suite() -> int:
         _write_seed_tree(app_src, core_b=core_v1, recs_b=recs_v1, ind_b=ind_v1, dcore_b=dc_b, drecs_b=dr_b, dind_b=di_b)
         origin_sa = base / "origin_sa.git"
         site_sa = base / "site_sa"
-        _git(base, "init", "--bare", "-q", "-b", "main", str(origin_sa))
-        _git(base, "clone", "-q", str(origin_sa), str(site_sa))
+        _git(base, *fixture_command("init"), "--bare", "-q", "-b", "main", str(origin_sa))
+        _git(base, *fixture_command("clone"), "-q", str(origin_sa), str(site_sa))
         for k, v in (("user.name", "T"), ("user.email", "t@i"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")):
             _git(site_sa, "config", k, v)
         _write_seed_tree(site_sa / "app", core_b=b'{"core":0}', recs_b=recs_v1, ind_b=ind_v1, dcore_b=dc_b, drecs_b=dr_b, dind_b=di_b, write_private=False)
@@ -319,8 +322,8 @@ def _run_suite() -> int:
         peer = base / "peer"
         edge_meta_path = base / "meta" / "cloudflare_edge_meta.json"
 
-        _git(base, "init", "--bare", "-q", "-b", "main", str(origin_bare), env=env)
-        _git(base, "clone", "-q", str(origin_bare), str(site), env=env)
+        _git(base, *fixture_command("init"), "--bare", "-q", "-b", "main", str(origin_bare), env=env)
+        _git(base, *fixture_command("clone"), "-q", str(origin_bare), str(site), env=env)
         for k, v in (("user.name", "Test"), ("user.email", "test@isabi.invalid"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")):
             _git(site, "config", k, v, env=env)
 
@@ -666,7 +669,7 @@ def _run_suite() -> int:
             rl.release(site, quiet=True)
 
             # Case 2f: origin/main unreadable -> fail-safe verifies all 3 kinds against R2
-            _git(site, "clone", "-q", str(origin_bare), str(peer), env=env)
+            _git(site, *fixture_command("clone"), "-q", str(origin_bare), str(peer), env=env)
             _git(site, "update-ref", "-d", "refs/remotes/origin/main", env=env)
             r2_get_calls.clear()
             with contextlib.redirect_stdout(io.StringIO()):
@@ -1022,7 +1025,8 @@ def _run_suite() -> int:
                         )
                         idx_p.write_text(re.sub(r"(&(?:amp;)?d=)[0-9a-fA-F]+", rf"\g<1>{ch}", idx_orig), encoding="utf-8")
 
-                    _rt_git(repo_p, "init")
+                    _rt_git(repo_p, *fixture_command("init", repo_p))
+                    configure_fixture(repo_p)
                     _rt_git(repo_p, "config", "user.email", "rt@example.com")
                     _rt_git(repo_p, "config", "user.name", "rt")
                     _rt_git(repo_p, "config", "core.autocrlf", "false")
@@ -1111,7 +1115,8 @@ def _run_suite() -> int:
                     + ";\n",
                     encoding="utf-8",
                 )
-                _rt_git(app_2n, "init")
+                _rt_git(app_2n, *fixture_command("init", app_2n))
+                configure_fixture(app_2n)
                 _rt_git(app_2n, "config", "user.email", "rt@example.com")
                 _rt_git(app_2n, "config", "user.name", "rt")
                 _rt_git(app_2n, "config", "core.autocrlf", "false")
@@ -1145,7 +1150,8 @@ def _run_suite() -> int:
                     + ";\n",
                     encoding="utf-8",
                 )
-                _rt_git(app_2o, "init")
+                _rt_git(app_2o, *fixture_command("init", app_2o))
+                configure_fixture(app_2o)
                 _rt_git(app_2o, "config", "user.email", "rt@example.com")
                 _rt_git(app_2o, "config", "user.name", "rt")
                 _rt_git(app_2o, "config", "core.autocrlf", "false")

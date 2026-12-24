@@ -19,6 +19,8 @@ BUILD = pathlib.Path(__file__).resolve().parent
 ROOT = BUILD.parent
 sys.path.insert(0, str(BUILD))
 
+from _fixture_git import fixture_command, configure_fixture  # noqa: E402
+
 import sync_app as SA  # noqa: E402
 
 FAILED: list[str] = []
@@ -312,7 +314,8 @@ with tempfile.TemporaryDirectory(prefix="min_shell_parity_") as _tmp_dir:
     def _g(*args: str) -> str:
         return subprocess.run(["git", *args], cwd=str(g_repo), env=g_env, capture_output=True, text=True, check=True).stdout.strip()
 
-    _g("init", "-q", "-b", "main")
+    _g(*fixture_command("init", g_repo), "-q", "-b", "main")
+    configure_fixture(g_repo)
     (g_repo / "app").mkdir()
     for p in range(420, 431):
         (g_repo / "app" / "sw.js").write_text(f"const SHELL_CACHE = 'isabi-mfg-v19.6.{p}';\n", encoding="utf-8")

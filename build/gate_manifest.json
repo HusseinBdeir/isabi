@@ -1244,6 +1244,34 @@
       "costSecs": 12,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_bazooka_branches.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_comparison.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_delivery.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_explorer.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 15,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_bazooka_cash_entry.mjs": {
       "covers": "all",
       "views": "all",

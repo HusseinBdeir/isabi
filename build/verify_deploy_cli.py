@@ -25,6 +25,8 @@ LINKEDIN_PY = BUILD_DIR / "make_linkedin.py"
 if str(BUILD_DIR) not in sys.path:
     sys.path.insert(0, str(BUILD_DIR))
 
+from _fixture_git import fixture_command, configure_fixture  # noqa: E402
+
 
 def run_cli(script_path: pathlib.Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -780,10 +782,10 @@ def main() -> int:
         peer_dir = git_base / "peer"
         no_remote_dir = git_base / "no_remote"
 
-        _run_git(git_base, ["init", "--bare", str(origin_bare)], git_env)
+        _run_git(git_base, [*fixture_command("init"), "--bare", str(origin_bare)], git_env)
         _run_git(origin_bare, ["symbolic-ref", "HEAD", "refs/heads/main"], git_env)
 
-        _run_git(git_base, ["clone", str(origin_bare), str(peer_dir)], git_env)
+        _run_git(git_base, [*fixture_command("clone"), str(origin_bare), str(peer_dir)], git_env)
         _run_git(peer_dir, ["checkout", "-B", "main"], git_env)
         (peer_dir / "README.md").write_text("v1\n", encoding="utf-8")
         _run_git(peer_dir, ["add", "README.md"], git_env)
@@ -794,7 +796,7 @@ def main() -> int:
         )
         _run_git(peer_dir, ["push", "-u", "origin", "main"], git_env)
 
-        _run_git(git_base, ["clone", "-b", "main", str(origin_bare), str(work_dir)], git_env)
+        _run_git(git_base, [*fixture_command("clone"), "-b", "main", str(origin_bare), str(work_dir)], git_env)
 
         # Case A: up-to-date checkout passes
         with contextlib.redirect_stdout(io.StringIO()):
@@ -877,7 +879,8 @@ def main() -> int:
 
         # Case F: unreachable/missing origin fails closed (exit 2) unless allow_behind_origin=True
         no_remote_dir.mkdir(parents=True, exist_ok=True)
-        _run_git(no_remote_dir, ["init"], git_env)
+        _run_git(no_remote_dir, [*fixture_command("init", no_remote_dir)], git_env)
+        configure_fixture(no_remote_dir)
         err_f = io.StringIO()
         rc_f = None
         with contextlib.redirect_stderr(err_f):
@@ -907,7 +910,8 @@ def main() -> int:
         dirty_repo.mkdir(parents=True, exist_ok=True)
         non_git_dir.mkdir(parents=True, exist_ok=True)
 
-        _run_git(dirty_repo, ["init"], git_env)
+        _run_git(dirty_repo, [*fixture_command("init", dirty_repo)], git_env)
+        configure_fixture(dirty_repo)
         (dirty_repo / ".gitignore").write_text("exports/\n", encoding="utf-8")
         (dirty_repo / "index.html").write_text("<h1>v1</h1>\n", encoding="utf-8")
         (dirty_repo / "app").mkdir(parents=True, exist_ok=True)

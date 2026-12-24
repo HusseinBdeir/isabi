@@ -10006,11 +10006,24 @@ def _tools_lane_tidy(cwd: Path, asked: dict, holder: str) -> str:
     return (" " + " ".join(notes)) if notes else ""
 
 
+def _exact_drift(repos, bases, named, pushed):
+    """Never substitute replayed or newly published code for a reviewed pair."""
+    for kind, repo in repos.items():
+        expected = pushed.get(kind, bases[kind])
+        if _tools_lane_remote_tip(repo, "main") != expected:
+            return f"{kind} main moved or unreadable (expected {expected})"
+        if kind in named and _tools_lane_remote_tip(repo, named[kind]["branch"]) != named[kind]["sha"]:
+            return f"{kind} branch moved or unreadable"
+    return ""
+
+
 def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: str = "",   # noqa: PLR0911, PLR0912, PLR0915
                 gates: tuple[str, ...] | list[str] = (), push: bool, wait_s: int = 0, poll_s: int | None = None,
-                retries: int = 1, keep: bool = False, quiet: bool = False) -> tuple[str, str] | None:
+                retries: int = 1, keep: bool = False, quiet: bool = False,
+                exact: tuple[str, ...] = ()) -> tuple[str, str] | None:
     """The tools lane (see above). None: this change is not release tools and checks only, or the lane is off; the
     caller carries on as it always did, and nothing was changed. Otherwise (state, message):
+    MOVED    exact mode observed drift, no replay or line fallback
     PASSED   `push` False (preflight): the checks passed; nothing was pushed and no ticket is written
     SHIPPED  the change is on main (pushed here, or main already held the same patches)
     NOTHING  `push` False and main already holds the same patches
@@ -10036,6 +10049,13 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
         return None   # the usual way says what is missing
     repos = {"app": app, "site": cwd}
     asked = {k: b for k, b in (("app", app_branch), ("site", site_branch)) if b}
+    if exact:
+        if len(exact) != 4 or not all(re.fullmatch("[0-9a-f]{40}", s) for s in exact):
+            raise BatchError("--exact needs four full lowercase commit hashes")
+        bases = dict(zip(("app", "site"), exact[:2]))
+        targets = dict(zip(("app", "site"), exact[2:]))
+        if {k for k in bases if bases[k] != targets[k]} != set(asked):
+            raise BatchError("--exact needs one branch for each changed repository")
     if not all(_tools_lane_maybe(repos[k], k, b) for k, b in asked.items()):
         return None
     # Every part named, as the line knows a change (its entry and its ticket are for both halves), and the parts still
@@ -10048,6 +10068,14 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
         named_parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
         if not RL._in(repos[kind], sha, f"{RL.REMOTE}/main"):
             parts[kind] = named_parts[kind]
+    if exact:
+        if any(p["sha"] != targets[k] for k, p in named_parts.items()):
+            return "MOVED", "Branch differs from the reviewed commit"
+        drift = _exact_drift(repos, bases, named_parts, {})
+        if drift:
+            return "MOVED", drift
+        if any(not RL._in(repos[k], bases[k], targets[k]) for k in asked):
+            return "MOVED", "Reviewed commits must descend from both named bases. Replay refused."
     if not parts:
         return None   # everything named is on main already: the usual way says so
     mains = {k: _out(["rev-parse", f"{RL.REMOTE}/main^{{commit}}"], repos[k]) for k in ("app", "site")}
@@ -10122,6 +10150,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
         for a batch; it is only not used)."""
         if not pushed:
             return pre_note
+        if exact:
+            return " Already published: " + str(pushed) + ". Reconcile both mains before another review." + pre_note
         rest = [_TOOLS_LANE_LABEL[k] for k in parts if k not in pushed]
         return (" Already on main from this command: " + ", ".join(f"{_TOOLS_LANE_LABEL[k]} {s[:7]}" for k, s in pushed.items())
                 + "." + (f" Not on main yet: the {' and '.join(rest)} part; the same command again pushes it." if rest else "")
@@ -10142,6 +10172,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
             for repo in (cwd, app):
                 _fetch_main(repo)
             mains = {k: _out(["rev-parse", f"{RL.REMOTE}/main^{{commit}}"], repos[k]) for k in ("app", "site")}
+            if exact and mains != {**bases, **pushed}:
+                return "MOVED", "Main differs from the reviewed base." + on_main_note()
             tips: dict[str, str] = {}
             plans: dict[str, dict] = {}
             clash: tuple[str, dict, str] | None = None
@@ -10150,6 +10182,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 if part is not None and RL._in(repos[kind], part["sha"], f"{RL.REMOTE}/main"):
                     part = None   # it reached main meanwhile, as it is
                 tip, why = _tools_lane_tree(repos[kind], wts[kind], mains[kind], part["sha"] if part else "")
+                if exact and tip != targets[kind]:
+                    return "MOVED", f"{kind} would need replay." + on_main_note()
                 if not tip:
                     clash = clash or (kind, part, why)   # answered once the other part's rule has been read too
                     continue
@@ -10229,6 +10263,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 ci_ran = [u["label"] for u in units if u.get("ci") and not u.get("skip_note")]
                 lane_extra = {**({"browserFree": True} if any(u["key"] == BROWSER_FREE_KEY for u in units) else {}),
                               **({"ownGates": own_ran} if own_ran else {}), **({"ciTests": ci_ran} if ci_ran else {})}
+            if exact and (drift := _exact_drift(repos, bases, named_parts, pushed)):
+                return "MOVED", drift + on_main_note()
             if not push:
                 return "PASSED", (f"{what}: release tools and checks only, and main plus this change passed {n_checks} "
                                   f"check{'s' if n_checks != 1 else ''}. No entry ticket is written, because none is asked "
@@ -10300,6 +10336,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
             for kind in ("app", "site"):   # isabi-app first, as a batch does: a check exists before a tool names it
                 if kind not in tips:
                     continue
+                if exact and (drift := _exact_drift(repos, bases, named_parts, pushed)):
+                    return "MOVED", drift + on_main_note()
                 res, err = _tools_lane_push(wts[kind], tips[kind], lock_id=own_lock)
                 if res == "error":   # cut off, or the answer was lost: did it arrive all the same?
                     try:
@@ -10331,6 +10369,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                                f"as {s[:7]}, and the branch itself was not moved." for k, s in replayed.items() if k in pushed))
                     + pre_note + _tools_lane_tidy(cwd, named_parts, holder))
             kind, res, err = lost
+            if exact and res == "moved":
+                return "MOVED", f"{kind} main moved during push." + on_main_note()
             if res == "error":
                 raise BatchError(f"{_TOOLS_LANE_LABEL[kind]}: the push to main failed: {' '.join(err.split())[:400]}"
                                  f"{on_main_note()} Run the same command again.")
@@ -15433,6 +15473,8 @@ def _add_ship_args(p: argparse.ArgumentParser) -> None:
 
 
 def _add_tools_lane_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--exact", nargs=4, metavar=("APP_BASE", "SITE_BASE", "APP_TIP", "SITE_TIP"),
+                   help="tools only, no replay or queue fallback. Supply four full hashes, repeating an unchanged base.")
     p.add_argument("--no-tools-lane", action="store_true",
                    help="send a change of release tools and checks only (isabi build/, isabi-app check scripts) through the "
                         "line like any other change, instead of checking it and pushing it to main directly "
@@ -15692,6 +15734,16 @@ def main(argv: list[str] | None = None) -> int:
     # refuses one is put in place here, on every PC that uses the line (release_lock.py "push guard"; idempotent).
     RL.ensure_push_guard(cwd)
     try:
+        if getattr(args, "exact", None):
+            if args.no_tools_lane or getattr(args, "request", "") or getattr(args, "preflight_first", False):
+                ap.error("--exact requires a direct tools lane command")
+            result = _tools_lane(cwd, holder=args.holder, app_branch=args.app_branch, site_branch=args.site_branch,
+                                 gates=args.gate, push=args.cmd != "preflight", wait_s=getattr(args, "wait", 0),
+                                 keep=getattr(args, "keep", False), retries=getattr(args, "retries", 1),
+                                 exact=tuple(args.exact))
+            state, msg = result or ("FAILED", "Exact release requires eligible tools only. No queue fallback.")
+            print(f"RESULT: {state}: {msg}")
+            return 0 if state == ("PASSED" if args.cmd == "preflight" else "SHIPPED") else 3
         if args.cmd == "status":
             st = status(cwd)
             if args.json:

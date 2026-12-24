@@ -28,6 +28,8 @@ import tempfile
 BUILD = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BUILD))
 
+from _fixture_git import fixture_command  # noqa: E402
+
 import gate_manifest as GM  # noqa: E402
 import release_batch as RB  # noqa: E402
 import release_lock as RL  # noqa: E402
@@ -64,13 +66,13 @@ def _init_repos(tmp: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.
     remote_site = tmp / "remote-site.git"
     remote_app = tmp / "remote-app.git"
     for r in (remote_site, remote_app):
-        subprocess.run(["git", "init", "--bare", str(r)], check=True, capture_output=True)
+        subprocess.run(["git", *fixture_command("init"), "--bare", str(r)], check=True, capture_output=True)
 
     s1_root = tmp / "s1"
     s1_site = s1_root / "isabi"
     s1_app = s1_root / "isabi-app"
-    subprocess.run(["git", "clone", str(remote_site), str(s1_site)], check=True, capture_output=True)
-    subprocess.run(["git", "clone", str(remote_app), str(s1_app)], check=True, capture_output=True)
+    subprocess.run(["git", *fixture_command("clone"), str(remote_site), str(s1_site)], check=True, capture_output=True)
+    subprocess.run(["git", *fixture_command("clone"), str(remote_app), str(s1_app)], check=True, capture_output=True)
     for r in (s1_site, s1_app):
         _git(r, "checkout", "-B", "main")
         _git(r, "config", "user.name", "Test")
@@ -99,8 +101,8 @@ def _init_repos(tmp: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.
     d_root = tmp / "driver"
     d_site = d_root / "isabi"
     d_app = d_root / "isabi-app"
-    subprocess.run(["git", "clone", str(remote_site), str(d_site)], check=True, capture_output=True)
-    subprocess.run(["git", "clone", str(remote_app), str(d_app)], check=True, capture_output=True)
+    subprocess.run(["git", *fixture_command("clone"), str(remote_site), str(d_site)], check=True, capture_output=True)
+    subprocess.run(["git", *fixture_command("clone"), str(remote_app), str(d_app)], check=True, capture_output=True)
     for r in (d_site, d_app):
         _git(r, "config", "user.name", "Driver")
         _git(r, "config", "user.email", "d@x")

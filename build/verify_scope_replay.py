@@ -19,6 +19,8 @@ sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BUILD))
 
+from _fixture_git import fixture_command, configure_fixture  # noqa: E402
+
 import scope_replay as SR  # noqa: E402
 
 _FAILED = 0
@@ -108,7 +110,8 @@ def main() -> int:
         app_repo.mkdir()
         site_repo.mkdir()
         for r in (app_repo, site_repo):
-            _git(r, "init", "-b", "main")
+            _git(r, *fixture_command("init", r), "-b", "main")
+            configure_fixture(r)
             _git(r, "config", "user.name", "Test")
             _git(r, "config", "user.email", "test@isabi.local")
             _git(r, "config", "core.autocrlf", "false")

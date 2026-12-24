@@ -134,10 +134,10 @@ def main() -> int:
             stage, me = "C:\\py\\python.exe -B build/sync_app.py --browser-free-gates", 10
             tree = {1: (0, "explorer.exe"), me: (1, "python build/bench_browser_free.py stage"), 11: (me, "cmd"), 12: (11, stage)}
             check(B.foreign_release_work(tree, me) == "", "the stage the bench itself started is not taken for another's")
-            for cmd in (stage, '"C:\\py\\python.exe" "C:\\x\\isabi\\build\\sync_app.py" --browser-free-gates', "python build/release_batch.py ship --summary x",
+            for cmd in (stage, "python build/release_batch.py post-sweep", "python sync_app.py", "python build/sync_app.py --dry", '"C:\\py\\python.exe" "C:\\x\\isabi\\build\\sync_app.py" --browser-free-gates', "python build/release_batch.py ship --summary x",
                         "python build\\release_batch.py preflight --app-branch b", "python build/release_batch.py lead", "python build/release_data_only.py upload"):
                 check(B.foreign_release_work(tree | {20: (1, cmd)}, me).endswith("(process 20)"), f"seen in another session: {cmd[-48:]}")
-            for cmd in ("python build/release_batch.py status", "python build/verify_release_data_only.py", "python build/sync_app.py --browser-free-gates-x".replace("--browser-free-gates-x", "--dry"), "notepad release_batch.py ship.txt"):
+            for cmd in ("python build/release_batch.py status", "python build/verify_release_data_only.py", "python build/verify_sync_app.py", "notepad release_batch.py ship.txt"):
                 check(B.foreign_release_work(tree | {20: (1, cmd)}, me) == "", f"not release work: {cmd[-48:]}")
             check(B.foreign_release_work({20: (21, "x"), 21: (20, stage)}, me).endswith("(process 21)"), "a parent loop (a reused process number) ends")
 

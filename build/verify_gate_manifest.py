@@ -52,6 +52,14 @@ def main(argv: list[str] | None = None) -> int:
     if strict_complete:
         check(not infos, "all RELEASE_GATES explicitly listed in gate_manifest.json", "; ".join(infos))
 
+    import release_scope
+    for name in ("branches", "comparison", "delivery", "explorer"):
+        gate = ("isabi-app", f"build/verify_bazooka_{name}.mjs", "node")
+        key = "/".join(gate[:2])
+        kind = "browser" if name == "explorer" else "unit"
+        check(sync_app.RELEASE_GATES.count(gate) == release_scope._CLIENT_PORTAL_GATES.count(gate) == 1
+              and manifest["gates"].get(key, {}).get("kind") == kind, f"{name} in both portal routes as {kind}")
+
     # Core suites must be present and support filtering cleanly
     for suite_key in (
         "isabi-app/build/verify_mfg.mjs",

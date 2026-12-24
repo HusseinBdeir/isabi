@@ -79,7 +79,7 @@ def foreign_release_work(rows: dict[int, tuple[int, str]], me: int) -> str:
 
     for pid, (_parent, cmd) in rows.items():
         c = cmd.replace("\\", "/")
-        if (re.search(r"build/sync_app\.py\"? .*--browser-free-gates", c) or re.search(r"build/release_batch\.py\"? (?:ship|lead|drive|preflight|ticket)\b", c)
+        if (re.search(r"(?:^|[\s/\"])sync_app\.py\"?(?:\s|$)", c) or re.search(r"build/release_batch\.py\"? (?:ship|lead|drive|preflight|ticket|post-sweep)\b", c)
                 or re.search(r"build/release_data_only\.py\"? ", c)) and not mine(pid):
             return f"another session's release work runs on this PC (process {pid})"
     return ""

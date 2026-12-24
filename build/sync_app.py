@@ -500,6 +500,10 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_bazooka_store_path.mjs", "node"),
     ("isabi-app", "build/verify_bazooka_action_path.mjs", "node"),
     ("isabi-app", "build/verify_bazooka_cash_entry.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_branches.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_comparison.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_delivery.mjs", "node"),
+    ("isabi-app", "build/verify_bazooka_explorer.mjs", "node"),
     ("isabi-app", "build/verify_client_review_privacy.py", "python"),
     ("isabi-app", "build/verify_billing_phase4.mjs", "node"),  # Owner Billing Studio & Client Portal Billing E2E, Smart Rail defaults, net fees, retainers, Stale-View WhatsApp, RBAC, AR RTL & FR
     ("isabi-app", "build/verify_double_tap_guards.mjs", "node"), # global touch-action zoom guard, pre-await save locks, and 450 ms two-tap Void arming dwell

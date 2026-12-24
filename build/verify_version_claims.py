@@ -18,6 +18,8 @@ sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BUILD))
 
+from _fixture_git import fixture_command, configure_fixture  # noqa: E402
+
 import deploy_cloudflare as dc  # noqa: E402
 import release_lock as rl  # noqa: E402
 
@@ -137,13 +139,13 @@ def main() -> int:
         # Set up bare origins for isabi and isabi-app at v19.6.346
         isabi_bare = base / "isabi-origin.git"
         app_bare = base / "app-origin.git"
-        _git(base, ["init", "--bare", "-q", "-b", "main", str(isabi_bare)], git_env)
-        _git(base, ["init", "--bare", "-q", "-b", "main", str(app_bare)], git_env)
+        _git(base, [*fixture_command("init"), "--bare", "-q", "-b", "main", str(isabi_bare)], git_env)
+        _git(base, [*fixture_command("init"), "--bare", "-q", "-b", "main", str(app_bare)], git_env)
 
         seed_app = base / "seed-app"
         seed_isabi = base / "seed-isabi"
-        _git(base, ["clone", "-q", str(app_bare), str(seed_app)], git_env)
-        _git(base, ["clone", "-q", str(isabi_bare), str(seed_isabi)], git_env)
+        _git(base, [*fixture_command("clone"), "-q", str(app_bare), str(seed_app)], git_env)
+        _git(base, [*fixture_command("clone"), "-q", str(isabi_bare), str(seed_isabi)], git_env)
         _commit(seed_app, {"sw.js": _sw("v19.6.346"), "js/app.js": "// app 346\n"}, "init app 346", git_env)
         _git(seed_app, ["branch", "-M", "main"], git_env)
         _git(seed_app, ["push", "-q", "-u", "origin", "main"], git_env)
@@ -162,13 +164,13 @@ def main() -> int:
         peer_ws.mkdir()
         peer_app = peer_ws / "isabi-app"
         peer_isabi = peer_ws / "isabi"
-        _git(peer_ws, ["clone", "-q", "-b", "main", str(app_bare), str(peer_app)], git_env)
-        _git(peer_ws, ["clone", "-q", "-b", "main", str(isabi_bare), str(peer_isabi)], git_env)
+        _git(peer_ws, [*fixture_command("clone"), "-q", "-b", "main", str(app_bare), str(peer_app)], git_env)
+        _git(peer_ws, [*fixture_command("clone"), "-q", "-b", "main", str(isabi_bare), str(peer_isabi)], git_env)
 
         my_hub = base / "mine-base"
         my_hub.mkdir()
-        _git(my_hub, ["clone", "-q", "-b", "main", str(app_bare), "isabi-app"], git_env)
-        _git(my_hub, ["clone", "-q", "-b", "main", str(isabi_bare), "isabi"], git_env)
+        _git(my_hub, [*fixture_command("clone"), "-q", "-b", "main", str(app_bare), "isabi-app"], git_env)
+        _git(my_hub, [*fixture_command("clone"), "-q", "-b", "main", str(isabi_bare), "isabi"], git_env)
         # Create paired git worktrees so `.git` is a FILE in both my_ws/isabi and my_ws/isabi-app
         my_ws = base / "my-wt"
         my_ws.mkdir()
@@ -210,7 +212,7 @@ def main() -> int:
 
         # Case 4: Dual claim (both mine wt/my-feat AND peer wt/collide claim v19.6.349) -> peer still blocks!
         peer_app2 = base / "peer-app2"
-        _git(base, ["clone", "-q", "-b", "main", str(app_bare), str(peer_app2)], git_env)
+        _git(base, [*fixture_command("clone"), "-q", "-b", "main", str(app_bare), str(peer_app2)], git_env)
         _git(peer_app2, ["checkout", "-q", "-b", "wt/collide-349"], git_env)
         _commit(peer_app2, {"sw.js": _sw("v19.6.349"), "js/app.js": "// collide 349\n"}, "collide 349", git_env)
         _git(peer_app2, ["push", "-q", "origin", "wt/collide-349"], git_env)
@@ -282,7 +284,8 @@ def main() -> int:
         # Case 10: Missing origin remote fails closed (exit 2); allow_claimed_version bypasses
         no_rem = base / "no-remote"
         no_rem.mkdir()
-        _git(no_rem, ["init", "-q", "-b", "main"], git_env)
+        _git(no_rem, [*fixture_command("init", no_rem), "-q", "-b", "main"], git_env)
+        configure_fixture(no_rem)
         _commit(no_rem, {"app/sw.js": _sw("v19.6.352")}, "init no remote", git_env)
         rc10, err10 = _expect_exit2(dc.check_shell_version_claims, no_rem, env=git_env)
         rc10_allow, _ = _expect_ok(dc.check_shell_version_claims, no_rem, allow_claimed_version=True, env=git_env)

@@ -32,6 +32,9 @@ from unittest.mock import patch
 sys.stdout.reconfigure(encoding="utf-8")
 
 BUILD_DIR = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(BUILD_DIR))
+
+from _fixture_git import fixture_command, configure_fixture  # noqa: E402
 EXPECTED_REASONS = {
     "exact", "transferred", "trees", "multi", "micro_lane", "no_ticket",
     "coverage", "passes_absent", "passes_expired", "passes_undated",
@@ -139,7 +142,8 @@ def run_git(repo: pathlib.Path, *args: str) -> str:
 
 def init_repo(repo: pathlib.Path) -> str:
     repo.mkdir(parents=True, exist_ok=True)
-    run_git(repo, "init", "-q", "-b", "main")
+    run_git(repo, *fixture_command("init", repo), "-q", "-b", "main")
+    configure_fixture(repo)
     run_git(repo, "config", "core.autocrlf", "false")
     run_git(repo, "config", "core.quotepath", "false")
     (repo / "README.txt").write_text("seed\n", encoding="utf-8")
