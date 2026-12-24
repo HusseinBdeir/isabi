@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
@@ -350,6 +351,38 @@ def main() -> int:  # noqa: PLR0915
         )
         os.environ.pop(RS.FAST_TRACK_ENV, None)
         check(r_off["tier"] == "full" and "ISABI_FAST_TRACK=off" in r_off["reason"], "2b ISABI_FAST_TRACK=off kills fast track")
+
+        # 2d. A client extractor edited together with what judges it (a check, or the saved output the checks read) runs
+        # everything: the sums and their answers moved in one change. No mapping names the extractors today, so this holds
+        # by itself; whoever maps them later has to keep it. The second check maps them in this process only, to show the
+        # first one would fail.
+        extractors = [f"build/extract_bazooka_{n}.py" for n in ("source", "detail", "review")]
+        judges = ["build/verify_bazooka_phase6.py", "build/verify_bazooka_phase7.mjs", "data/clients/bazooka_seed.json"]
+
+        def route_of(*paths: str) -> tuple[str, str]:
+            """The tier, and the footprint kind the narrower release lanes would read (shared = never narrowed)."""
+            with patch.dict(os.environ, {RS.TIERS_ENV: "shadow"}):
+                res = RS.classify_diff_blobs(app_changes=[("M", rel, b"a\n", b"b\n") for rel in paths], site_changes=[],
+                                             known_release_gates=set(real_known))
+            return res["tier"], str((res.get("footprint") or {}).get("kind"))
+
+        def narrowed() -> list[str]:
+            return [f"{src} + {judge}" for src in extractors for judge in judges
+                    if {route_of(src, judge), route_of(judge, src)} != {("full", "shared")}]
+
+        alone, escaped = [route_of(judge)[0] for judge in judges], narrowed()
+        check(alone == ["scoped"] * len(judges) and not escaped,
+              f"2d a client extractor changed with its check or its saved output runs everything and stays out of the narrower "
+              f"lanes, in either order, though each of those alone is scoped (escaped={escaped[:3]})")
+        with patch.dict(RS._APP_SCOPED_GATES, dict.fromkeys(extractors, RS._CLIENT_PORTAL_GATES)):
+            would_escape = narrowed()
+        check(len(would_escape) == len(extractors) * len(judges) and not narrowed(),
+              f"2d2 control: with the extractors mapped to the portal's checks, 2d reports every pair ({len(would_escape)}), and "
+              f"none once the mapping is gone")
+        with patch.object(RS, "compute_footprint", return_value={"kind": "local"}):
+            would_narrow = narrowed()
+        check(len(would_narrow) == len(extractors) * len(judges),
+              f"2d3 control: a footprint narrower than shared is reported for every pair too ({len(would_narrow)})")
 
         # ------------------------------------------------------------------ 3. sync_app.py CLI, subsetting & telemetry
         bad_cli = False
