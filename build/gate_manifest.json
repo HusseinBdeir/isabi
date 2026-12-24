@@ -477,6 +477,13 @@
       "costSecs": 0.99,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_nav_wait.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 75.0,
+      "supportsFilter": false
+    },
     "isabi-app/build/verify_near_copy.mjs": {
       "covers": "all",
       "views": "all",

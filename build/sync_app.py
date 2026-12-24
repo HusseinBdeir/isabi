@@ -479,6 +479,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),  # Phase 2 + Rec #1: 5 sibling verticals + rollup Official Only exclusion, Rec #1 #tables & Ctrl+K cross-register review, EN/AR/FR
     ("isabi-app", "build/verify_speed_wave2a.mjs", "node"),  # Speed Wave 2A: micro-step idle prewarm, WebKit iOS 18.2 two-step paint, <500ms first-visit entities/statements/fleet_equip & $0.00 parity across 6 verticals
     ("isabi", "build/verify_bundle_minify_and_i18n.py", "python"),  # Speed Wave 1 & 2B: esbuild JS/CSS minification + sha256 stamp, hashed assets, split i18n_{ar,fr}.js, lazy LOWER_DICT & SW trim
+    ("isabi-app", "build/verify_nav_wait.mjs", "node"),  # A press never waits for another device's change: stepped redraw after a sync, and index / lookup shortcuts equal to plain reads (owner 2026-12-24)
     ("isabi-app", "build/verify_speed_wave2b.mjs", "node"),       # Speed Wave 2B: lazy secondary modules (rdl_reports, fleet_pnl, demo_workspace) & SW hashed carry-forward
     ("isabi", "build/verify_cloudflare_rum.py", "python"),        # Cloudflare Web Analytics RUM telemetry summary reader (offline mocked tests)
     ("isabi-app", "build/verify_off_hours_phase_b.mjs", "node"),  # Trimmed Phase B: Shift Classifier, #sales/#raw & #pbi shift filters, Off-Hours trend & 14d Night Cash audit, 1-tap Ghost WhatsApp Check
