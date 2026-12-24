@@ -23,7 +23,7 @@ def setup(root, name):
     git(repo, *fixture_command("clone"), "-q", str(remote), ".")
     git(repo, "config", "user.name", "Fixture")
     git(repo, "config", "user.email", "fixture@example.invalid")
-    git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    git(repo, "commit", "-q", "--allow-empty", "-m", f"base {name}")
     git(repo, "push", "-q", "origin", "main")
     base = git(repo, "rev-parse", "HEAD")
     git(repo, "checkout", "-qb", "wt/patch")
@@ -60,6 +60,7 @@ def test(root, scenario):
     check_isolation(root)
     app, a, x = setup(root, "isabi-app")
     site, b, y = setup(root, "isabi")
+    assert a != b and x != y
     assert git(site, "config", "--local", "core.hooksPath") == ".git/hooks"
     assert git(app, "config", "--local", "maintenance.auto") == "false"
     with patch.object(rb, "ISABI_ROOT", site), patch.object(rb.RL, "ensure_push_guard"), patch.object(rb, "_tools_lane", return_value=None), patch.object(rb, "ship") as ship:
