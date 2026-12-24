@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -26,25 +27,108 @@ def _sha10(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()[:10]
 
 
+def _git_itself() -> str:
+    """`git`, or the program behind it: on Windows `git` on PATH is often cmd\\git.exe, a launcher that starts
+    mingw64\\bin\\git.exe beside it (83 ms a call instead of 39 ms, 2026-12-24)."""
+    found = Path(shutil.which("git") or "git")
+    real = found.parent.parent / "mingw64" / "bin" / "git.exe"
+    return str(real) if found.parent.name.lower() == "cmd" and real.is_file() else "git"
+
+
+GIT = _git_itself()   # for the throwaway repositories only; release_data_only.py and release_lock.py say `git` themselves
+
+
+def _set_aside_env() -> dict[str, str | None]:
+    """Take out what would move these tests off their own ground, for run_tests to put back: a switched-off or fixed
+    lock, and git's variables for a repository elsewhere (a gate started from a git hook has them, and `git init` under
+    an inherited GIT_DIR turns that repository bare)."""
+    return {k: os.environ.pop(k, None) for k in (
+        "ISABI_RELEASE_LOCK", "ISABI_RELEASE_LOCK_NOW", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")}
+
+
 def _git(repo: Path, *args: str) -> str:
-    r = subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, check=True)
+    r = subprocess.run([GIT, *args], cwd=str(repo), capture_output=True, text=True, check=True)
     return r.stdout.strip()
 
 
-def _init_repo(repo: Path) -> None:
+def _init_repo(repo: Path, *, pc_hooks: bool = False) -> None:
+    """A throwaway repository. A PC with THEO has a global core.hooksPath whose hooks start a shell and Python for every
+    commit and push (1.1 s a commit instead of 0.2 s), and git starts `git maintenance` after every fetch and commit.
+    Neither is what most of these tests are about, so the repository keeps git's own hooks folder and no maintenance.
+    That is written in its own .git/config and nowhere else, never in a variable or a config another repository reads,
+    so no checkout, push or guard of this PC can come under it (_test_hooks_stay_on). `pc_hooks`: left as a checkout on
+    this PC is, for the release commits made as real ones are."""
     repo.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo), check=True)
-    subprocess.run(["git", "config", "user.email", "test@isabi.invalid"], cwd=str(repo), check=True)
-    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=str(repo), check=True)
+    subprocess.run([GIT, "init", "-q"], cwd=str(repo), check=True)
+    own = "" if pc_hooks else f'\thooksPath = "{(repo / ".git" / "hooks").as_posix()}"\n[maintenance]\n\tauto = false\n'
+    with open(repo / ".git" / "config", "r+", encoding="utf-8", newline="\n") as fh:   # r+: it must be there already
+        fh.seek(0, os.SEEK_END)
+        fh.write("[user]\n\tname = Test User\n\temail = test@isabi.invalid\n[core]\n\tautocrlf = false\n" + own)
 
 
-def _seed_pair_repos(base: Path) -> tuple[Path, Path, Path]:
+def _hook_settings(repo: Path) -> str:
+    """Every core.hooksPath git would use in `repo`, with the file or variable each comes from."""
+    return subprocess.run(["git", "config", "--show-origin", "--show-scope", "--get-all", "core.hooksPath"], cwd=str(repo),
+                          capture_output=True, text=True, check=False).stdout
+
+
+def _test_hooks_stay_on() -> None:
+    """The throwaway repositories' hook setting reaches nothing else: a checkout under a global hook that refuses every
+    commit and push stays refused next to them, from this process, from one it starts, in a clone of one, after an
+    error, and when git's own variables point at the checkout."""
+    with tempfile.TemporaryDirectory(prefix="verify-rdo-hooks-") as td:
+        base, before = Path(td), dict(os.environ)
+        log = base / "hook.log"
+        for name in ("pre-commit", "pre-push"):
+            hook = base / "hooks" / name
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_bytes(f'#!/bin/sh\necho {name} >> "{log.as_posix()}"\nexit 1\n'.encode("utf-8"))
+            hook.chmod(0o755)
+        (base / "gitconfig").write_text(f'[core]\n\thooksPath = "{(base / "hooks").as_posix()}"\n', encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")} | {"GIT_CONFIG_GLOBAL": str(base / "gitconfig")}
+        real, fixture = base / "real", base / "fixture"
+        _init_repo(real, pc_hooks=True)   # stands for a checkout of this PC
+        subprocess.run([GIT, "init", "-q", "--bare", str(base / "origin.git")], check=True)
+
+        def refused(repo: Path, *args: str, exe: str = "git", nested: bool = False) -> bool:
+            """Did the PC's hook refuse it? (It must also have run: any other failure is not a refusal.)"""
+            argv = [exe, *args]
+            if nested:   # a process this one starts, which starts git itself
+                argv = [sys.executable, "-c", f"import subprocess, sys; sys.exit(subprocess.run({argv!r}, capture_output=True).returncode)"]
+            log.unlink(missing_ok=True)
+            rc = subprocess.run(argv, cwd=str(repo), env=env, capture_output=True).returncode
+            assert (rc != 0) == log.is_file(), (args, rc, "a commit or push failed for another reason, or passed its hook")
+            return rc != 0
+
+        commit = ("commit", "-q", "--allow-empty", "-m", "x")
+        push = ("push", "-q", str(base / "origin.git"), "HEAD:refs/heads/x")
+        assert refused(real, *commit), "the PC's hook is on in a checkout"
+        subprocess.run([GIT, "-c", "core.hooksPath=", *commit], cwd=str(real), env=env, check=True)   # (something to push)
+        _init_repo(fixture)
+        for exe, nested in (("git", True), (GIT, False)):
+            assert not refused(fixture, *commit, exe=exe) and not refused(fixture, *push, exe=exe), "no hook of this PC in a throwaway repository"
+            assert refused(real, *commit, exe=exe, nested=nested) and refused(real, *push, exe=exe, nested=nested), "a checkout beside it keeps its hooks"
+        subprocess.run([GIT, "clone", "-q", str(fixture), str(base / "clone")], env=env, check=True, capture_output=True)
+        assert refused(base / "clone", "-c", "user.name=T", "-c", "user.email=t@isabi.invalid", *commit), "a clone of one does not take the setting along"
+
+        # Started with git's variable naming the checkout, as from one of its hooks: the fixture is made in its own folder.
+        conf = (real / ".git" / "config").read_bytes()
+        r = subprocess.run([sys.executable, "-c", "import sys, pathlib; sys.path.insert(0, sys.argv[1]); import verify_release_data_only as v; "
+                            "v._set_aside_env(); v._init_repo(pathlib.Path(sys.argv[2])); raise SystemExit(7)", str(HERE), str(base / "stray")],
+                           env=env | {"GIT_DIR": str(real / ".git")}, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert r.returncode == 7 and (base / "stray" / ".git" / "config").is_file() and (real / ".git" / "config").read_bytes() == conf, r.stderr[-300:]
+        assert refused(real, *commit) and "GIT_DIR" not in os.environ, "still on after a process that ended in an error"
+        assert dict(os.environ) == before, "no variable of this process was changed"
+    print("ok   the throwaway repositories' hook setting stays in them: a checkout keeps its commit and push hooks beside them, in nested processes, in a clone, after an error and under GIT_DIR")
+
+
+def _seed_pair_repos(base: Path, *, pc_hooks: bool = False) -> tuple[Path, Path, Path]:
     site = base / "isabi"
     app = base / "isabi-app"
     out_dir = base / "out"
-    _init_repo(site)
-    _init_repo(app)
+    _init_repo(site, pc_hooks=pc_hooks)
+    _init_repo(app, pc_hooks=pc_hooks)
 
     core_v1 = json.dumps({"generated_at": "2026-11-18T10:00:00Z", "rows": 1}).encode("utf-8")
     recs_v1 = json.dumps({"sales_tickets": [{"id": "s1"}]}).encode("utf-8")
@@ -143,7 +227,8 @@ def _run_wait_lock_tests(*, check_bypass_subprocess: bool = False) -> None:
         orig_w = wbase / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(orig_w)], check=True)
         seed_w = wbase / "seed"
-        subprocess.run(["git", "clone", "-q", str(orig_w), str(seed_w)], check=True)
+        own = ["-c", "core.hooksPath=.git/hooks", "-c", "maintenance.auto=false"]   # as _init_repo (the lock's own push says --no-verify)
+        subprocess.run(["git", "clone", "-q", *own, str(orig_w), str(seed_w)], check=True)
         for cfg in (("user.name", "T"), ("user.email", "t@t"), ("core.autocrlf", "false")):
             subprocess.run(["git", "config", *cfg], cwd=str(seed_w), check=True)
         (seed_w / "f.txt").write_text("x\n", encoding="utf-8")
@@ -152,8 +237,8 @@ def _run_wait_lock_tests(*, check_bypass_subprocess: bool = False) -> None:
         subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], cwd=str(seed_w), check=True)
         peer_w = wbase / "peer"
         topup_w = wbase / "topup"
-        subprocess.run(["git", "clone", "-q", str(orig_w), str(peer_w)], check=True)
-        subprocess.run(["git", "clone", "-q", str(orig_w), str(topup_w)], check=True)
+        subprocess.run(["git", "clone", "-q", *own, str(orig_w), str(peer_w)], check=True)
+        subprocess.run(["git", "clone", "-q", *own, str(orig_w), str(topup_w)], check=True)
 
         orig_isabi = rdo.ISABI
         orig_lock_mod = rdo.lock_mod
@@ -249,7 +334,10 @@ def _run_wait_lock_tests(*, check_bypass_subprocess: bool = False) -> None:
 
             # 6c. Inherited ISABI_RELEASE_LOCK=off is scrubbed so Test 6 still exercises real locking
             if check_bypass_subprocess:
-                sub_env = dict(os.environ, ISABI_RELEASE_LOCK="off")
+                elsewhere = wbase / "elsewhere"
+                _init_repo(elsewhere)
+                conf = (elsewhere / ".git" / "config").read_bytes()
+                sub_env = dict(os.environ, ISABI_RELEASE_LOCK="off", GIT_DIR=str(elsewhere / ".git"))
                 sub_rc = subprocess.run(
                     [sys.executable, str(HERE / "verify_release_data_only.py"), "--wait-only-selftest"],
                     cwd=str(HERE),
@@ -257,6 +345,7 @@ def _run_wait_lock_tests(*, check_bypass_subprocess: bool = False) -> None:
                     check=False,
                 )
                 assert sub_rc.returncode == 0
+                assert (elsewhere / ".git" / "config").read_bytes() == conf and not _git(elsewhere, "for-each-ref"), "a repository named by GIT_DIR is not touched"
                 print("ok   release_data_only wait-lock handles new/legacy signatures, lost races, net hiccups, and env scrub")
         finally:
             rdo.lock_mod = orig_lock_mod
@@ -561,7 +650,7 @@ def _run_data_lane_tests(base: Path) -> None:
         rdo.ISABI, rdo.ISABI_APP, rdo.WORKTREES = site, app, base / "_wt"
         real_isabi = saved["ISABI"]
         rdo.git = lambda args, cwd=site, text=True, input_bytes=None, check=True: subprocess.run(
-            ["git", *args], cwd=str(site if cwd == real_isabi else cwd), capture_output=True,
+            [GIT, *args], cwd=str(site if cwd == real_isabi else cwd), capture_output=True,
             text=text if input_bytes is None else False, input=input_bytes, check=check)
         rdo.read_release_line = lambda: (list(room.values()) if line_now[0] == "room" else line_now[0])
         rdo.live_updated_at = lambda: "u1"
@@ -1428,7 +1517,8 @@ def _run_data_lane_tests(base: Path) -> None:
 
 
 def run_tests(*, wait_only: bool = False) -> None:
-    saved_lock_env = {k: os.environ.pop(k, None) for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_LOCK_NOW")}
+    saved_env = _set_aside_env()
+    env_before, hooks_before = dict(os.environ), _hook_settings(ISABI_ROOT)
     try:
         if wait_only:
             _run_wait_lock_tests(check_bypass_subprocess=False)
@@ -1439,6 +1529,7 @@ def run_tests(*, wait_only: bool = False) -> None:
         print("ok   release_data_only.py has 0 sys.argv references")
         _test_extract_tar_security()
         _test_lane_footprints()
+        _test_hooks_stay_on()
         with tempfile.TemporaryDirectory(prefix="verify-rdo-lanes-") as ltd:
             _run_data_lane_tests(Path(ltd))
 
@@ -1453,7 +1544,8 @@ def run_tests(*, wait_only: bool = False) -> None:
         try:
             with tempfile.TemporaryDirectory(prefix="verify-rdo-") as td:
                 base = Path(td)
-                site, app, out_dir = _seed_pair_repos(base)
+                site, app, out_dir = _seed_pair_repos(base, pc_hooks=True)   # parts 1 to 4a: `git` and the hooks a release commit meets here
+                assert _hook_settings(site) == _hook_settings(app) == _hook_settings(base), "parts 1 to 4a use this PC's own hooks"
                 rdo.ISABI = site
                 rdo.ISABI_APP = app
                 rdo.mods = lambda: (types.SimpleNamespace(OUT_DIR=out_dir), None)
@@ -1548,6 +1640,37 @@ def run_tests(*, wait_only: bool = False) -> None:
                 assert calls == 2, f"skip_suite=True must not invoke suite (calls=2), got {calls}"
                 assert rdo.head_sha() != head_v2
                 print("ok   --skip-suite emergency bypass allows commit without invoking suite")
+
+                # 4a. A commit hook that refuses (this PC's hooks run the repository's own after theirs): no release commit
+                refusing = site / ".git" / "hooks" / "pre-commit"
+                refusing.parent.mkdir(exist_ok=True)
+                refusing.write_bytes(b"#!/bin/sh\necho refused by the hook >&2\nexit 1\n")
+                refusing.chmod(0o755)
+                (app / "js" / "seed_core.json").write_bytes(core_v3.replace(b'"rows": 3', b'"rows": 4'))
+                head_v3, said = rdo.head_sha(), io.StringIO()
+                hook_abort = ""
+                with contextlib.redirect_stdout(said):
+                    try:
+                        rdo.stage_commit("topup v4, refused", skip_suite=True)
+                    except SystemExit as exc:
+                        hook_abort = str(exc)
+                assert "commit failed" in hook_abort and "refused by the hook" in said.getvalue(), (hook_abort, said.getvalue()[-300:])
+                assert rdo.head_sha() == head_v3, "a refused commit leaves HEAD where it was"
+                refusing.unlink()
+                _git(site, "reset", "-q")
+                rdo.stage_commit("topup v4, the hook lets it through", skip_suite=True)
+                assert rdo.head_sha() != head_v3
+                bare = base / "push-target.git"
+                subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+                push = ["push", "-q", str(bare), "HEAD:refs/heads/x"]
+                refusing = refusing.with_name("pre-push")
+                refusing.write_bytes(b"#!/bin/sh\necho refused by the hook >&2\nexit 1\n")
+                refusing.chmod(0o755)
+                r = rdo.git(push, check=False)
+                assert r.returncode != 0 and "refused by the hook" in r.stderr and not _git(bare, "for-each-ref"), (r.returncode, r.stderr[-300:])
+                refusing.unlink()
+                assert rdo.git(push, check=False).returncode == 0 and _git(bare, "rev-parse", "refs/heads/x") == rdo.head_sha()
+                print("ok   a commit hook that refuses stops the release commit, HEAD unchanged, and a push hook its push; once they agree the same top-up is committed and pushed")
 
                 # 4b. SEED_RELEASE_GATES wiring + real seed-gate execution, stamp reuse, and abort-before-commit
                 import sync_app as sa  # noqa: E402
@@ -1648,7 +1771,7 @@ def run_tests(*, wait_only: bool = False) -> None:
                 rdo.ISABI_APP = sg_app
                 rdo.mods = lambda: (types.SimpleNamespace(OUT_DIR=sg_out), None)
                 rdo.git = lambda args, cwd=sg_site, text=True, input_bytes=None, check=True: subprocess.run(
-                    ["git", *args],
+                    [GIT, *args],
                     cwd=str(sg_site if cwd == orig_isabi else cwd),
                     capture_output=True,
                     text=text if input_bytes is None else False,
@@ -1876,8 +1999,9 @@ def run_tests(*, wait_only: bool = False) -> None:
             rdo._run_node_suite = orig_run
             rdo.git = orig_git
             rdo.live_manifest = orig_live
+        assert dict(os.environ) == env_before and _hook_settings(ISABI_ROOT) == hooks_before, "the gate leaves this checkout's hooks and the environment as they were"
     finally:
-        for k, v in saved_lock_env.items():
+        for k, v in saved_env.items():
             if v is not None:
                 os.environ[k] = v
 
