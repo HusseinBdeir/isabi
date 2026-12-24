@@ -481,7 +481,7 @@
       "covers": "all",
       "views": "all",
       "kind": "browser",
-      "costSecs": 75.0,
+      "costSecs": 100.0,
       "supportsFilter": false
     },
     "isabi-app/build/verify_near_copy.mjs": {
