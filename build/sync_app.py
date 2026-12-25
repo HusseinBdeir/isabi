@@ -535,6 +535,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"),  # Phase 5 Hospitality inventory: 3-level recipe depletion, WAC, blind counts (count point, Post Variance / Dismiss), R3, GL legs & Collect Folio
     ("isabi-app", "build/verify_bazooka_phase7.mjs", "node"),  # Client comparisons: budget / last year / trend on cards, chart and Store P&L (sub-lines, ledger accounts, store groups), CSV + PDF columns, platform keys, EN/AR/FR, 390x844
     ("isabi-app", "build/verify_hsp_pos_phase6.mjs", "node"),  # Phase 6 Hospitality: guest QR menu fields, QR token security & Guest QR Cards, wristbands on server.py, band line outlets in depletion, Owner Re-freeze this day
+    ("isabi-app", "build/verify_nav_wait.mjs", "node"),  # A press never waits for another device's change: stepped redraw after a sync, and index / lookup shortcuts equal to plain reads (owner 2026-12-24)
 ]
 
 
